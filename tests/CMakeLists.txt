@@ -1,5 +1,10 @@
 include(GoogleTest)
 
+add_library(divergencesplitter_test_support INTERFACE)
+target_include_directories(divergencesplitter_test_support INTERFACE
+    "${CMAKE_CURRENT_SOURCE_DIR}/support"
+)
+
 add_executable(divergencesplitter_tests
     capture/camera_tests.cpp
     capture/ndi_tests.cpp
@@ -20,11 +25,9 @@ target_compile_features(divergencesplitter_tests PRIVATE cxx_std_23)
 target_link_libraries(divergencesplitter_tests
     PRIVATE
         divergencesplitter::runtime
+        divergencesplitter_test_support
         opencv_videoio
         GTest::gtest_main
-)
-target_include_directories(divergencesplitter_tests PRIVATE
-    "${CMAKE_CURRENT_SOURCE_DIR}/support"
 )
 gtest_discover_tests(divergencesplitter_tests)
 
@@ -43,6 +46,7 @@ target_compile_features(divergencesplitter_scenario_editor_tests PRIVATE cxx_std
 target_link_libraries(divergencesplitter_scenario_editor_tests
     PRIVATE
         divergencesplitter::scenario_editor
+        divergencesplitter_test_support
         GTest::gtest_main
 )
 gtest_discover_tests(divergencesplitter_scenario_editor_tests)
@@ -52,6 +56,7 @@ target_compile_features(divergencesplitter_scenario_v2_tests PRIVATE cxx_std_23)
 target_link_libraries(divergencesplitter_scenario_v2_tests
     PRIVATE
         divergencesplitter::core
+        divergencesplitter_test_support
         GTest::gtest_main
 )
 gtest_discover_tests(divergencesplitter_scenario_v2_tests)
@@ -61,6 +66,7 @@ target_compile_features(divergencesplitter_scenario_workspace_tests PRIVATE cxx_
 target_link_libraries(divergencesplitter_scenario_workspace_tests
     PRIVATE
         divergencesplitter::scenario_editor
+        divergencesplitter_test_support
         GTest::gtest_main
 )
 gtest_discover_tests(divergencesplitter_scenario_workspace_tests)

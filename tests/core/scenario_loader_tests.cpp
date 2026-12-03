@@ -13,38 +13,15 @@
 #include "divergencesplitter/detector/detectors.hpp"
 #include "divergencesplitter/runtime/session.hpp"
 #include "divergencesplitter/runtime/scenario_runtime.hpp"
+#include "test_filesystem.hpp"
 #include "test_support.hpp"
 
 using namespace divergencesplitter;
 
 namespace {
 
-class TemporaryDirectory {
-public:
-    TemporaryDirectory() {
-        static int counter = 0;
-        const auto parent = std::filesystem::temp_directory_path();
-        const auto timestamp = std::chrono::steady_clock::now().time_since_epoch().count();
-        // Separate CTest processes can generate the same name.
-        do {
-            path_ = parent / ("divergencesplitter-yaml-" + std::to_string(timestamp) + "-" +
-                              std::to_string(++counter));
-        } while (!std::filesystem::create_directory(path_));
-    }
-    ~TemporaryDirectory() {
-        std::error_code error;
-        std::filesystem::remove_all(path_, error);
-    }
-    [[nodiscard]] const std::filesystem::path& path() const { return path_; }
-
-private:
-    std::filesystem::path path_;
-};
-
-void write_text(const std::filesystem::path& path, const std::string& text) {
-    std::ofstream stream{path, std::ios::binary};
-    stream << text;
-}
+using divergencesplitter::test::TemporaryDirectory;
+using divergencesplitter::test::write_text;
 
 std::filesystem::path write_reference(const std::filesystem::path& directory) {
     cv::Mat image(8, 8, CV_8UC3);
