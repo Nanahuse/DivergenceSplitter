@@ -17,6 +17,7 @@ add_executable(divergencesplitter_tests
     runtime/evaluation_history_tests.cpp
     runtime/instance_runtime_tests.cpp
     runtime/logging_tests.cpp
+    runtime/configuration_codec_tests.cpp
     runtime/profile_tests.cpp
     runtime/scenario_runtime_tests.cpp
     support/test_support.cpp
