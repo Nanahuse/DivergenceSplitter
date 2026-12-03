@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <chrono>
 #include <filesystem>
-#include <fstream>
 #include <string>
 #include <string_view>
 
@@ -11,40 +10,16 @@
 #include "divergencesplitter/scenario/editor/document.hpp"
 #include "divergencesplitter/scenario/editor/model.hpp"
 #include "divergencesplitter/scenario/scenario.hpp"
+#include "test_filesystem.hpp"
 
 using namespace divergencesplitter;
 using namespace divergencesplitter::scenario_editor;
 
 namespace {
 
-class TemporaryDirectory {
-public:
-    TemporaryDirectory() {
-        static int counter = 0;
-        path_ = std::filesystem::temp_directory_path()
-            / ("divergencesplitter-editor-v2-" + std::to_string(++counter) + "-"
-               + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-        std::filesystem::create_directories(path_);
-    }
-    ~TemporaryDirectory() {
-        std::error_code error;
-        std::filesystem::remove_all(path_, error);
-    }
-    [[nodiscard]] const std::filesystem::path& path() const { return path_; }
-
-private:
-    std::filesystem::path path_;
-};
-
-void write_text(const std::filesystem::path& path, std::string_view text) {
-    std::ofstream stream{path, std::ios::binary};
-    stream << text;
-}
-
-std::string read_text(const std::filesystem::path& path) {
-    std::ifstream stream{path, std::ios::binary};
-    return {std::istreambuf_iterator<char>{stream}, std::istreambuf_iterator<char>{}};
-}
+using divergencesplitter::test::read_text;
+using divergencesplitter::test::TemporaryDirectory;
+using divergencesplitter::test::write_text;
 
 const Value& require_setting(const Value& value, std::string_view key) {
     const auto* setting = value.find(key);

@@ -1,39 +1,18 @@
 #include <gtest/gtest.h>
 
 #include <filesystem>
-#include <fstream>
 #include <string>
 
 #include "divergencesplitter/configuration/configuration.hpp"
 #include "divergencesplitter/text.hpp"
+#include "test_filesystem.hpp"
 
 using namespace divergencesplitter;
 
 namespace {
 
-class TemporaryDirectory {
-public:
-    TemporaryDirectory() {
-        static int counter = 0;
-        path_ = std::filesystem::temp_directory_path() /
-                ("divergencesplitter-test-" + std::to_string(++counter) + "-" +
-                 std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-        std::filesystem::create_directories(path_);
-    }
-    ~TemporaryDirectory() {
-        std::error_code error;
-        std::filesystem::remove_all(path_, error);
-    }
-    [[nodiscard]] const std::filesystem::path& path() const { return path_; }
-
-private:
-    std::filesystem::path path_;
-};
-
-void write_text(const std::filesystem::path& path, const std::string& text) {
-    std::ofstream stream{path, std::ios::binary};
-    stream << text;
-}
+using divergencesplitter::test::TemporaryDirectory;
+using divergencesplitter::test::write_text;
 
 }  // namespace
 

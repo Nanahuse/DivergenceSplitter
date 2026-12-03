@@ -2,17 +2,19 @@
 
 #include <chrono>
 #include <filesystem>
-#include <fstream>
 #include <string>
 #include <string_view>
 
 #include "divergencesplitter/scenario/scenario.hpp"
+#include "test_filesystem.hpp"
 
 using namespace divergencesplitter;
 
 namespace {
 
 using namespace std::chrono_literals;
+using divergencesplitter::test::TemporaryDirectory;
+using divergencesplitter::test::write_text;
 
 FrameContext frame_at(std::chrono::nanoseconds time, const cv::Mat& image) {
     const MonotonicTime timestamp{time.count()};
@@ -30,32 +32,12 @@ void expect_elapsed(const ConditionPtr& condition, std::chrono::nanoseconds dura
     EXPECT_EQ(condition->evaluate(at), true);
 }
 
-class TemporaryDirectory {
-public:
-    TemporaryDirectory() {
-        static int counter = 0;
-        path_ = std::filesystem::temp_directory_path()
-            / ("divergencesplitter-v2-" + std::to_string(++counter) + "-"
-               + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-        std::filesystem::create_directories(path_);
-    }
-    ~TemporaryDirectory() {
-        std::error_code error;
-        std::filesystem::remove_all(path_, error);
-    }
-    [[nodiscard]] const std::filesystem::path& path() const { return path_; }
-
-private:
-    std::filesystem::path path_;
-};
-
 std::filesystem::path write_scenario(
     TemporaryDirectory& directory,
     std::string_view text
 ) {
     const auto path = directory.path() / "scenario.yaml";
-    std::ofstream stream{path, std::ios::binary};
-    stream << text;
+    write_text(path, text);
     return path;
 }
 
