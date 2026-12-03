@@ -1,0 +1,341 @@
+#include <gtest/gtest.h>
+
+#include <atomic>
+#include <chrono>
+#include <filesystem>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <utility>
+#include <variant>
+#include <vector>
+
+#include "divergencesplitter/configuration/configuration.hpp"
+#include "divergencesplitter/text.hpp"
+
+#include "profile_draft_validator.hpp"
+#include "profile_document.hpp"
+#include "profile_preview_controller.hpp"
+#include "source_discovery_state.hpp"
+
+namespace divergencesplitter::ui {
+namespace {
+
+template <typename Predicate>
+bool wait_until(Predicate predicate, std::chrono::milliseconds timeout = std::chrono::seconds{5}) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (predicate()) {
+            return true;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds{5});
+    }
+    return predicate();
+}
+
+std::string absolute_path(std::string_view name) {
+    return path_to_utf8(std::filesystem::temp_directory_path() / name);
+}
+
+Profile valid_video_profile() {
+    Profile profile;
+    profile.source = VideoSourceConfiguration{absolute_path("input.mp4"), {}};
+    profile.instances.push_back({{54000}, absolute_path("scenario.yaml")});
+    return profile;
+}
+
+struct PreviewProbe {
+    std::atomic_int opens{};
+    std::atomic_int closes{};
+    std::atomic_bool active{};
+};
+
+class PreviewSource final : public FrameSource {
+public:
+    explicit PreviewSource(std::shared_ptr<PreviewProbe> probe) : probe_(std::move(probe)) {}
+
+    void open() override {
+        ++probe_->opens;
+        probe_->active = true;
+    }
+
+    cv::Mat read(MonotonicTime& captured_at) override {
+        std::this_thread::sleep_for(std::chrono::milliseconds{2});
+        captured_at = monotonic_now();
+        return cv::Mat(4, 8, CV_8UC3, cv::Scalar::all(10));
+    }
+
+    void close() noexcept override {
+        if (probe_->active.exchange(false)) {
+            ++probe_->closes;
+        }
+    }
+
+    std::string describe() const override { return "preview fixture"; }
+    Format opened_format() const override { return {8, 4, 60.0}; }
+
+private:
+    std::shared_ptr<PreviewProbe> probe_;
+};
+
+}  // namespace
+
+TEST(ProfileDraftValidator, PreservesExistingDraftFailureMessages) {
+    ProfileDraftValidator validator([](const auto&, const auto&) {});
+    ProfileValidationEnvironment environment;
+    environment.ndi_available = false;
+    environment.ndi_unavailable_message = "NDI runtime missing";
+
+    Profile profile;
+    auto result = validator.validate(profile, environment);
+    EXPECT_FALSE(result);
+    EXPECT_NE(result.message.find("camera device name"), std::string::npos);
+
+    profile.source = VideoSourceConfiguration{"relative.mp4", {}};
+    result = validator.validate(profile, environment);
+    EXPECT_FALSE(result);
+    EXPECT_EQ(result.message, "The video file path must be absolute.");
+
+    profile = valid_video_profile();
+    profile.instances[0].connection.port = 0;
+    result = validator.validate(profile, environment);
+    EXPECT_FALSE(result);
+    EXPECT_EQ(result.message, "Bridge ports must be between 1 and 65535.");
+
+    profile = valid_video_profile();
+    profile.instances[0].scenario = "scenario.yaml";
+    result = validator.validate(profile, environment);
+    EXPECT_FALSE(result);
+    EXPECT_EQ(result.message, "Every scenario path must be absolute.");
+
+    profile = valid_video_profile();
+    profile.instances[0].scenario = absolute_path("scenario.py");
+    result = validator.validate(profile, environment);
+    EXPECT_FALSE(result);
+    EXPECT_NE(result.message.find("Python scenario modules are not supported"), std::string::npos);
+
+    profile = valid_video_profile();
+    profile.instances.clear();
+    result = validator.validate(profile, environment);
+    EXPECT_FALSE(result);
+    EXPECT_EQ(result.message, "Add at least one LiveSplit instance.");
+
+    profile.source = NdiSourceConfiguration{"sender", {}};
+    result = validator.validate(profile, environment);
+    EXPECT_FALSE(result);
+    EXPECT_EQ(result.message, "NDI Runtime is unavailable: NDI runtime missing");
+}
+
+TEST(ProfileDraftValidator, UsesInjectedScenarioLoaderForEveryInstance) {
+    std::vector<std::filesystem::path> loaded;
+    ProfileDraftValidator validator([&](const std::filesystem::path& path, const auto&) {
+        loaded.push_back(path);
+        if (path.filename() == "missing.yaml") {
+            throw ConfigurationError("missing scenario");
+        }
+    });
+    ProfileValidationEnvironment environment;
+    environment.ndi_available = true;
+
+    Profile profile = valid_video_profile();
+    profile.instances.push_back({{54001}, absolute_path("second.yaml")});
+    auto result = validator.validate(profile, environment);
+    EXPECT_TRUE(result);
+    ASSERT_EQ(loaded.size(), 2U);
+    EXPECT_EQ(loaded[0].filename().string(), "scenario.yaml");
+    EXPECT_EQ(loaded[1].filename().string(), "second.yaml");
+
+    loaded.clear();
+    profile.instances[0].scenario = absolute_path("missing.yaml");
+    result = validator.validate(profile, environment);
+    EXPECT_FALSE(result);
+    EXPECT_EQ(result.message, "Scenario validation failed: missing scenario");
+    ASSERT_EQ(loaded.size(), 1U);
+}
+
+TEST(ProfileDraftValidator, InvalidDraftDoesNotReachApplyOrSavedState) {
+    const Profile saved = valid_video_profile();
+    ProfileDocument document;
+    document.adopt_saved(saved, std::filesystem::path{L"C:/profiles/profile.json"});
+    document.draft.instances[0].connection.port = 0;
+
+    int apply_calls{};
+    Profile applied = saved;
+    const auto apply_if_valid = [&](const Profile& profile) {
+        ProfileValidationEnvironment environment;
+        environment.ndi_available = true;
+        ProfileDraftValidator validator([](const auto&, const auto&) {});
+        if (!validator.validate(profile, environment)) {
+            return false;
+        }
+        ++apply_calls;
+        applied = profile;
+        return true;
+    };
+
+    EXPECT_FALSE(apply_if_valid(document.draft));
+    EXPECT_EQ(apply_calls, 0);
+    EXPECT_EQ(applied.instances[0].connection.port, 54000);
+    ASSERT_TRUE(document.saved.has_value());
+    EXPECT_TRUE(*document.saved == saved);
+    EXPECT_TRUE(document.dirty());
+}
+
+TEST(SourceDiscoveryState, LoadsCameraSelectionAndModesWithFakeEnumerator) {
+    const CameraModeInfo mode{1920, 1080, 60.0, "NV12", "subtype", true};
+    const std::vector<CameraDeviceInfo> devices{
+        {CameraBackend::media_foundation, 0, "Camera A", {mode}},
+    };
+    int enumerations{};
+    SourceDiscoveryState state(false, {}, [&] {
+        ++enumerations;
+        return devices;
+    });
+
+    CameraSourceConfiguration camera;
+    camera.device.name = "Camera A";
+    camera.device.index = 0;
+    camera.mode = {1920, 1080, 60.0, "subtype"};
+    state.ensure_camera_devices(camera);
+
+    EXPECT_EQ(enumerations, 1);
+    EXPECT_TRUE(state.camera_devices_loaded());
+    ASSERT_TRUE(state.selected_camera_index(camera.device).has_value());
+    ASSERT_TRUE(state.selected_camera_mode_index(camera.mode).has_value());
+
+    CameraSourceConfiguration mismatched = camera;
+    mismatched.mode = {1280, 720, 30.0, "other"};
+    auto selection = state.select_camera_device(0, mismatched.mode);
+    ASSERT_TRUE(selection.has_value());
+    EXPECT_EQ(selection->device.name, "Camera A");
+    ASSERT_TRUE(selection->mode.has_value());
+    EXPECT_EQ(selection->mode->width, 1920);
+    EXPECT_EQ(selection->mode->subtype_guid, "subtype");
+}
+
+TEST(SourceDiscoveryState, CameraEnumeratorFailureBecomesANote) {
+    SourceDiscoveryState state(false, {}, []() -> std::vector<CameraDeviceInfo> {
+        throw std::runtime_error("enumeration failed");
+    });
+    CameraSourceConfiguration camera;
+    state.refresh_camera_devices(camera);
+    EXPECT_TRUE(state.camera_devices_loaded());
+    EXPECT_TRUE(state.camera_devices().empty());
+    EXPECT_NE(state.camera_note().find("enumeration failed"), std::string::npos);
+}
+
+TEST(SourceDiscoveryState, PollsNdiResultsAndReportsOfflineSelection) {
+    std::atomic_int calls{};
+    SourceDiscoveryState state(
+        true,
+        [&] {
+            ++calls;
+            return std::vector<std::string>{"sender A", "sender B"};
+        },
+        [] { return std::vector<CameraDeviceInfo>{}; }
+    );
+
+    state.refresh_ndi_sources(10.0);
+    EXPECT_EQ(state.ndi_last_search(), 10.0);
+    ASSERT_TRUE(wait_until([&] { return !state.ndi_search_busy(); }));
+    ASSERT_TRUE(state.poll_ndi_discovery("offline sender"));
+    EXPECT_EQ(calls.load(), 1);
+    ASSERT_EQ(state.ndi_sources().size(), 2U);
+    EXPECT_EQ(state.ndi_notice(), "Saved source is currently offline: offline sender");
+}
+
+TEST(SourceDiscoveryState, NdiDiscoveryErrorsAreReportedWithoutStartingWhenUnavailable) {
+    SourceDiscoveryState unavailable(false, {}, [] { return std::vector<CameraDeviceInfo>{}; });
+    unavailable.refresh_ndi_sources(20.0);
+    EXPECT_FALSE(unavailable.ndi_search_busy());
+    EXPECT_EQ(unavailable.ndi_last_search(), 0.0);
+
+    SourceDiscoveryState failing(
+        true,
+        []() -> std::vector<std::string> { throw std::runtime_error("driver unavailable"); },
+        [] { return std::vector<CameraDeviceInfo>{}; }
+    );
+    failing.refresh_ndi_sources(30.0);
+    ASSERT_TRUE(wait_until([&] { return !failing.ndi_search_busy(); }));
+    ASSERT_TRUE(failing.poll_ndi_discovery({}));
+    EXPECT_EQ(failing.ndi_notice(), "NDI discovery failed: driver unavailable");
+}
+
+TEST(ProfilePreviewController, FailedInputOnlyRetriesAfterSourceEdit) {
+    std::atomic_int attempts{};
+    auto probe = std::make_shared<PreviewProbe>();
+    ProfilePreviewController controller([&](const SourceConfiguration& source) {
+        ++attempts;
+        const auto& video = std::get<VideoSourceConfiguration>(source);
+        if (video.path == "first.mp4") {
+            throw FrameSourceError("offline input", true);
+        }
+        return std::make_unique<PreviewSource>(probe);
+    });
+    SourceConfiguration source = VideoSourceConfiguration{"first.mp4", {}};
+
+    controller.update(source, true, false, 0.0);
+    ASSERT_TRUE(wait_until([&] { return controller.snapshot().error == "offline input"; }));
+    for (int index = 0; index < 20; ++index) {
+        controller.update(source, true, false, 1.0 + static_cast<double>(index) * 0.1);
+    }
+    EXPECT_EQ(attempts.load(), 1);
+
+    std::get<VideoSourceConfiguration>(source).path = "second.mp4";
+    controller.source_edited();
+    controller.update(source, true, false, 4.0);
+    ASSERT_TRUE(wait_until([&] { return !controller.snapshot().image.empty(); }));
+    EXPECT_EQ(attempts.load(), 2);
+}
+
+TEST(ProfilePreviewController, RetoggleRetriesTheSameFailedInput) {
+    std::atomic_int attempts{};
+    ProfilePreviewController controller([&](const auto&) -> std::unique_ptr<FrameSource> {
+        ++attempts;
+        throw FrameSourceError("still offline", true);
+    });
+    SourceConfiguration source = VideoSourceConfiguration{"input.mp4", {}};
+    controller.update(source, true, false, 0.0);
+    ASSERT_TRUE(wait_until([&] { return controller.snapshot().error == "still offline"; }));
+    for (int index = 0; index < 10; ++index) {
+        controller.update(source, true, false, 1.0 + static_cast<double>(index) * 0.1);
+    }
+    EXPECT_EQ(attempts.load(), 1);
+
+    controller.set_enabled(false);
+    controller.update(source, true, false, 3.0);
+    controller.set_enabled(true);
+    controller.update(source, true, false, 3.1);
+    ASSERT_TRUE(wait_until([&] { return attempts.load() == 2; }));
+}
+
+TEST(ProfilePreviewController, HiddenTabsSuspendAndSessionStopArePreserved) {
+    auto probe = std::make_shared<PreviewProbe>();
+    ProfilePreviewController controller([probe](const auto&) {
+        return std::make_unique<PreviewSource>(probe);
+    });
+    SourceConfiguration source = VideoSourceConfiguration{"input.mp4", {}};
+
+    controller.update(source, true, false, 0.0);
+    ASSERT_TRUE(wait_until([&] { return probe->opens.load() == 1; }));
+    controller.update(source, false, false, 1.0);
+    EXPECT_EQ(probe->closes.load(), 1);
+
+    controller.update(source, true, false, 2.0);
+    ASSERT_TRUE(wait_until([&] { return probe->opens.load() == 2; }));
+    controller.suspend();
+    controller.update(source, true, false, 3.0);
+    EXPECT_EQ(probe->closes.load(), 2);
+    EXPECT_EQ(controller.status(), "Preview paused while the Session starts.");
+
+    controller.resume();
+    controller.update(source, true, false, 4.0);
+    ASSERT_TRUE(wait_until([&] { return probe->opens.load() == 3; }));
+    controller.update(source, true, true, 5.0);
+    EXPECT_EQ(probe->closes.load(), 3);
+    EXPECT_NE(controller.status().find("Session is active"), std::string::npos);
+}
+
+}  // namespace divergencesplitter::ui

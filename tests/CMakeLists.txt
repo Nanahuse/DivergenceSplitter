@@ -96,7 +96,11 @@ if(DIVERGENCESPLITTER_BUILD_TESTHOST_TESTS)
 endif()
 
 if(DIVERGENCESPLITTER_BUILD_UI)
-    add_executable(divergencesplitter_ui_tests ui/ui_model_tests.cpp ui/history_plot_tests.cpp)
+    add_executable(divergencesplitter_ui_tests
+        ui/ui_model_tests.cpp
+        ui/history_plot_tests.cpp
+        ui/profile_workflow_tests.cpp
+    )
     target_compile_features(divergencesplitter_ui_tests PRIVATE cxx_std_23)
     target_link_libraries(divergencesplitter_ui_tests
         PRIVATE
