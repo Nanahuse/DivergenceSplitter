@@ -61,7 +61,7 @@ ctest --preset builder -R "ScenarioEditor|ScenarioV2|ScenarioWorkspace"
 
 - プロファイル適用前の検証を純粋な関数または小さな `ProfileDraftValidator` に移し、シナリオ読み込み関数を差し替え可能にする。
 - カメラ一覧・カメラモード・NDI 探索結果とワーカー状態を `SourceDiscoveryState` のような UI 非依存の状態へ分離する。
-- `ProfilePage` は入力イベントと ImGui 描画に集中し、プレビューの開始・停止・再試行間隔は専用のコントローラーへ移す。
+- `ProfilePage` は入力イベントと ImGui 描画に集中し、プレビューの開始・停止と、ソース変更または再トグルによる再試行の扱いは専用のコントローラーへ移す。
 - ソース種別ごとの描画関数は残してよいが、プロファイルの値変更と描画を同じ関数で行わない。
 
 ### 受入条件
@@ -69,7 +69,7 @@ ctest --preset builder -R "ScenarioEditor|ScenarioV2|ScenarioWorkspace"
 - 空の入力、相対パス、不正ポート、存在しないシナリオ、Python シナリオ拒否の挙動が変わらない。
 - 不正な下書きを適用してもセッションと保存済みプロファイルが変化しない。
 - 偽のシナリオローダーと探索関数を使って、UI なしで主要な検証・状態遷移をテストできる。
-- プレビューの自動再試行、タブ非表示時の停止、セッション開始時の一時停止が従来どおり動く。
+- プレビューの入力失敗後は、ソースを編集するか Preview input を再トグルしたときだけ再試行し、自動では再オープンしない。タブ非表示時の停止とセッション開始時の一時停止は従来どおり動く。
 
 ### 検証
 
@@ -136,7 +136,14 @@ ctest --preset builder -R "ScenarioEditor|ScenarioV2|ScenarioWorkspace"
 Push-Location apps/scenario-builder/frontend
 npm test
 Pop-Location
+$dist = "build/scenario-builder-dist"
+Remove-Item -Recurse -Force $dist -ErrorAction SilentlyContinue
+cmake --install build/builder --prefix $dist --component ScenarioBuilder
+Compress-Archive -Path "$dist/*" -DestinationPath "build/ScenarioBuilder-windows-x64.zip" -Force
+python tools/verify_windows_zip.py --archive build/ScenarioBuilder-windows-x64.zip --scenario-builder-only
 ```
+
+最後のコマンドは CI の `Verify extracted Scenario Builder ZIP` ステップ（`.github/workflows/scenario-builder.yml`）と同じで、ZIP を展開して `ScenarioBuilder.exe` を起動する Windows スモークテストです。
 
 ## REFACTOR-05 Detector 実装を種類別に分割し、画像処理共通部を整理する
 
@@ -163,7 +170,7 @@ Pop-Location
 ```powershell
 cmake --preset core-release
 cmake --build --preset core-release --parallel
-ctest --preset core-release -R "Detector|FrameCache|RecordedPipeline"
+ctest --preset core-release -R "Detector|FrameCache|RecordedPipeline|recorded_pipeline_repeat"
 ```
 
 ## REFACTOR-06 History plot のデータ生成と描画・操作を分離する
@@ -191,7 +198,7 @@ ctest --preset core-release -R "Detector|FrameCache|RecordedPipeline"
 ```powershell
 cmake --preset full
 cmake --build --preset full --parallel
-ctest --preset full -R "HistoryPlot|Ui"
+ctest --preset full -R "^(HistoryPlot|MonitorModel|ProfileDocument|ProfilePreview|ProfileSourceSwitching|NdiDiscoveryWorker|ImGuiLabels|Text)\."
 ```
 
 ## 今回はチケット化しない候補
@@ -199,4 +206,3 @@ ctest --preset full -R "HistoryPlot|Ui"
 - `InstanceRuntime` の接続ループとアクション確認状態の分割は価値があるが、スレッド境界と再接続の仕様を先に characterization test で固定する必要がある。
 - `ScenarioRuntime` の状態機械の分割は、LiveSplit.Bridge の遷移タイミングを確認してから行う。
 - YAML スキーマ知識のコア / エディター / フロントエンド間の共通化は、互換性への影響が大きいため、上記の分割が完了した後に別途設計する。
-
