@@ -1,0 +1,71 @@
+#include "scenario_builder_bridge.hpp"
+
+#include <exception>
+#include <string>
+#include <utility>
+
+namespace divergencesplitter::scenario_builder {
+namespace {
+
+using nlohmann::json;
+
+json error_message(const std::string& message) {
+    return json{{"type", "error"}, {"message", message}};
+}
+
+}  // namespace
+
+ScenarioBuilderBridgeResult ScenarioBuilderBridge::handle_message(std::string_view text) {
+    ScenarioBuilderBridgeResult result;
+    try {
+        const json message = json::parse(text.begin(), text.end());
+        const std::string type = message.value("type", std::string{});
+        if (type == "ready") {
+            if (application_.smoke_test()) {
+                result.exit_code = 0;
+            }
+            try {
+                result.messages.push_back(application_.state());
+            } catch (const std::exception& error) {
+                result.messages.push_back(error_message(error.what()));
+            }
+            return result;
+        }
+
+        ScenarioBuilderOperationResult operation;
+        if (type == "command") {
+            operation = application_.apply_command(message.at("command"));
+        } else if (type == "new") {
+            operation = application_.new_document();
+        } else if (type == "openWorkspace") {
+            operation = application_.open_workspace();
+        } else if (type == "openScenario") {
+            operation = application_.open_scenario(
+                message.value("name", std::string{})
+            );
+        } else if (type == "open") {
+            operation = application_.open_scenario_dialog();
+        } else if (type == "addAsset") {
+            operation = application_.add_asset();
+        } else if (type == "pickInputImage") {
+            operation = application_.pick_input_image();
+        } else if (type == "loadReferenceImage") {
+            operation = application_.load_reference_image(
+                message.value("reference", std::string{})
+            );
+        } else if (type == "save" || type == "saveAs") {
+            operation = application_.save(type == "saveAs");
+        } else {
+            return result;
+        }
+
+        result.messages = std::move(operation.messages);
+        result.title = std::move(operation.title);
+        return result;
+    } catch (const std::exception& error) {
+        result.messages.push_back(error_message(error.what()));
+        return result;
+    }
+}
+
+}  // namespace divergencesplitter::scenario_builder

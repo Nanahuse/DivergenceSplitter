@@ -71,6 +71,24 @@ target_link_libraries(divergencesplitter_scenario_workspace_tests
 )
 gtest_discover_tests(divergencesplitter_scenario_workspace_tests)
 
+add_executable(divergencesplitter_scenario_builder_tests
+    scenario-editor/scenario_builder_bridge_tests.cpp
+    ${PROJECT_SOURCE_DIR}/apps/scenario-builder/native/image_data_url.cpp
+    ${PROJECT_SOURCE_DIR}/apps/scenario-builder/native/scenario_builder_application.cpp
+    ${PROJECT_SOURCE_DIR}/apps/scenario-builder/native/scenario_builder_bridge.cpp
+)
+target_compile_features(divergencesplitter_scenario_builder_tests PRIVATE cxx_std_23)
+target_include_directories(divergencesplitter_scenario_builder_tests PRIVATE
+    "${PROJECT_SOURCE_DIR}/apps/scenario-builder/native"
+)
+target_link_libraries(divergencesplitter_scenario_builder_tests
+    PRIVATE
+        divergencesplitter::scenario_editor
+        divergencesplitter_test_support
+        GTest::gtest_main
+)
+gtest_discover_tests(divergencesplitter_scenario_builder_tests)
+
 add_executable(divergencesplitter_ndi_loopback_tests integration/ndi_loopback_tests.cpp)
 target_include_directories(divergencesplitter_ndi_loopback_tests SYSTEM PRIVATE
     "${PROJECT_SOURCE_DIR}/third_party/ndi/include")

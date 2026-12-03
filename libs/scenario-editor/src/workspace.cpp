@@ -334,12 +334,17 @@ std::filesystem::path ScenarioWorkspace::resolve_asset_reference(
 
 bool ScenarioWorkspace::contains(const std::filesystem::path& path) const {
     std::error_code error;
-    const auto canonical = std::filesystem::weakly_canonical(path, error);
+    auto canonical = std::filesystem::weakly_canonical(path, error);
     if (error) {
-        return false;
+        error.clear();
+        const auto parent = std::filesystem::weakly_canonical(path.parent_path(), error);
+        if (error) {
+            return false;
+        }
+        canonical = parent / path.filename();
     }
-    const auto relative = std::filesystem::relative(canonical, root_, error);
-    if (error || relative.is_absolute()) {
+    const auto relative = canonical.lexically_relative(root_);
+    if (relative.empty() || relative.is_absolute()) {
         return false;
     }
     const auto first = relative.begin();

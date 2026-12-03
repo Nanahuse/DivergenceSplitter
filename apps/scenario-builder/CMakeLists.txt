@@ -95,9 +95,18 @@ set(_scenario_builder_frontend "${CMAKE_CURRENT_SOURCE_DIR}/frontend")
 set(_scenario_builder_frontend_build "${CMAKE_CURRENT_BINARY_DIR}/frontend")
 
 add_executable(ScenarioBuilder WIN32
+    native/image_data_url.cpp
+    native/image_data_url.hpp
     native/main.cpp
+    native/scenario_builder_application.cpp
+    native/scenario_builder_application.hpp
+    native/scenario_builder_bridge.cpp
+    native/scenario_builder_bridge.hpp
+    native/scenario_builder_platform.hpp
     native/webview_host.cpp
     native/webview_host.hpp
+    native/win32_scenario_builder_platform.cpp
+    native/win32_scenario_builder_platform.hpp
     resources/app.rc
 )
 target_include_directories(ScenarioBuilder PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/resources")
