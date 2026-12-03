@@ -35,3 +35,5 @@ Compress-Archive -Path "build/scenario-builder-dist/*" -DestinationPath "build/S
 - [`apps/divergencesplitter/`](../apps/divergencesplitter) に Windows UI とアイコン、[`apps/scenario-builder/`](../apps/scenario-builder) に WebView2 ホストと React フロントエンドがあります。
 - [`libs/`](../libs) の `core` は判定とシナリオを扱い、`capture` はカメラ、動画、NDI 入力を扱います。`runtime` はシナリオ実行と LiveSplit との接続、`scenario-editor` はシナリオ編集を担当します。公開ヘッダーは各ライブラリの `include/divergencesplitter/` にあります。
 - [`tests/`](../tests) にはモジュールごとのテスト、アプリやライブラリを組み合わせた統合テスト、共通のテスト補助コードがあります。
+
+構造改善の候補と進め方は [リファクタリング Backlog](refactoring-backlog.md) にまとめています。
