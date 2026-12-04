@@ -34,6 +34,8 @@ public:
     [[nodiscard]] Profile draft_profile() const;
 
 private:
+    friend struct ProfilePageTestAccess;
+
     void draw_toolbar();
     void draw_input_tab();
     void draw_source_controls();

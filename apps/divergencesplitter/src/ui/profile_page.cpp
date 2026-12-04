@@ -104,6 +104,9 @@ void ProfilePage::resume_preview() {
 void ProfilePage::update(bool visible, double now) {
     if (!visible) {
         preview_.update(app_->document().draft.source, false, false, now);
+        preview_texture_.clear();
+        preview_texture_status_.clear();
+        next_texture_ = 0.0;
         return;
     }
 
