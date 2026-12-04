@@ -270,8 +270,8 @@ ScenarioBuilderOperationResult ScenarioBuilderApplication::save(bool force_picke
     return result;
 }
 
-json ScenarioBuilderApplication::state() const {
-    return state_for(session_, workspace_);
+json ScenarioBuilderApplication::state(bool tolerate_listing_errors) const {
+    return state_for(session_, workspace_, tolerate_listing_errors);
 }
 
 std::string ScenarioBuilderApplication::window_title() const {

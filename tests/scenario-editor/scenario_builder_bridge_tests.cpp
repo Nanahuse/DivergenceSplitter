@@ -308,7 +308,7 @@ TEST(ScenarioEditorBridge, ReadyPublishesStateAndRequestsSmokeExit) {
     EXPECT_FALSE(interactive_result.exit_code.has_value());
 }
 
-TEST(ScenarioEditorBridge, ReadyStillRequestsSmokeExitWhenStatePublishingFails) {
+TEST(ScenarioEditorBridge, ReadyPublishesWarningAndRequestsSmokeExitWhenWorkspaceDisappears) {
     TemporaryDirectory workspace_directory;
     Harness harness({}, true);
     harness.platform.workspace_path = workspace_directory.path();
@@ -320,8 +320,9 @@ TEST(ScenarioEditorBridge, ReadyStillRequestsSmokeExitWhenStatePublishingFails) 
 
     const auto result = harness.send(json{{"type", "ready"}});
     ASSERT_EQ(result.messages.size(), 1U);
-    EXPECT_EQ(result.messages[0]["type"], "error");
-    EXPECT_EQ(result.messages[0]["scope"], "state");
+    EXPECT_EQ(result.messages[0]["type"], "state");
+    ASSERT_FALSE(result.messages[0]["workspace"].is_null());
+    EXPECT_EQ(result.messages[0]["warning"], "Asset directory leaves the workspace");
     ASSERT_TRUE(result.exit_code.has_value());
     EXPECT_EQ(*result.exit_code, 0);
 }
@@ -1193,6 +1194,36 @@ TEST(ScenarioEditorBridge, InitialDocumentOpensSessionAndWorkspace) {
     EXPECT_FALSE(application.session().dirty);
     EXPECT_TRUE(application.workspace().is_open());
     EXPECT_EQ(application.workspace().root(), canonical_path(directory.path()));
+}
+
+TEST(ScenarioEditorBridge, ReadyPublishesLoadedDocumentWhenWorkspaceListingIsDenied) {
+#ifdef _WIN32
+    TemporaryDirectory directory;
+    const auto scenario_path = directory.path() / "scene.yaml";
+    write_scenario(scenario_path);
+    ASSERT_TRUE(std::filesystem::create_directories(directory.path() / "Asset"));
+
+    DirectoryListingDenial denial(directory.path());
+    if (!denial.active()) {
+        GTEST_SKIP() << denial.error();
+    }
+
+    Harness harness(scenario_path);
+    EXPECT_TRUE(harness.platform.warnings.empty());
+    EXPECT_EQ(harness.application.session().path, scenario_path);
+
+    const auto result = harness.send(json{{"type", "ready"}});
+    ASSERT_EQ(result.messages.size(), 1U);
+    ASSERT_EQ(result.messages[0]["type"], "state");
+    EXPECT_EQ(result.messages[0]["document"]["path"], path_to_utf8(scenario_path));
+    EXPECT_FALSE(result.messages[0]["document"]["dirty"].get<bool>());
+    ASSERT_FALSE(result.messages[0]["workspace"].is_null());
+    EXPECT_TRUE(result.messages[0]["workspace"]["scenarios"].empty());
+    EXPECT_TRUE(result.messages[0]["workspace"]["assets"].empty());
+    EXPECT_EQ(result.messages[0]["warning"], "could not list workspace scenarios");
+#else
+    GTEST_SKIP() << "directory permission denial is Windows-specific";
+#endif
 }
 
 }  // namespace

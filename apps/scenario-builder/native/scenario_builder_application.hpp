@@ -51,7 +51,7 @@ public:
     );
     [[nodiscard]] ScenarioBuilderOperationResult save(bool force_picker);
 
-    [[nodiscard]] nlohmann::json state() const;
+    [[nodiscard]] nlohmann::json state(bool tolerate_listing_errors = false) const;
     [[nodiscard]] std::string window_title() const;
     [[nodiscard]] bool smoke_test() const noexcept { return smoke_test_; }
     [[nodiscard]] const scenario_editor::EditorSession& session() const noexcept {

@@ -72,7 +72,7 @@ ScenarioBuilderBridgeResult ScenarioBuilderBridge::handle_message(std::string_vi
                 result.exit_code = 0;
             }
             try {
-                result.messages.push_back(application_.state());
+                result.messages.push_back(application_.state(true));
             } catch (const std::exception& error) {
                 result.messages.push_back(state_error_message(error.what()));
             }
