@@ -2,9 +2,9 @@
 
 #include <cstdio>
 #include <utility>
-#include <variant>
 
 #include "divergencesplitter/capture/ndi.hpp"
+#include "divergencesplitter/capture/source_readiness.hpp"
 
 namespace divergencesplitter::ui {
 
@@ -116,15 +116,9 @@ void ProfilePreviewController::stop() {
 }
 
 bool ProfilePreviewController::source_ready(const SourceConfiguration& source) {
-    if (std::holds_alternative<CameraSourceConfiguration>(source)) {
-        const auto& camera = std::get<CameraSourceConfiguration>(source);
-        return !camera.device.name.empty() && camera.mode.width > 0 &&
-               camera.mode.height > 0 && camera.mode.fps > 0.0;
-    }
-    if (std::holds_alternative<VideoSourceConfiguration>(source)) {
-        return !std::get<VideoSourceConfiguration>(source).path.empty();
-    }
-    return ndi_enabled() && !std::get<NdiSourceConfiguration>(source).name.empty();
+    SourceReadinessEnvironment environment;
+    environment.ndi_available = ndi_enabled();
+    return check_source_readiness(source, environment).ready();
 }
 
 }  // namespace divergencesplitter::ui

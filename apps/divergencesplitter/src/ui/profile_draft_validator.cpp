@@ -1,8 +1,8 @@
 #include "profile_draft_validator.hpp"
 
 #include <utility>
-#include <variant>
 
+#include "divergencesplitter/capture/source_readiness.hpp"
 #include "divergencesplitter/runtime/session.hpp"
 #include "divergencesplitter/text.hpp"
 
@@ -20,6 +20,39 @@ ProfileValidationResult invalid(std::string message) {
     return {false, std::move(message)};
 }
 
+ProfileValidationResult invalid_source(
+    SourceReadinessIssue issue,
+    const ProfileValidationEnvironment& environment
+) {
+    switch (issue) {
+        case SourceReadinessIssue::camera_device_name_missing:
+            return invalid("A camera device name is required. Use Detect cameras to select one.");
+        case SourceReadinessIssue::camera_capture_mode_invalid:
+            return invalid(
+                "A camera capture mode is required. Use Detect cameras to select one."
+            );
+        case SourceReadinessIssue::camera_subtype_guid_missing:
+            return invalid(
+                "A camera subtype GUID is required. Use Detect cameras to select a mode."
+            );
+        case SourceReadinessIssue::video_path_missing:
+            return invalid("A video file path is required.");
+        case SourceReadinessIssue::video_path_invalid:
+            return invalid("The video file path is invalid.");
+        case SourceReadinessIssue::video_path_not_absolute:
+            return invalid("The video file path must be absolute.");
+        case SourceReadinessIssue::ndi_runtime_unavailable:
+            return invalid(
+                "NDI Runtime is unavailable: " + environment.ndi_unavailable_message
+            );
+        case SourceReadinessIssue::ndi_source_name_missing:
+            return invalid("An NDI source name is required.");
+        case SourceReadinessIssue::none:
+            return {true, {}};
+    }
+    return {true, {}};
+}
+
 }  // namespace
 
 ProfileDraftValidator::ProfileDraftValidator(ScenarioLoader scenario_loader)
@@ -31,40 +64,11 @@ ProfileValidationResult ProfileDraftValidator::validate(
     const Profile& profile,
     const ProfileValidationEnvironment& environment
 ) const {
-    if (std::holds_alternative<CameraSourceConfiguration>(profile.source)) {
-        const auto& camera = std::get<CameraSourceConfiguration>(profile.source);
-        if (camera.device.name.empty()) {
-            return invalid("A camera device name is required. Use Detect cameras to select one.");
-        }
-        if (camera.mode.width <= 0 || camera.mode.height <= 0 || camera.mode.fps <= 0.0) {
-            return invalid(
-                "A camera capture mode is required. Use Detect cameras to select one."
-            );
-        }
-        if (camera.mode.subtype_guid.empty()) {
-            return invalid(
-                "A camera subtype GUID is required. Use Detect cameras to select a mode."
-            );
-        }
-    }
-    if (std::holds_alternative<NdiSourceConfiguration>(profile.source)) {
-        if (!environment.ndi_available) {
-            return invalid(
-                "NDI Runtime is unavailable: " + environment.ndi_unavailable_message
-            );
-        }
-        if (std::get<NdiSourceConfiguration>(profile.source).name.empty()) {
-            return invalid("An NDI source name is required.");
-        }
-    }
-    if (std::holds_alternative<VideoSourceConfiguration>(profile.source)) {
-        const auto& video = std::get<VideoSourceConfiguration>(profile.source);
-        if (video.path.empty()) {
-            return invalid("A video file path is required.");
-        }
-        if (!path_from_utf8(video.path).is_absolute()) {
-            return invalid("The video file path must be absolute.");
-        }
+    SourceReadinessEnvironment source_environment;
+    source_environment.ndi_available = environment.ndi_available;
+    const auto readiness = check_source_readiness(profile.source, source_environment);
+    if (!readiness.ready()) {
+        return invalid_source(readiness.issue, environment);
     }
 
     if (profile.instances.empty()) {
