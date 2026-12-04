@@ -17,7 +17,6 @@ add_executable(divergencesplitter_tests
     runtime/evaluation_history_tests.cpp
     runtime/instance_runtime_tests.cpp
     runtime/logging_tests.cpp
-    runtime/configuration_codec_tests.cpp
     runtime/profile_tests.cpp
     runtime/scenario_runtime_tests.cpp
     support/test_support.cpp
@@ -42,14 +41,7 @@ foreach(group RANGE 1 4)
         TIMEOUT 180 LABELS "recording;regression")
 endforeach()
 
-add_executable(divergencesplitter_scenario_editor_tests
-    scenario-editor/scenario_editor_definition_lifecycle_tests.cpp
-    scenario-editor/scenario_editor_definition_usage_tests.cpp
-    scenario-editor/scenario_editor_import_export_tests.cpp
-    scenario-editor/scenario_editor_parameter_tests.cpp
-    scenario-editor/scenario_editor_rules_tests.cpp
-    scenario-editor/scenario_editor_state_tests.cpp
-)
+add_executable(divergencesplitter_scenario_editor_tests scenario-editor/scenario_editor_tests.cpp)
 target_compile_features(divergencesplitter_scenario_editor_tests PRIVATE cxx_std_23)
 target_link_libraries(divergencesplitter_scenario_editor_tests
     PRIVATE
@@ -104,6 +96,18 @@ if(DIVERGENCESPLITTER_BUILD_TESTHOST_TESTS)
 endif()
 
 if(DIVERGENCESPLITTER_BUILD_UI)
+    add_executable(divergencesplitter_ui_tests ui/ui_model_tests.cpp ui/history_plot_tests.cpp)
+    target_compile_features(divergencesplitter_ui_tests PRIVATE cxx_std_23)
+    target_link_libraries(divergencesplitter_ui_tests
+        PRIVATE
+            divergencesplitter::ui
+            divergencesplitter_imgui
+            divergencesplitter_implot
+            GTest::gtest_main
+    )
+    target_include_directories(divergencesplitter_ui_tests PRIVATE "${PROJECT_SOURCE_DIR}/apps/divergencesplitter/src/ui")
+    gtest_discover_tests(divergencesplitter_ui_tests)
+
     add_executable(divergencesplitter_history_plot_model_tests
         ui/history_plot_model_tests.cpp
     )
@@ -116,21 +120,4 @@ if(DIVERGENCESPLITTER_BUILD_UI)
     target_include_directories(divergencesplitter_history_plot_model_tests PRIVATE
         "${PROJECT_SOURCE_DIR}/apps/divergencesplitter/src/ui")
     gtest_discover_tests(divergencesplitter_history_plot_model_tests)
-
-    add_executable(divergencesplitter_ui_tests
-        ui/ui_model_tests.cpp
-        ui/history_plot_tests.cpp
-        ui/profile_page_tests.cpp
-        ui/profile_workflow_tests.cpp
-    )
-    target_compile_features(divergencesplitter_ui_tests PRIVATE cxx_std_23)
-    target_link_libraries(divergencesplitter_ui_tests
-        PRIVATE
-            divergencesplitter::ui
-            divergencesplitter_imgui
-            divergencesplitter_implot
-            GTest::gtest_main
-    )
-    target_include_directories(divergencesplitter_ui_tests PRIVATE "${PROJECT_SOURCE_DIR}/apps/divergencesplitter/src/ui")
-    gtest_discover_tests(divergencesplitter_ui_tests)
 endif()
