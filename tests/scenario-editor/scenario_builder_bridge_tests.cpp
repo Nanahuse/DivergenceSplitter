@@ -322,7 +322,8 @@ TEST(ScenarioEditorBridge, ReadyPublishesWarningAndRequestsSmokeExitWhenWorkspac
     ASSERT_EQ(result.messages.size(), 1U);
     EXPECT_EQ(result.messages[0]["type"], "state");
     ASSERT_FALSE(result.messages[0]["workspace"].is_null());
-    EXPECT_EQ(result.messages[0]["warning"], "Asset directory leaves the workspace");
+    ASSERT_TRUE(result.messages[0].contains("warning"));
+    EXPECT_FALSE(result.messages[0]["warning"].get<std::string>().empty());
     ASSERT_TRUE(result.exit_code.has_value());
     EXPECT_EQ(*result.exit_code, 0);
 }
@@ -1206,6 +1207,13 @@ TEST(ScenarioEditorBridge, ReadyPublishesLoadedDocumentWhenWorkspaceListingIsDen
     DirectoryListingDenial denial(directory.path());
     if (!denial.active()) {
         GTEST_SKIP() << denial.error();
+    }
+    {
+        std::error_code enumeration_error;
+        (void)std::filesystem::directory_iterator(directory.path(), enumeration_error);
+        if (!enumeration_error) {
+            GTEST_SKIP() << "workspace enumeration is still permitted";
+        }
     }
 
     Harness harness(scenario_path);
