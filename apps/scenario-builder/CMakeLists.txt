@@ -102,6 +102,7 @@ add_executable(ScenarioBuilder WIN32
     native/scenario_builder_application.hpp
     native/scenario_builder_bridge.cpp
     native/scenario_builder_bridge.hpp
+    native/scenario_builder_error.hpp
     native/scenario_builder_platform.hpp
     native/webview_host.cpp
     native/webview_host.hpp

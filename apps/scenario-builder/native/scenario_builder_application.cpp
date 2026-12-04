@@ -5,6 +5,7 @@
 #include <utility>
 
 #include "image_data_url.hpp"
+#include "scenario_builder_error.hpp"
 
 namespace divergencesplitter::scenario_builder {
 namespace {
@@ -17,14 +18,6 @@ using scenario_editor::new_editor_session;
 using scenario_editor::open_editor_session;
 using scenario_editor::path_to_utf8;
 using scenario_editor::save_editor_session;
-
-json error_message(const std::string& message) {
-    return json{{"type", "error"}, {"message", message}};
-}
-
-json state_error_message(const std::string& message) {
-    return json{{"type", "error"}, {"message", message}, {"scope", "state"}};
-}
 
 }  // namespace
 
@@ -131,7 +124,7 @@ ScenarioBuilderOperationResult ScenarioBuilderApplication::open_workspace() {
         result.messages.push_back(std::move(candidate_state));
     } catch (const std::exception& error) {
         result.messages.push_back(
-            publishing_state ? state_error_message(error.what()) : error_message(error.what())
+            error_message(error.what(), publishing_state)
         );
     }
     return result;
@@ -340,7 +333,7 @@ void ScenarioBuilderApplication::append_state_or_error(
     try {
         result.messages.push_back(state_for(session_, workspace_, tolerate_listing_errors));
     } catch (const std::exception& error) {
-        result.messages.push_back(state_error_message(error.what()));
+        result.messages.push_back(error_message(error.what(), true));
     }
 }
 

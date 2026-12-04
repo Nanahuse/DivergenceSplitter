@@ -9,32 +9,12 @@
 #include <stdexcept>
 #include <string>
 
+#include "divergencesplitter/text.hpp"
+
 namespace divergencesplitter::scenario_builder {
 namespace {
 
 using Microsoft::WRL::ComPtr;
-
-std::wstring to_wide(std::string_view text) {
-    if (text.empty()) {
-        return {};
-    }
-    const int length = MultiByteToWideChar(
-        CP_UTF8, MB_ERR_INVALID_CHARS, text.data(), static_cast<int>(text.size()), nullptr, 0
-    );
-    if (length <= 0) {
-        return L"invalid UTF-8";
-    }
-    std::wstring result(static_cast<std::size_t>(length), L'\0');
-    MultiByteToWideChar(
-        CP_UTF8,
-        MB_ERR_INVALID_CHARS,
-        text.data(),
-        static_cast<int>(text.size()),
-        result.data(),
-        length
-    );
-    return result;
-}
 
 std::filesystem::path run_open_dialog(
     HWND owner,
