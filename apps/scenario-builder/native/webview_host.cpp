@@ -331,7 +331,7 @@ private:
             );
             webview_->Navigate(L"https://app.local/index.html");
         } catch (const std::exception& error) {
-            const std::wstring message = to_wide(error.what());
+            const std::wstring message = to_wide_strict(error.what(), L"invalid UTF-8");
             webview_failed(message.c_str());
         }
     }
@@ -363,7 +363,7 @@ private:
         if (!webview_) {
             return;
         }
-        const std::wstring serialized = to_wide(message);
+        const std::wstring serialized = to_wide_strict(message, L"invalid UTF-8");
         webview_->PostWebMessageAsJson(serialized.c_str());
     }
 
@@ -372,7 +372,7 @@ private:
     }
 
     void update_title(const std::string& title) {
-        SetWindowTextW(window_, to_wide(title).c_str());
+        SetWindowTextW(window_, to_wide_strict(title, L"invalid UTF-8").c_str());
     }
 
     Win32ScenarioBuilderPlatform platform_;
@@ -395,7 +395,7 @@ int run_scenario_builder(
         return host.run();
     } catch (const std::exception& error) {
         if (!smoke_test) {
-            const std::wstring message = to_wide(error.what());
+            const std::wstring message = to_wide_strict(error.what(), L"invalid UTF-8");
             MessageBoxW(
                 nullptr,
                 message.c_str(),

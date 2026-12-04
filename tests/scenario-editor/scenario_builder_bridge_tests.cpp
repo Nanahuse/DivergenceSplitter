@@ -21,6 +21,7 @@
 #include <nlohmann/json.hpp>
 
 #include "divergencesplitter/scenario/editor/document.hpp"
+#include "divergencesplitter/text.hpp"
 #include "scenario_builder_application.hpp"
 #include "scenario_builder_bridge.hpp"
 #include "scenario_builder_error.hpp"
@@ -382,6 +383,25 @@ TEST(ScenarioEditorBridge, ResponseSerializationKeepsMessagesAfterInvalidUtf8) {
     const auto added = json::parse(prepared.messages[1]);
     EXPECT_EQ(added["type"], "assetAdded");
     EXPECT_EQ(added["asset"], "Asset/source.png");
+}
+
+TEST(ScenarioEditorBridge, NativeDiagnosticsFallbackOnMalformedUtf8) {
+    const std::string malformed{"\x81\x40", 2};
+    EXPECT_EQ(
+        divergencesplitter::to_wide_strict(malformed, L"invalid UTF-8"),
+        L"invalid UTF-8"
+    );
+    EXPECT_EQ(
+        divergencesplitter::to_wide_strict(
+            "\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E",
+            L"invalid UTF-8"
+        ),
+        L"\u65E5\u672C\u8A9E"
+    );
+    EXPECT_EQ(
+        divergencesplitter::to_wide_strict("valid diagnostic", L"invalid UTF-8"),
+        L"valid diagnostic"
+    );
 }
 
 TEST(ScenarioEditorBridge, CommandCommitsOnlyWhenValid) {

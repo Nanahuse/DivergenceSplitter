@@ -140,12 +140,12 @@ DiscardChangesDecision Win32ScenarioBuilderPlatform::confirm_discard_changes() {
 }
 
 void Win32ScenarioBuilderPlatform::show_warning(std::string_view message) {
-    const std::wstring text = to_wide(message);
+    const std::wstring text = to_wide_strict(message, L"invalid UTF-8");
     MessageBoxW(owner_, text.c_str(), L"Scenario Builder", MB_ICONWARNING);
 }
 
 void Win32ScenarioBuilderPlatform::show_error(std::string_view message) {
-    const std::wstring text = to_wide(message);
+    const std::wstring text = to_wide_strict(message, L"invalid UTF-8");
     MessageBoxW(owner_, text.c_str(), L"Scenario Builder", MB_ICONERROR);
 }
 
