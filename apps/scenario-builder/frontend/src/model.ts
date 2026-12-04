@@ -116,6 +116,7 @@ export interface EditorState {
   document: ScenarioDocument;
   canUndo: boolean;
   canRedo: boolean;
+  warning?: string;
 }
 
 export interface HostError {

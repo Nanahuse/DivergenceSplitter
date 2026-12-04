@@ -86,7 +86,7 @@ ScenarioBuilderOperationResult ScenarioBuilderApplication::apply_command(
 ) {
     EditorSession next = session_;
     apply_editor_command(next, command);
-    json state = state_for(next, workspace_);
+    json state = state_for(next, workspace_, true);
     session_ = std::move(next);
     ScenarioBuilderOperationResult result;
     result.messages.push_back(std::move(state));
@@ -147,9 +147,11 @@ ScenarioBuilderOperationResult ScenarioBuilderApplication::open_scenario(
     }
     try {
         const auto path = workspace_.scenario_path(name);
-        session_ = open_editor_session(path, workspace_.root());
+        EditorSession candidate_session = open_editor_session(path, workspace_.root());
+        json candidate_state = state_for(candidate_session, workspace_);
+        session_ = std::move(candidate_session);
         result.title = window_title();
-        append_state_or_error(result);
+        result.messages.push_back(std::move(candidate_state));
     } catch (const std::exception& error) {
         result.messages.push_back(error_message(error.what()));
     }
@@ -168,14 +170,18 @@ ScenarioBuilderOperationResult ScenarioBuilderApplication::open_scenario_dialog(
         return result;
     }
     try {
+        scenario_editor::ScenarioWorkspace candidate_workspace = workspace_;
         if (!workspace_.is_open()) {
-            workspace_.open(path.parent_path());
+            candidate_workspace.open(path.parent_path());
         } else {
-            workspace_.validate_scenario_destination(path);
+            candidate_workspace.validate_scenario_destination(path);
         }
-        session_ = open_editor_session(path, workspace_.root());
+        EditorSession candidate_session = open_editor_session(path, candidate_workspace.root());
+        json candidate_state = state_for(candidate_session, candidate_workspace);
+        workspace_ = std::move(candidate_workspace);
+        session_ = std::move(candidate_session);
         result.title = window_title();
-        append_state_or_error(result);
+        result.messages.push_back(std::move(candidate_state));
     } catch (const std::exception& error) {
         result.messages.push_back(error_message(error.what()));
     }
@@ -275,24 +281,52 @@ std::string ScenarioBuilderApplication::window_title() const {
 
 json ScenarioBuilderApplication::state_for(
     const EditorSession& session,
-    const scenario_editor::ScenarioWorkspace& workspace
+    const scenario_editor::ScenarioWorkspace& workspace,
+    bool tolerate_listing_errors
 ) const {
     json state = editor_state_json(session);
     state["type"] = "state";
-    state["workspace"] = workspace.is_open() ? workspace_json(workspace) : json(nullptr);
+    if (workspace.is_open()) {
+        std::string warning;
+        state["workspace"] = workspace_json(workspace, tolerate_listing_errors, warning);
+        if (!warning.empty()) {
+            state["warning"] = warning;
+        }
+    } else {
+        state["workspace"] = json(nullptr);
+    }
     return state;
 }
 
 json ScenarioBuilderApplication::workspace_json(
-    const scenario_editor::ScenarioWorkspace& workspace
+    const scenario_editor::ScenarioWorkspace& workspace,
+    bool tolerate_listing_errors,
+    std::string& warning
 ) const {
     json result{
         {"root", path_to_utf8(workspace.root())},
-        {"assets", workspace.list_assets()},
+        {"assets", json::array()},
         {"scenarios", json::array()},
     };
-    for (const auto& scenario : workspace.list_scenarios()) {
-        result["scenarios"].push_back(path_to_utf8(scenario));
+    try {
+        result["assets"] = workspace.list_assets();
+    } catch (const std::exception& error) {
+        if (!tolerate_listing_errors) {
+            throw;
+        }
+        warning = error.what();
+    }
+    try {
+        for (const auto& scenario : workspace.list_scenarios()) {
+            result["scenarios"].push_back(path_to_utf8(scenario));
+        }
+    } catch (const std::exception& error) {
+        if (!tolerate_listing_errors) {
+            throw;
+        }
+        if (warning.empty()) {
+            warning = error.what();
+        }
     }
     return result;
 }

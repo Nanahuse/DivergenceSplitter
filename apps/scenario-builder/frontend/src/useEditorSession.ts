@@ -110,7 +110,7 @@ export function useEditorSession() {
           }
         }
         setState(nextState);
-        setError(null);
+        setError(nextState.warning ?? null);
       },
       onError(hostError) {
         if (!isStatePublicationError(hostError)) {

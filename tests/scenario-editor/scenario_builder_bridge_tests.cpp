@@ -69,6 +69,19 @@ void write_scenario(const std::filesystem::path& path) {
     save_editor_session(session, path);
 }
 
+void write_image_scenario(const std::filesystem::path& path) {
+    std::ofstream stream{path, std::ios::binary};
+    ASSERT_TRUE(stream.good());
+    stream << "start_condition:\n"
+              "  type: detected\n"
+              "  minimum_score: 0.9\n"
+              "  detector:\n"
+              "    type: template_match\n"
+              "    reference: reference.png\n"
+              "splits: []\n";
+    ASSERT_TRUE(stream.good());
+}
+
 std::filesystem::path canonical_path(const std::filesystem::path& path) {
     return std::filesystem::weakly_canonical(path);
 }
@@ -644,6 +657,79 @@ TEST(ScenarioEditorBridge, OpenScenarioByNameUsesWorkspaceRoot) {
     EXPECT_EQ(*result.title, "Scenario Builder - level.yaml");
 }
 
+TEST(ScenarioEditorBridge, OpenScenarioEnumerationFailureKeepsActiveDocument) {
+#ifdef _WIN32
+    TemporaryDirectory workspace_directory;
+    const auto first = workspace_directory.path() / "first.yaml";
+    const auto second = workspace_directory.path() / "second.yaml";
+    write_scenario(first);
+    write_scenario(second);
+
+    Harness harness;
+    harness.platform.workspace_path = workspace_directory.path();
+    (void)harness.send(json{{"type", "openWorkspace"}});
+    const auto opened = harness.send(json{
+        {"type", "openScenario"},
+        {"name", "first.yaml"},
+    });
+    ASSERT_EQ(opened.messages.size(), 1U);
+    EXPECT_EQ(harness.application.session().path, canonical_path(first));
+
+    DirectoryListingDenial denial(workspace_directory.path() / "Asset");
+    if (!denial.active()) {
+        GTEST_SKIP() << denial.error();
+    }
+
+    const auto result = harness.send(json{
+        {"type", "openScenario"},
+        {"name", "second.yaml"},
+    });
+    ASSERT_EQ(result.messages.size(), 1U);
+    EXPECT_EQ(result.messages[0]["type"], "error");
+    EXPECT_EQ(result.messages[0]["message"], "could not list workspace assets");
+    EXPECT_EQ(harness.application.session().path, canonical_path(first));
+    EXPECT_FALSE(result.title.has_value());
+#else
+    GTEST_SKIP() << "directory permission denial is Windows-specific";
+#endif
+}
+
+TEST(ScenarioEditorBridge, OpenDialogEnumerationFailureKeepsActiveDocument) {
+#ifdef _WIN32
+    TemporaryDirectory workspace_directory;
+    const auto first = workspace_directory.path() / "first.yaml";
+    const auto second = workspace_directory.path() / "second.yaml";
+    write_scenario(first);
+    write_scenario(second);
+
+    Harness harness;
+    harness.platform.workspace_path = workspace_directory.path();
+    (void)harness.send(json{{"type", "openWorkspace"}});
+    const auto opened = harness.send(json{
+        {"type", "openScenario"},
+        {"name", "first.yaml"},
+    });
+    ASSERT_EQ(opened.messages.size(), 1U);
+    EXPECT_EQ(harness.application.session().path, canonical_path(first));
+
+    DirectoryListingDenial denial(workspace_directory.path() / "Asset");
+    if (!denial.active()) {
+        GTEST_SKIP() << denial.error();
+    }
+    harness.platform.open_path = second;
+
+    const auto result = harness.send(json{{"type", "open"}});
+    ASSERT_EQ(result.messages.size(), 1U);
+    EXPECT_EQ(result.messages[0]["type"], "error");
+    EXPECT_EQ(result.messages[0]["message"], "could not list workspace assets");
+    EXPECT_EQ(harness.application.session().path, canonical_path(first));
+    EXPECT_FALSE(result.title.has_value());
+    EXPECT_EQ(harness.platform.open_calls, 1);
+#else
+    GTEST_SKIP() << "directory permission denial is Windows-specific";
+#endif
+}
+
 TEST(ScenarioEditorBridge, OpenScenarioWithoutWorkspaceReturnsError) {
     Harness harness;
     const auto result = harness.send(json{
@@ -773,7 +859,12 @@ TEST(ScenarioEditorBridge, AddAssetAcknowledgesImportAfterStatePublicationError)
     TemporaryDirectory source_directory;
     Harness harness;
     harness.platform.workspace_path = workspace_directory.path();
+    write_image_scenario(workspace_directory.path() / "level.yaml");
     (void)harness.send(json{{"type", "openWorkspace"}});
+    (void)harness.send(json{
+        {"type", "openScenario"},
+        {"name", "level.yaml"},
+    });
 
     const auto source = source_directory.path() / "source.png";
     write_image(source);
@@ -793,6 +884,22 @@ TEST(ScenarioEditorBridge, AddAssetAcknowledgesImportAfterStatePublicationError)
     EXPECT_TRUE(std::filesystem::is_regular_file(
         workspace_directory.path() / "Asset" / "source.png"
     ));
+
+    const auto stored = harness.send(json{
+        {"type", "command"},
+        {"command", json{
+            {"type", "set_value"},
+            {"path", json::array({"start_condition", "detector", "reference"})},
+            {"value", "Asset/source.png"},
+        }},
+    });
+    ASSERT_EQ(stored.messages.size(), 1U);
+    EXPECT_EQ(stored.messages[0]["type"], "state");
+    EXPECT_EQ(stored.messages[0]["warning"], "could not list workspace scenarios");
+    EXPECT_EQ(
+        stored.messages[0]["document"]["start_condition"]["detector"]["reference"],
+        "Asset/source.png"
+    );
 #else
     GTEST_SKIP() << "directory permission denial is Windows-specific";
 #endif

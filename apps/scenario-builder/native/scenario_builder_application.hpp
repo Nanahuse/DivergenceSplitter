@@ -64,10 +64,13 @@ public:
 private:
     [[nodiscard]] nlohmann::json state_for(
         const scenario_editor::EditorSession& session,
-        const scenario_editor::ScenarioWorkspace& workspace
+        const scenario_editor::ScenarioWorkspace& workspace,
+        bool tolerate_listing_errors = false
     ) const;
     [[nodiscard]] nlohmann::json workspace_json(
-        const scenario_editor::ScenarioWorkspace& workspace
+        const scenario_editor::ScenarioWorkspace& workspace,
+        bool tolerate_listing_errors,
+        std::string& warning
     ) const;
     void append_state_or_error(ScenarioBuilderOperationResult& result);
 
