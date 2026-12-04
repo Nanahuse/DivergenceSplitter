@@ -1,12 +1,12 @@
 #pragma once
 
 #include <map>
+#include <set>
 #include <vector>
 
 #include "image_texture.hpp"
 #include "monitor_model.hpp"
 #include "history_plot.hpp"
-#include <set>
 
 namespace divergencesplitter::ui {
 
@@ -44,9 +44,9 @@ private:
     void select_condition(const ScenarioCardModel& card, const ConditionDiagnosticsNode& node);
     struct InstancePlots {
         std::uint64_t identity{};
-        HistoryPlots plots;
-        SharedHistoryChart normal;
-        SharedHistoryChart reset;
+        HistoryPlotModel model;
+        SharedPlotRenderCache shared_cache;
+        SharedPlotRenderCache reset_cache;
     };
     std::map<int, InstancePlots> plots_;
     bool preview_visible_{};

@@ -120,4 +120,17 @@ if(DIVERGENCESPLITTER_BUILD_UI)
     )
     target_include_directories(divergencesplitter_ui_tests PRIVATE "${PROJECT_SOURCE_DIR}/apps/divergencesplitter/src/ui")
     gtest_discover_tests(divergencesplitter_ui_tests)
+
+    add_executable(divergencesplitter_history_plot_model_tests
+        ui/history_plot_model_tests.cpp
+    )
+    target_compile_features(divergencesplitter_history_plot_model_tests PRIVATE cxx_std_23)
+    target_link_libraries(divergencesplitter_history_plot_model_tests
+        PRIVATE
+            divergencesplitter::history_plot_model
+            GTest::gtest_main
+    )
+    target_include_directories(divergencesplitter_history_plot_model_tests PRIVATE
+        "${PROJECT_SOURCE_DIR}/apps/divergencesplitter/src/ui")
+    gtest_discover_tests(divergencesplitter_history_plot_model_tests)
 endif()

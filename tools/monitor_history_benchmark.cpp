@@ -138,6 +138,7 @@ void render_benchmark() {
         }
         std::vector<double> preparation, refresh, scroll;
         SharedHistoryChart chart;
+        SharedPlotRenderCache render_cache;
         int vertices = 0;
         for (int frame = 0; frame < 66; ++frame) {
             auto started = std::chrono::steady_clock::now();
@@ -152,7 +153,7 @@ void render_benchmark() {
             ImGui::SetNextWindowPos(ImVec2(0, 0));
             ImGui::SetNextWindowSize(ImVec2(500, 160));
             ImGui::Begin("Shared plot benchmark", nullptr, ImGuiWindowFlags_NoTitleBar);
-            draw_shared_chart("shared", chart, now.nanoseconds / 1e9, 60, {460, 112}, palette, 1);
+            draw_shared_chart("shared", chart, now.nanoseconds / 1e9, 60, {460, 112}, palette, 1, &render_cache);
             ImGui::End();
             ImGui::Render();
             if (frame >= 6) (refresh_frame ? refresh : scroll).push_back(ms(started));

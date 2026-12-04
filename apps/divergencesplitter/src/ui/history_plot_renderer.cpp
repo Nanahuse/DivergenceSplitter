@@ -1,4 +1,4 @@
-#include "history_plot.hpp"
+#include "history_plot_renderer.hpp"
 
 #include <implot.h>
 
@@ -88,123 +88,18 @@ bool finish_interaction(PlotViewport* view, double origin) {
     return false;
 }
 
-}
-
-HistoryPlots prepare_history(const EvaluationHistorySnapshot& history, const std::set<std::string>& hold_paths,
-    const HistoryPaths* paths) {
-    HistoryPlots result;
-    for (const auto& condition : history.conditions) {
-        if (paths && !paths->contains(condition.path)) continue;
-        auto& plot = result[condition.path];
-        const bool hold = hold_paths.contains(condition.path);
-        const auto capacity = condition.samples.size() * (hold ? 2 : 1);
-        plot.times.reserve(capacity);
-        plot.values.reserve(capacity);
-        plot.states.reserve(capacity);
-        bool value_open = false, state_open = false;
-        for (const auto& sample : condition.samples) {
-            const double time = sample.time.nanoseconds / 1e9;
-            if (sample.event == HistoryEvent::reset) plot.resets.push_back(time);
-            if (sample.event == HistoryEvent::transition) plot.transitions.push_back(time);
-            if (sample.event == HistoryEvent::error) plot.errors.push_back(time);
-            if (hold && value_open && sample.value == 0.0 &&
-                !plot.values.empty() && plot.values.back() > 0.0) {
-                // Hold failure occurs at this observation, not gradually over the prior interval.
-                plot.times.push_back(time);
-                plot.values.push_back(plot.values.back());
-                plot.states.push_back(plot.states.back());
-                ++plot.segments.back().count;
-                if (state_open) ++plot.state_segments.back().count;
-            }
-            const int index = static_cast<int>(plot.times.size());
-            plot.times.push_back(time);
-            plot.values.push_back(sample.value.value_or(0));
-            plot.states.push_back(sample.result.value_or(false) ? 1 : 0);
-            if (sample.value && std::isfinite(*sample.value)) {
-                if (!value_open) plot.segments.push_back({index, 0});
-                ++plot.segments.back().count;
-                value_open = true;
-            } else value_open = false;
-            if (sample.result) {
-                if (!state_open) plot.state_segments.push_back({index, 0});
-                ++plot.state_segments.back().count;
-                state_open = true;
-            } else state_open = false;
-        }
-    }
-    return result;
-}
-
-namespace {
 constexpr float progress_limit = 1.25f;
-
-struct EnvelopePoint { SharedHistoryPoint point; std::size_t index{}; };
-
-// Each bucket retains endpoints and extrema in sample order. A gap flushes
-// the bucket and ends the polyline even when both sides land in one bucket.
-class ProgressEnvelope {
-public:
-    ProgressEnvelope(SharedHistorySeries& series, bool stairs)
-        : series_(series), stairs_(stairs) {}
-
-    void add(SharedHistoryPoint point) {
-        const auto bucket = history_preview_bucket(point.time);
-        if (bucket != bucket_) flush();
-        const EnvelopePoint sample{point, next_index_++};
-        if (!has_bucket_) {
-            extrema_.fill(sample);
-            bucket_ = bucket;
-            has_bucket_ = true;
-        }
-        extrema_[3] = sample;
-        if (point.value < extrema_[1].point.value) extrema_[1] = sample;
-        if (point.value >= extrema_[2].point.value) extrema_[2] = sample;
-    }
-
-    void finish_segment() {
-        flush();
-        segment_open_ = false;
-    }
-
-private:
-    void flush() {
-        if (!has_bucket_) return;
-        if (!segment_open_) series_.segments.emplace_back();
-        segment_open_ = true;
-        auto& points = series_.segments.back();
-        const auto emit = [&](const EnvelopePoint& sample) {
-            const auto point = sample.point;
-            if (!points.empty() && stairs_ && points.back().value != point.value)
-                points.push_back({point.time, points.back().value});
-            points.push_back(point);
-        };
-        const auto& first = extrema_.front();
-        const auto& last = extrema_.back();
-        const auto [earlier, later] = std::minmax(extrema_[1], extrema_[2],
-            [](const auto& a, const auto& b) { return a.index < b.index; });
-        emit(first);
-        if (earlier.index > first.index && earlier.index < last.index) emit(earlier);
-        if (later.index != earlier.index && later.index > first.index && later.index < last.index) emit(later);
-        if (last.index != first.index) emit(last);
-        has_bucket_ = false;
-    }
-
-    SharedHistorySeries& series_;
-    bool stairs_;
-    bool segment_open_{};
-    bool has_bucket_{};
-    std::int64_t bucket_{};
-    std::size_t next_index_{};
-    std::array<EnvelopePoint, 4> extrema_{};
-};
-}
+} // namespace
 
 struct SharedTraceMesh {
     ImVector<ImDrawVert> vertices;
     ImVector<ImDrawIdx> indices;
     ImVector<ImDrawCmd> commands;
+    const SharedHistoryChart* chart{};
     const ImDrawListSharedData* shared{};
     bool valid{};
+    std::uint64_t chart_revision{};
+    MonotonicTime sampled_at{};
     double anchor{};
     double pixels_per_second{};
     float height{};
@@ -214,158 +109,13 @@ struct SharedTraceMesh {
     float alpha{};
     float fringe{};
     std::array<float, 4> color_key{};
-    std::vector<ImU32> inks;
     ImDrawListFlags flags{};
     ImTextureID texture{};
 };
 
-SharedHistoryChart prepare_shared_chart(const std::vector<SharedHistorySource>& sources,
-    MonotonicTime sampled_at, std::chrono::seconds window, const std::vector<MonotonicTime>& timer_resets,
-    SharedHistoryChart previous) {
-    SharedHistoryChart result;
-    if (previous.trace_mesh && previous.trace_mesh.use_count() == 1) {
-        result.trace_mesh = std::move(previous.trace_mesh);
-        result.trace_mesh->valid = false;
-    }
-    result.seconds = static_cast<double>(window.count());
-    if (window <= std::chrono::seconds::zero()) return result;
-    const auto cutoff = sampled_at - window;
-    const auto preview_start = history_preview_start(cutoff);
-    const auto first_bucket = history_preview_bucket(cutoff);
-    using MarkerBucket = std::array<std::optional<MonotonicTime>, 4>;
-    std::vector<MarkerBucket> markers(history_preview_bucket(sampled_at) - first_bucket + 1);
-    const auto marker = [&](MonotonicTime time, SharedMarkerKind kind) {
-        if (time < cutoff) return;
-        auto& first = markers[history_preview_bucket(time) - first_bucket][static_cast<std::size_t>(kind)];
-        if (!first || time < *first) first = time;
-    };
-    for (const auto time : timer_resets)
-        if (time >= cutoff && time <= sampled_at) marker(time, SharedMarkerKind::timer_reset);
-
-    result.series.reserve(sources.size());
-    for (const auto& source : sources) {
-        const auto& node = *source.condition;
-        const auto& history = *source.history;
-        const double target = node.measurement.target.value_or(0);
-        const bool numeric = std::isfinite(target) && target > 0 && node.type != "once";
-        auto& line = result.series.emplace_back();
-        line.path = node.path;
-        line.current = source.current;
-        line.last_observation = history.last_observation.value_or(sampled_at).nanoseconds / 1e9;
-        ProgressEnvelope envelope{line, node.measurement.stairs};
-        std::optional<double> previous_value;
-        std::optional<bool> previous_state;
-        std::optional<SharedHistoryPoint> state_end;
-        const auto finish_state = [&] {
-            if (state_end) line.states.push_back(*state_end);
-            state_end.reset();
-            previous_state.reset();
-        };
-        const auto& samples = history.preview_samples ? *history.preview_samples : history.samples;
-        for (const auto& sample : samples) {
-            if (sample.time < preview_start || sample.time > sampled_at) {
-                envelope.finish_segment();
-                previous_value.reset();
-                finish_state();
-                continue;
-            }
-            if (sample.event == HistoryEvent::reset) marker(sample.time, SharedMarkerKind::reset);
-            if (sample.event == HistoryEvent::error) marker(sample.time, SharedMarkerKind::error);
-            if (sample.event == HistoryEvent::transition ||
-                (previous_state && sample.result && *previous_state != *sample.result))
-                marker(sample.time, SharedMarkerKind::transition);
-
-            const bool boundary = sample.event == HistoryEvent::gap ||
-                sample.event == HistoryEvent::reset || sample.event == HistoryEvent::error;
-            if (numeric && !boundary && sample.value && std::isfinite(*sample.value)) {
-                if (node.type == "hold" && *sample.value == 0 && previous_value.value_or(0) > 0)
-                    envelope.add({sample.time, static_cast<float>(std::clamp(*previous_value / target, 0.0, double(progress_limit)))});
-                envelope.add({sample.time, static_cast<float>(std::clamp(*sample.value / target, 0.0, double(progress_limit)))});
-                previous_value = sample.value;
-            } else {
-                envelope.finish_segment();
-                previous_value.reset();
-            }
-
-            if (boundary || !sample.result) {
-                finish_state();
-            } else if (!numeric) {
-                const SharedHistoryPoint point{sample.time, *sample.result ? 1.0f : 0.0f};
-                if (previous_state != sample.result) {
-                    finish_state();
-                    line.states.push_back(point);
-                } else {
-                    state_end = point;
-                }
-            }
-            if (!boundary) previous_state = sample.result;
-        }
-        envelope.finish_segment();
-        finish_state();
-    }
-    for (const auto& bucket : markers)
-        for (std::size_t i = 0; i < bucket.size(); ++i)
-            if (bucket[i]) result.markers.push_back({*bucket[i], static_cast<SharedMarkerKind>(i)});
-    std::stable_partition(result.series.begin(), result.series.end(), [](const auto& line) { return !line.current; });
-    return result;
-}
-
-namespace {
-float luminance(const ImVec4& color) {
-    const auto linear = [](float channel) {
-        return channel <= 0.04045f ? channel / 12.92f : std::pow((channel + 0.055f) / 1.055f, 2.4f);
-    };
-    return 0.2126f * linear(color.x) + 0.7152f * linear(color.y) + 0.0722f * linear(color.z);
-}
-
-ImVec4 mix(const ImVec4& from, const ImVec4& to, float amount) {
-    return {std::lerp(from.x, to.x, amount), std::lerp(from.y, to.y, amount),
-            std::lerp(from.z, to.z, amount), 1.0f};
-}
-
-// Find the smallest adjustment that reaches the contrast target.
-template<class MeetsTarget>
-float contrast_adjustment(float initial, const MeetsTarget& meets) {
-    if (meets(initial)) return initial;
-    float low = initial, high = 1.0f;
-    for (int i = 0; i < 8; ++i) {
-        const float mid = (low + high) / 2;
-        if (meets(mid)) high = mid;
-        else low = mid;
-    }
-    return high;
-}
-}
-
-ImVec4 shared_series_color(std::string_view path, const theme::ChartColors& palette, bool current) {
-    std::uint32_t hash = 2166136261u;
-    for (const unsigned char ch : path) hash = (hash ^ ch) * 16777619u;
-    // Mix neighbouring paths before mapping to hue, so sibling indices spread out.
-    hash ^= hash >> 16;
-    hash *= 0x7feb352du;
-    hash ^= hash >> 15;
-    const float hue = static_cast<float>((hash & 0x00ffffffu) / 16777216.0);
-    const float background = luminance(palette.background);
-    const bool light = background > 0.5f;
-    const float saturation = (light ? 0.72f : 0.56f) + 0.18f * ((hash >> 24) & 15u) / 15.0f;
-    const float brightness = (light ? 0.51f : 0.83f) + 0.15f * (hash >> 28) / 15.0f;
-    ImVec4 color{0, 0, 0, 1};
-    ImGui::ColorConvertHSVtoRGB(hue, saturation, brightness, color.x, color.y, color.z);
-    const auto contrast = [&](const ImVec4& ink) {
-        const float ink_luminance = luminance(ink);
-        return (std::max(background, ink_luminance) + 0.05f) / (std::min(background, ink_luminance) + 0.05f);
-    };
-    const ImVec4 endpoint = light ? ImVec4(0, 0, 0, 1) : ImVec4(1, 1, 1, 1);
-    color = mix(color, endpoint, contrast_adjustment(0.0f, [&](float amount) {
-        return contrast(mix(color, endpoint, amount)) >= 4.5f;
-    }));
-    if (!current) {
-        color.w = contrast_adjustment(palette.history_alpha, [&](float alpha) {
-            return contrast(mix(palette.background, color, alpha)) >= 3.2f;
-        });
-    }
-    return color;
-}
+struct SharedPlotRenderCache::State {
+    SharedTraceMesh mesh;
+};
 
 namespace {
 void capture_trace_mesh(SharedTraceMesh& mesh, const ImDrawList& draw,
@@ -431,20 +181,26 @@ void append_trace_mesh(ImDrawList& draw, const SharedTraceMesh& mesh, float x, f
 
 void draw_shared_traces(ImDrawList& draw, const SharedHistoryChart& chart, double now,
     double seconds, double pixels_per_second, float right, float bottom, float height,
-    const theme::ChartColors& palette, float scale) {
+    const theme::ChartColors& palette, float scale, SharedPlotRenderCache& cache) {
     const auto alpha = ImGui::GetStyle().Alpha;
     const std::array color_key{palette.background.x, palette.background.y, palette.background.z, palette.history_alpha};
     const auto texture = draw._CmdHeader.TextureId;
     const auto shared = ImGui::GetDrawListSharedData();
-    auto& cached = chart.trace_mesh;
-    if (!cached || !cached->valid || cached->shared != shared || now < cached->anchor ||
-        cached->pixels_per_second != pixels_per_second || cached->height != height ||
-        cached->scale != scale || cached->alpha != alpha || cached->color_key != color_key ||
-        cached->flags != draw.Flags || cached->texture != texture || cached->fringe != draw._FringeScale) {
-        if (!cached || cached.use_count() != 1 || cached->shared != shared)
-            cached = std::make_shared<SharedTraceMesh>();
-        auto& mesh = *cached;
+    auto& cached = cache.state;
+    auto* cached_mesh = cached ? &cached->mesh : nullptr;
+    if (!cached_mesh || !cached_mesh->valid || cached_mesh->chart != &chart ||
+        cached_mesh->chart_revision != chart.revision || cached_mesh->sampled_at != chart.sampled_at ||
+        cached_mesh->shared != shared || now < cached_mesh->anchor ||
+        cached_mesh->pixels_per_second != pixels_per_second || cached_mesh->height != height ||
+        cached_mesh->scale != scale || cached_mesh->alpha != alpha || cached_mesh->color_key != color_key ||
+        cached_mesh->flags != draw.Flags || cached_mesh->texture != texture || cached_mesh->fringe != draw._FringeScale) {
+        if (!cached_mesh || cached_mesh->shared != shared)
+            cached = std::make_shared<SharedPlotRenderCache::State>();
+        auto& mesh = cached->mesh;
+        mesh.chart = &chart;
         mesh.shared = shared;
+        mesh.chart_revision = chart.revision;
+        mesh.sampled_at = chart.sampled_at;
         mesh.anchor = now;
         mesh.right = right;
         mesh.bottom = bottom;
@@ -461,11 +217,8 @@ void draw_shared_traces(ImDrawList& draw, const SharedHistoryChart& chart, doubl
         const int first_command = draw.CmdBuffer.Size - 1;
 
         std::vector<ImVec2> points;
-        mesh.inks.clear();
-        mesh.inks.reserve(chart.series.size());
         for (const auto& line : chart.series) {
             const auto ink = ImGui::GetColorU32(shared_series_color(line.path, palette, line.current));
-            mesh.inks.push_back(ink);
             if (line.last_observation < now - seconds || line.segments.empty()) continue;
             // Whole-pixel strokes use ImGui's baked antialiasing texture.
             const auto stroke = std::max(1.0f, std::round((line.current ? 1.6f : 1.0f) * scale));
@@ -490,14 +243,24 @@ void draw_shared_traces(ImDrawList& draw, const SharedHistoryChart& chart, doubl
         mesh.valid = true;
         return;
     }
-    const auto& mesh = *chart.trace_mesh;
+    const auto& mesh = *cached_mesh;
     append_trace_mesh(draw, mesh, right - mesh.right + static_cast<float>((mesh.anchor - now) * pixels_per_second),
         bottom - mesh.bottom);
 }
+} // namespace
+
+ImVec4 shared_series_color(std::string_view path, const theme::ChartColors& palette, bool current) {
+    const auto color = shared_series_chart_color(path,
+        {palette.background.x, palette.background.y, palette.background.z, palette.background.w},
+        palette.history_alpha, current);
+    return {color.red, color.green, color.blue, color.alpha};
 }
 
 SharedPlotClick draw_shared_chart(const char* id, const SharedHistoryChart& chart, double now,
-    double seconds, ImVec2 size, const theme::ChartColors& palette, float scale) {
+    double seconds, ImVec2 size, const theme::ChartColors& palette, float scale,
+    SharedPlotRenderCache* cache) {
+    SharedPlotRenderCache local_cache;
+    auto& render_cache = cache ? *cache : local_cache;
     const auto origin = ImGui::GetCursorScreenPos();
     ImGui::InvisibleButton(id, size);
     SharedPlotClick result{ImGui::IsItemClicked(), {}};
@@ -533,7 +296,8 @@ SharedPlotClick draw_shared_chart(const char* id, const SharedHistoryChart& char
     };
     const bool matching_window = chart.seconds == seconds;
     if (matching_window)
-        draw_shared_traces(*draw, chart, now, seconds, pixels_per_second, right, bottom, bottom - top, palette, scale);
+        draw_shared_traces(*draw, chart, now, seconds, pixels_per_second, right, bottom, bottom - top,
+            palette, scale, render_cache);
     for (std::size_t i = 0; i < chart.series.size(); ++i) {
         const auto& line = chart.series[i];
         if (!matching_window || line.last_observation < now - seconds) continue;
@@ -549,7 +313,7 @@ SharedPlotClick draw_shared_chart(const char* id, const SharedHistoryChart& char
             }
         }
         if (line.states.empty()) continue;
-        const auto ink = chart.trace_mesh->inks[i];
+        const auto ink = ImGui::GetColorU32(shared_series_color(line.path, palette, line.current));
         for (const auto state : line.states) {
             const auto x = x_at(state.time);
             if (x < left || x > right) continue;
