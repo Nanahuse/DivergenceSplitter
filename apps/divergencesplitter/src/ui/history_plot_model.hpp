@@ -67,6 +67,8 @@ struct SharedHistoryChart {
     std::vector<SharedHistorySeries> series;
     std::vector<SharedHistoryMarker> markers;
     MonotonicTime sampled_at{};
+    // Changes for every projection so renderer caches never mix chart data.
+    std::uint64_t revision{};
 };
 
 // Pure projection of one history snapshot into everything the plot renderer

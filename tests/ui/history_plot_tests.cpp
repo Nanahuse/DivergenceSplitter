@@ -650,6 +650,7 @@ TEST(HistoryPlot, ChartSeriesAndEventColorsContrastAgainstBothBackgrounds) {
 TEST(HistoryPlot, SharedChartRecolorsTheSameSnapshotAcrossThemeSwitches) {
     PlotFixture fixture;
     SharedHistoryChart chart;
+    SharedPlotRenderCache cache;
     chart.seconds = 30;
     chart.series = {{"past", false, 60, {{{{35'000'000'000}, 0.5f}, {{55'000'000'000}, 0.5f}}}, {}}};
     chart.markers = {{{45'000'000'000}, SharedMarkerKind::timer_reset},
@@ -665,7 +666,7 @@ TEST(HistoryPlot, SharedChartRecolorsTheSameSnapshotAcrossThemeSwitches) {
     ASSERT_NE(past_ink(light), past_ink(lighter_history));
     const auto draw = [&](const theme::ChartColors& palette, const theme::ChartColors& previous) {
         fixture.begin();
-        draw_shared_chart("shared", chart, 60, 30, {300, 168}, palette, 1);
+        draw_shared_chart("shared", chart, 60, 30, {300, 168}, palette, 1, &cache);
         const auto& vertices = ImGui::GetWindowDrawList()->VtxBuffer;
         const auto contains = [&](ImU32 ink) {
             return std::ranges::any_of(vertices, [ink](const auto& vertex) { return vertex.col == ink; });
@@ -683,9 +684,77 @@ TEST(HistoryPlot, SharedChartRecolorsTheSameSnapshotAcrossThemeSwitches) {
     draw(dark, lighter_history);
 }
 
+TEST(HistoryPlot, SharedCacheInvalidatesAReplacementProjectionAtTheSameTimestamp) {
+    using namespace std::chrono_literals;
+    PlotFixture fixture;
+    const auto& palette = theme::chart_colors(theme::Mode::dark);
+
+    ConditionDiagnosticsNode original_node;
+    original_node.path = "original";
+    original_node.type = "detected";
+    original_node.measurement.target = 1;
+    ConditionHistory original_history;
+    original_history.path = original_node.path;
+    original_history.last_observation = {59'000'000'000};
+    original_history.samples = {{{55'000'000'000}, 0.4}, {{59'000'000'000}, 0.8}};
+    const auto original = prepare_shared_chart({{&original_node, &original_history, true}},
+        {60'000'000'000}, 30s, {});
+
+    ConditionDiagnosticsNode replacement_node;
+    replacement_node.path = "replacement";
+    replacement_node.type = "detected";
+    replacement_node.measurement.target = 1;
+    ConditionHistory replacement_history;
+    replacement_history.path = replacement_node.path;
+    replacement_history.last_observation = {59'500'000'000};
+    replacement_history.samples = {{{56'000'000'000}, 0.2}, {{59'500'000'000}, 0.9}};
+    ConditionDiagnosticsNode state_node;
+    state_node.path = "replacement.state";
+    state_node.type = "detected";
+    state_node.measurement.target = 0;
+    ConditionHistory state_history;
+    state_history.path = state_node.path;
+    state_history.last_observation = {59'000'000'000};
+    state_history.samples = {{{58'000'000'000}, {}, ConditionStatus::false_value, HistoryEvent::sample, false},
+        {{59'000'000'000}, {}, ConditionStatus::false_value, HistoryEvent::sample, true}};
+    const auto replacement = prepare_shared_chart(
+        {{&replacement_node, &replacement_history, true}, {&state_node, &state_history, true}},
+        {60'000'000'000}, 30s, {});
+
+    ASSERT_EQ(replacement.series.size(), 2);
+    ASSERT_NE(original.revision, replacement.revision);
+    SharedPlotRenderCache cache;
+    const auto draw = [&](const SharedHistoryChart& chart) {
+        fixture.begin();
+        draw_shared_chart("shared", chart, 60, 30, {300, 120}, palette, 1, &cache);
+        std::vector<ImU32> colors;
+        for (const auto& vertex : ImGui::GetWindowDrawList()->VtxBuffer) colors.push_back(vertex.col);
+        fixture.end();
+        return colors;
+    };
+    const auto contains = [](const auto& colors, ImU32 ink) {
+        return std::ranges::find(colors, ink) != colors.end();
+    };
+    const auto original_ink = ImGui::ColorConvertFloat4ToU32(shared_series_color("original", palette));
+    const auto replacement_ink = ImGui::ColorConvertFloat4ToU32(shared_series_color("replacement", palette));
+    const auto state_ink = ImGui::ColorConvertFloat4ToU32(shared_series_color("replacement.state", palette));
+    ASSERT_NE(original_ink, replacement_ink);
+    ASSERT_NE(replacement_ink, state_ink);
+
+    const auto before = draw(original);
+    EXPECT_TRUE(contains(before, original_ink));
+    EXPECT_FALSE(contains(before, replacement_ink));
+
+    const auto after = draw(replacement);
+    EXPECT_TRUE(contains(after, replacement_ink));
+    EXPECT_FALSE(contains(after, original_ink));
+    EXPECT_TRUE(contains(after, state_ink));
+}
+
 TEST(HistoryPlot, SharedTraceScrollsLeftAndIncludesNewMeasurements) {
     PlotFixture fixture;
     SharedHistoryChart chart;
+    SharedPlotRenderCache cache;
     chart.seconds = 30;
     chart.series = {{"clocked", true, 60,
         {{{{40'000'000'000}, 0.3f}, {{45'000'000'000}, 0.3f}, {{50'000'000'000}, 0.3f}}}, {}}};
@@ -693,7 +762,7 @@ TEST(HistoryPlot, SharedTraceScrollsLeftAndIncludesNewMeasurements) {
     const auto ink = ImGui::ColorConvertFloat4ToU32(shared_series_color("clocked", palette));
     const auto draw = [&](double now) {
         fixture.begin();
-        draw_shared_chart("shared", chart, now, 30, {300, 120}, palette, 1);
+        draw_shared_chart("shared", chart, now, 30, {300, 120}, palette, 1, &cache);
         std::vector<ImVec2> vertices;
         for (const auto& vertex : ImGui::GetWindowDrawList()->VtxBuffer)
             if (vertex.col == ink) vertices.push_back(vertex.pos);
@@ -736,6 +805,7 @@ TEST(HistoryPlot, DenseChartSubmitsValidDrawCommands) {
     PlotFixture fixture;
     ImGui::GetIO().BackendFlags |= ImGuiBackendFlags_RendererHasVtxOffset;
     SharedHistoryChart chart;
+    SharedPlotRenderCache cache;
     chart.seconds = 30;
     for (int series = 0; series < 300; ++series) {
         auto& line = chart.series.emplace_back();
@@ -748,7 +818,7 @@ TEST(HistoryPlot, DenseChartSubmitsValidDrawCommands) {
     }
     for (const double now : {60.0, 60.05}) {
         fixture.begin();
-        draw_shared_chart("shared", chart, now, 30, {300, 120}, theme::chart_colors(theme::Mode::dark), 1);
+        draw_shared_chart("shared", chart, now, 30, {300, 120}, theme::chart_colors(theme::Mode::dark), 1, &cache);
         fixture.end();
         const auto* data = ImGui::GetDrawData();
         ASSERT_GT(data->TotalVtxCount, 65'536);

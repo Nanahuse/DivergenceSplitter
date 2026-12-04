@@ -95,8 +95,10 @@ struct SharedTraceMesh {
     ImVector<ImDrawVert> vertices;
     ImVector<ImDrawIdx> indices;
     ImVector<ImDrawCmd> commands;
+    const SharedHistoryChart* chart{};
     const ImDrawListSharedData* shared{};
     bool valid{};
+    std::uint64_t chart_revision{};
     MonotonicTime sampled_at{};
     double anchor{};
     double pixels_per_second{};
@@ -107,7 +109,6 @@ struct SharedTraceMesh {
     float alpha{};
     float fringe{};
     std::array<float, 4> color_key{};
-    std::vector<ImU32> inks;
     ImDrawListFlags flags{};
     ImTextureID texture{};
 };
@@ -187,7 +188,8 @@ void draw_shared_traces(ImDrawList& draw, const SharedHistoryChart& chart, doubl
     const auto shared = ImGui::GetDrawListSharedData();
     auto& cached = cache.state;
     auto* cached_mesh = cached ? &cached->mesh : nullptr;
-    if (!cached_mesh || !cached_mesh->valid || cached_mesh->sampled_at != chart.sampled_at ||
+    if (!cached_mesh || !cached_mesh->valid || cached_mesh->chart != &chart ||
+        cached_mesh->chart_revision != chart.revision || cached_mesh->sampled_at != chart.sampled_at ||
         cached_mesh->shared != shared || now < cached_mesh->anchor ||
         cached_mesh->pixels_per_second != pixels_per_second || cached_mesh->height != height ||
         cached_mesh->scale != scale || cached_mesh->alpha != alpha || cached_mesh->color_key != color_key ||
@@ -195,7 +197,9 @@ void draw_shared_traces(ImDrawList& draw, const SharedHistoryChart& chart, doubl
         if (!cached_mesh || cached_mesh->shared != shared)
             cached = std::make_shared<SharedPlotRenderCache::State>();
         auto& mesh = cached->mesh;
+        mesh.chart = &chart;
         mesh.shared = shared;
+        mesh.chart_revision = chart.revision;
         mesh.sampled_at = chart.sampled_at;
         mesh.anchor = now;
         mesh.right = right;
@@ -213,11 +217,8 @@ void draw_shared_traces(ImDrawList& draw, const SharedHistoryChart& chart, doubl
         const int first_command = draw.CmdBuffer.Size - 1;
 
         std::vector<ImVec2> points;
-        mesh.inks.clear();
-        mesh.inks.reserve(chart.series.size());
         for (const auto& line : chart.series) {
             const auto ink = ImGui::GetColorU32(shared_series_color(line.path, palette, line.current));
-            mesh.inks.push_back(ink);
             if (line.last_observation < now - seconds || line.segments.empty()) continue;
             // Whole-pixel strokes use ImGui's baked antialiasing texture.
             const auto stroke = std::max(1.0f, std::round((line.current ? 1.6f : 1.0f) * scale));
@@ -312,7 +313,7 @@ SharedPlotClick draw_shared_chart(const char* id, const SharedHistoryChart& char
             }
         }
         if (line.states.empty()) continue;
-        const auto ink = render_cache.state->mesh.inks[i];
+        const auto ink = ImGui::GetColorU32(shared_series_color(line.path, palette, line.current));
         for (const auto state : line.states) {
             const auto x = x_at(state.time);
             if (x < left || x > right) continue;

@@ -2,12 +2,18 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <utility>
 
 namespace divergencesplitter::ui {
 namespace {
 constexpr float progress_limit = 1.25f;
+
+std::uint64_t next_projection_revision() {
+    static std::atomic<std::uint64_t> next{1};
+    return next.fetch_add(1, std::memory_order_relaxed);
+}
 
 struct EnvelopePoint {
     SharedHistoryPoint point;
@@ -124,6 +130,7 @@ SharedHistoryChart prepare_shared_chart(const std::vector<SharedHistorySource>& 
     SharedHistoryChart result;
     result.seconds = static_cast<double>(window.count());
     result.sampled_at = sampled_at;
+    result.revision = next_projection_revision();
     if (window <= std::chrono::seconds::zero()) return result;
     const auto cutoff = sampled_at - window;
     const auto preview_start = history_preview_start(cutoff);
