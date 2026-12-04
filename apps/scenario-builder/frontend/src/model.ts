@@ -116,11 +116,13 @@ export interface EditorState {
   document: ScenarioDocument;
   canUndo: boolean;
   canRedo: boolean;
+  warning?: string;
 }
 
 export interface HostError {
   type: "error";
   message: string;
+  scope?: "state";
 }
 
 export type Path = (string | number)[];
