@@ -23,12 +23,14 @@
 #include "divergencesplitter/scenario/editor/document.hpp"
 #include "scenario_builder_application.hpp"
 #include "scenario_builder_bridge.hpp"
+#include "scenario_builder_error.hpp"
 #include "scenario_builder_platform.hpp"
 #include "test_filesystem.hpp"
 
 namespace {
 
 using divergencesplitter::scenario_builder::DiscardChangesDecision;
+using divergencesplitter::scenario_builder::error_message;
 using divergencesplitter::scenario_builder::prepare_response;
 using divergencesplitter::scenario_builder::ScenarioBuilderApplication;
 using divergencesplitter::scenario_builder::ScenarioBuilderBridge;
@@ -326,6 +328,18 @@ TEST(ScenarioEditorBridge, ReadyPublishesWarningAndRequestsSmokeExitWhenWorkspac
     EXPECT_FALSE(result.messages[0]["warning"].get<std::string>().empty());
     ASSERT_TRUE(result.exit_code.has_value());
     EXPECT_EQ(*result.exit_code, 0);
+}
+
+TEST(ScenarioEditorBridge, ErrorMessageBuildsScopedErrors) {
+    const json plain = error_message("could not open");
+    EXPECT_EQ(plain["type"], "error");
+    EXPECT_EQ(plain["message"], "could not open");
+    EXPECT_FALSE(plain.contains("scope"));
+
+    const json state = error_message("could not list workspace assets", true);
+    EXPECT_EQ(state["type"], "error");
+    EXPECT_EQ(state["message"], "could not list workspace assets");
+    EXPECT_EQ(state["scope"], "state");
 }
 
 TEST(ScenarioEditorBridge, ResponseSerializationConvertsInvalidUtf8ToError) {
