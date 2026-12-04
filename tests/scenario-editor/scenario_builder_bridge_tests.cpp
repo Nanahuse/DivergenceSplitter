@@ -4,6 +4,7 @@
 
 #include <filesystem>
 #include <fstream>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -77,6 +78,7 @@ public:
     int image_calls{0};
     int workspace_calls{0};
     int confirm_calls{0};
+    bool throw_on_workspace_pick{false};
     std::vector<std::string> warnings;
     std::vector<std::string> errors;
 
@@ -103,6 +105,9 @@ public:
 
     std::filesystem::path pick_workspace() override {
         ++workspace_calls;
+        if (throw_on_workspace_pick) {
+            throw std::runtime_error("could not configure the workspace folder picker");
+        }
         return workspace_path;
     }
 
@@ -207,6 +212,27 @@ TEST(ScenarioEditorBridge, ResponseSerializationConvertsInvalidUtf8ToError) {
     EXPECT_EQ(*prepared.title, "Scenario Builder - cp932.yaml");
     ASSERT_TRUE(prepared.exit_code.has_value());
     EXPECT_EQ(*prepared.exit_code, 0);
+}
+
+TEST(ScenarioEditorBridge, ResponseSerializationKeepsMessagesAfterInvalidUtf8) {
+    ScenarioBuilderBridgeResult response;
+    response.messages.push_back(json{
+        {"type", "state"},
+        {"extra_root", json{{"memo", std::string{"\x81\x40", 2}}}},
+    });
+    response.messages.push_back(json{
+        {"type", "assetAdded"},
+        {"asset", "Asset/source.png"},
+    });
+
+    const auto prepared = prepare_response(std::move(response));
+    ASSERT_EQ(prepared.messages.size(), 2U);
+    const auto error = json::parse(prepared.messages[0]);
+    EXPECT_EQ(error["type"], "error");
+    EXPECT_FALSE(error["message"].get<std::string>().empty());
+    const auto added = json::parse(prepared.messages[1]);
+    EXPECT_EQ(added["type"], "assetAdded");
+    EXPECT_EQ(added["asset"], "Asset/source.png");
 }
 
 TEST(ScenarioEditorBridge, CommandCommitsOnlyWhenValid) {
@@ -341,6 +367,93 @@ TEST(ScenarioEditorBridge, OpenWorkspaceFailureKeepsSavedStateAndTitle) {
     EXPECT_EQ(*result.title, "Scenario Builder - saved.yaml");
     EXPECT_EQ(harness.application.session().path, saved);
     EXPECT_TRUE(std::filesystem::is_regular_file(saved));
+}
+
+TEST(ScenarioEditorBridge, OpenWorkspaceFailureAfterValidationKeepsActiveWorkspace) {
+    TemporaryDirectory active_directory;
+    TemporaryDirectory rejected_directory;
+    {
+        std::ofstream stream{rejected_directory.path() / "Asset", std::ios::binary};
+        stream << "not a directory";
+    }
+
+    Harness harness;
+    harness.platform.workspace_path = active_directory.path();
+    const auto opened = harness.send(json{{"type", "openWorkspace"}});
+    ASSERT_EQ(opened.messages.size(), 1U);
+    EXPECT_EQ(
+        opened.messages[0]["workspace"]["root"],
+        path_to_utf8(canonical_path(active_directory.path()))
+    );
+
+    mark_dirty(harness);
+    const auto saved = active_directory.path() / "saved.yaml";
+    harness.platform.decision = DiscardChangesDecision::save;
+    harness.platform.save_path = saved;
+    harness.platform.workspace_path = rejected_directory.path();
+
+    const auto result = harness.send(json{{"type", "openWorkspace"}});
+    ASSERT_EQ(result.messages.size(), 2U);
+    EXPECT_EQ(result.messages[0]["type"], "state");
+    EXPECT_EQ(result.messages[0]["document"]["path"], path_to_utf8(saved));
+    EXPECT_FALSE(result.messages[0]["document"]["dirty"].get<bool>());
+    EXPECT_EQ(result.messages[1]["type"], "error");
+    EXPECT_EQ(
+        result.messages[1]["message"],
+        "Asset must be a directory inside the workspace"
+    );
+    ASSERT_TRUE(result.title.has_value());
+    EXPECT_EQ(*result.title, "Scenario Builder - saved.yaml");
+    EXPECT_EQ(
+        harness.application.workspace().root(),
+        canonical_path(active_directory.path())
+    );
+
+    const auto ready = harness.send(json{{"type", "ready"}});
+    ASSERT_EQ(ready.messages.size(), 1U);
+    EXPECT_EQ(ready.messages[0]["type"], "state");
+    EXPECT_EQ(
+        ready.messages[0]["workspace"]["root"],
+        path_to_utf8(canonical_path(active_directory.path()))
+    );
+
+    mark_dirty(harness);
+    const auto saved_again = harness.send(json{{"type", "save"}});
+    ASSERT_EQ(saved_again.messages.size(), 1U);
+    EXPECT_EQ(saved_again.messages[0]["type"], "state");
+    EXPECT_EQ(saved_again.messages[0]["document"]["path"], path_to_utf8(saved));
+    EXPECT_FALSE(saved_again.messages[0]["document"]["dirty"].get<bool>());
+}
+
+TEST(ScenarioEditorBridge, OpenWorkspacePickerFailureKeepsSavedStateAndTitle) {
+    TemporaryDirectory directory;
+    const auto saved = directory.path() / "saved.yaml";
+
+    Harness harness;
+    mark_dirty(harness);
+    harness.platform.decision = DiscardChangesDecision::save;
+    harness.platform.save_path = saved;
+    harness.platform.throw_on_workspace_pick = true;
+
+    const auto result = harness.send(json{{"type", "openWorkspace"}});
+    ASSERT_EQ(result.messages.size(), 2U);
+    EXPECT_EQ(result.messages[0]["type"], "state");
+    EXPECT_EQ(result.messages[0]["document"]["path"], path_to_utf8(saved));
+    EXPECT_FALSE(result.messages[0]["document"]["dirty"].get<bool>());
+    EXPECT_EQ(result.messages[1]["type"], "error");
+    EXPECT_EQ(
+        result.messages[1]["message"],
+        "could not configure the workspace folder picker"
+    );
+    ASSERT_TRUE(result.title.has_value());
+    EXPECT_EQ(*result.title, "Scenario Builder - saved.yaml");
+    EXPECT_EQ(harness.application.session().path, saved);
+    EXPECT_TRUE(std::filesystem::is_regular_file(saved));
+    EXPECT_EQ(harness.platform.workspace_calls, 1);
+    EXPECT_EQ(
+        harness.application.workspace().root(),
+        canonical_path(directory.path())
+    );
 }
 
 TEST(ScenarioEditorBridge, OpenScenarioByNameUsesWorkspaceRoot) {

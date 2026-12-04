@@ -108,11 +108,11 @@ ScenarioBuilderOperationResult ScenarioBuilderApplication::open_workspace() {
     if (!result.proceed) {
         return result;
     }
-    const auto directory = platform_.pick_workspace();
-    if (directory.empty()) {
-        return result;
-    }
     try {
+        const auto directory = platform_.pick_workspace();
+        if (directory.empty()) {
+            return result;
+        }
         workspace_.open(directory);
         session_ = new_editor_session(workspace_.root());
         result.title = window_title();

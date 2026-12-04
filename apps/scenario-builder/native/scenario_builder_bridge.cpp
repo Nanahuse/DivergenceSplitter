@@ -30,7 +30,6 @@ ScenarioBuilderPreparedResponse prepare_response(ScenarioBuilderBridgeResult res
             prepared.messages.push_back(message.dump());
         } catch (const std::exception& error) {
             prepared.messages.push_back(serialized_error(error.what()));
-            break;
         }
     }
     prepared.title = std::move(result.title);

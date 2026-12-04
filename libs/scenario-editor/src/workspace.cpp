@@ -58,6 +58,25 @@ std::filesystem::path unique_import_temp(const std::filesystem::path& asset_dire
         / (".import-" + std::to_string(unique) + "-" + std::to_string(++sequence) + ".tmp");
 }
 
+bool is_within(const std::filesystem::path& root, const std::filesystem::path& path) {
+    std::error_code error;
+    auto canonical = std::filesystem::weakly_canonical(path, error);
+    if (error) {
+        error.clear();
+        const auto parent = std::filesystem::weakly_canonical(path.parent_path(), error);
+        if (error) {
+            return false;
+        }
+        canonical = parent / path.filename();
+    }
+    const auto relative = canonical.lexically_relative(root);
+    if (relative.empty() || relative.is_absolute()) {
+        return false;
+    }
+    const auto first = relative.begin();
+    return first == relative.end() || *first != "..";
+}
+
 }  // namespace
 
 void ScenarioWorkspace::open(const std::filesystem::path& directory) {
@@ -74,15 +93,15 @@ void ScenarioWorkspace::open(const std::filesystem::path& directory) {
             "workspace directory was not found: " + path_to_utf8(absolute)
         );
     }
-    root_ = std::filesystem::weakly_canonical(absolute, error);
+    const auto candidate = std::filesystem::weakly_canonical(absolute, error);
     if (error) {
         throw ScenarioEditorError("could not canonicalize workspace directory");
     }
 
-    const auto assets = root_ / "Asset";
+    const auto assets = candidate / "Asset";
     if (std::filesystem::exists(assets, error)) {
         if (error || !std::filesystem::is_directory(assets, error) || error
-            || !contains(assets)) {
+            || !is_within(candidate, assets)) {
             throw ScenarioEditorError("Asset must be a directory inside the workspace");
         }
     } else {
@@ -90,6 +109,7 @@ void ScenarioWorkspace::open(const std::filesystem::path& directory) {
             throw ScenarioEditorError("could not create the workspace Asset directory");
         }
     }
+    root_ = candidate;
 }
 
 std::filesystem::path ScenarioWorkspace::asset_directory() const {
@@ -337,22 +357,7 @@ std::filesystem::path ScenarioWorkspace::resolve_asset_reference(
 }
 
 bool ScenarioWorkspace::contains(const std::filesystem::path& path) const {
-    std::error_code error;
-    auto canonical = std::filesystem::weakly_canonical(path, error);
-    if (error) {
-        error.clear();
-        const auto parent = std::filesystem::weakly_canonical(path.parent_path(), error);
-        if (error) {
-            return false;
-        }
-        canonical = parent / path.filename();
-    }
-    const auto relative = canonical.lexically_relative(root_);
-    if (relative.empty() || relative.is_absolute()) {
-        return false;
-    }
-    const auto first = relative.begin();
-    return first == relative.end() || *first != "..";
+    return is_within(root_, path);
 }
 
 }  // namespace divergencesplitter::scenario_editor
