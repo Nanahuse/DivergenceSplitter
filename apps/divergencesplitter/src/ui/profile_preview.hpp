@@ -19,6 +19,7 @@ struct ProfilePreviewSnapshot {
     FrameSource::Format input;
     double measured_fps{};
     std::string error;
+    // Changes whenever the worker publishes or clears a snapshot.
     std::uint64_t revision{};
 };
 
@@ -34,6 +35,7 @@ public:
     void configure(const SourceConfiguration& source);
     void stop();
     [[nodiscard]] ProfilePreviewSnapshot snapshot() const;
+    [[nodiscard]] std::uint64_t snapshot_revision() const;
 
 private:
     void run();
@@ -41,7 +43,8 @@ private:
     mutable std::mutex mutex_;
     std::condition_variable cv_;
     std::optional<SourceConfiguration> requested_;
-    std::uint64_t revision_{};
+    std::uint64_t source_revision_{};
+    std::uint64_t publication_revision_{};
     bool stopping_{};
     ProfilePreviewSnapshot snapshot_;
     std::thread thread_;

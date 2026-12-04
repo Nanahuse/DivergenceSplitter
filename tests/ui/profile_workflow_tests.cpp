@@ -83,6 +83,52 @@ private:
     std::shared_ptr<PreviewProbe> probe_;
 };
 
+struct FrameCounterProbe {
+    std::atomic_int opens{};
+    std::atomic_int closes{};
+    std::atomic_uint reads{};
+    std::atomic_bool active{};
+};
+
+class FrameCounterSource final : public FrameSource {
+public:
+    explicit FrameCounterSource(std::shared_ptr<FrameCounterProbe> probe)
+        : probe_(std::move(probe)) {}
+
+    void open() override {
+        ++probe_->opens;
+        probe_->active = true;
+    }
+
+    cv::Mat read(MonotonicTime& captured_at) override {
+        std::this_thread::sleep_for(std::chrono::milliseconds{2});
+        captured_at = monotonic_now();
+        const auto frame = ++probe_->reads;
+        return cv::Mat(
+            4,
+            8,
+            CV_8UC3,
+            cv::Scalar(
+                static_cast<double>(frame & 0xFF),
+                static_cast<double>((frame >> 8) & 0xFF),
+                static_cast<double>((frame >> 16) & 0xFF)
+            )
+        );
+    }
+
+    void close() noexcept override {
+        if (probe_->active.exchange(false)) {
+            ++probe_->closes;
+        }
+    }
+
+    std::string describe() const override { return "frame counter fixture"; }
+    Format opened_format() const override { return {8, 4, 60.0}; }
+
+private:
+    std::shared_ptr<FrameCounterProbe> probe_;
+};
+
 }  // namespace
 
 TEST(ProfileDraftValidator, PreservesExistingDraftFailureMessages) {
@@ -312,7 +358,10 @@ TEST(ProfilePreviewController, FailedInputOnlyRetriesAfterSourceEdit) {
     SourceConfiguration source = VideoSourceConfiguration{first_path, {}};
 
     controller.update(source, true, false, 0.0);
-    ASSERT_TRUE(wait_until([&] { return controller.snapshot().error == "offline input"; }));
+    ASSERT_TRUE(wait_until([&] {
+        controller.update(source, true, false, 0.0);
+        return controller.snapshot().error == "offline input";
+    }));
     for (int index = 0; index < 20; ++index) {
         controller.update(source, true, false, 1.0 + static_cast<double>(index) * 0.1);
     }
@@ -321,7 +370,10 @@ TEST(ProfilePreviewController, FailedInputOnlyRetriesAfterSourceEdit) {
     std::get<VideoSourceConfiguration>(source).path = second_path;
     controller.source_edited();
     controller.update(source, true, false, 4.0);
-    ASSERT_TRUE(wait_until([&] { return !controller.snapshot().image.empty(); }));
+    ASSERT_TRUE(wait_until([&] {
+        controller.update(source, true, false, 4.0);
+        return !controller.snapshot().image.empty();
+    }));
     EXPECT_EQ(attempts.load(), 2);
 }
 
@@ -333,7 +385,10 @@ TEST(ProfilePreviewController, RetoggleRetriesTheSameFailedInput) {
     });
     SourceConfiguration source = VideoSourceConfiguration{absolute_path("input.mp4"), {}};
     controller.update(source, true, false, 0.0);
-    ASSERT_TRUE(wait_until([&] { return controller.snapshot().error == "still offline"; }));
+    ASSERT_TRUE(wait_until([&] {
+        controller.update(source, true, false, 0.0);
+        return controller.snapshot().error == "still offline";
+    }));
     for (int index = 0; index < 10; ++index) {
         controller.update(source, true, false, 1.0 + static_cast<double>(index) * 0.1);
     }
@@ -344,6 +399,69 @@ TEST(ProfilePreviewController, RetoggleRetriesTheSameFailedInput) {
     controller.set_enabled(true);
     controller.update(source, true, false, 3.1);
     ASSERT_TRUE(wait_until([&] { return attempts.load() == 2; }));
+}
+
+TEST(ProfilePreviewController, ReusesInputAndPublishesNewFrames) {
+    auto probe = std::make_shared<FrameCounterProbe>();
+    int attempts{};
+    ProfilePreviewController controller([&](const auto&) {
+        ++attempts;
+        return std::make_unique<FrameCounterSource>(probe);
+    });
+    SourceConfiguration source = VideoSourceConfiguration{absolute_path("input.mp4"), {}};
+
+    ASSERT_TRUE(wait_until([&] {
+        controller.update(source, true, false, 0.0);
+        return !controller.snapshot().image.empty();
+    }));
+    EXPECT_EQ(attempts, 1);
+    const auto first_revision = controller.snapshot_revision();
+    const auto first_pixel = controller.snapshot().image.at<cv::Vec3b>(0, 0);
+
+    ASSERT_TRUE(wait_until([&] {
+        controller.update(source, true, false, 0.0);
+        const auto& snapshot = controller.snapshot();
+        return snapshot.revision > first_revision && !snapshot.image.empty() &&
+               snapshot.image.at<cv::Vec3b>(0, 0) != first_pixel;
+    }));
+    EXPECT_EQ(attempts, 1);
+    EXPECT_EQ(probe->opens.load(), 1);
+}
+
+TEST(ProfilePreviewController, HiddenAndSessionStopPublishingInput) {
+    auto probe = std::make_shared<FrameCounterProbe>();
+    ProfilePreviewController controller([probe](const auto&) {
+        return std::make_unique<FrameCounterSource>(probe);
+    });
+    SourceConfiguration source = VideoSourceConfiguration{absolute_path("input.mp4"), {}};
+
+    ASSERT_TRUE(wait_until([&] {
+        controller.update(source, true, false, 0.0);
+        return !controller.snapshot().image.empty();
+    }));
+    controller.update(source, false, false, 0.1);
+    EXPECT_EQ(probe->closes.load(), 1);
+    EXPECT_TRUE(controller.snapshot().image.empty());
+    const auto hidden_revision = controller.snapshot_revision();
+    for (int index = 0; index < 20; ++index) {
+        controller.update(source, false, false, 0.1);
+    }
+    EXPECT_EQ(probe->opens.load(), 1);
+    EXPECT_EQ(controller.snapshot_revision(), hidden_revision);
+
+    ASSERT_TRUE(wait_until([&] {
+        controller.update(source, true, false, 0.2);
+        return probe->opens.load() == 2;
+    }));
+    controller.update(source, true, true, 0.3);
+    EXPECT_EQ(probe->closes.load(), 2);
+    EXPECT_TRUE(controller.snapshot().image.empty());
+    const auto session_revision = controller.snapshot_revision();
+    for (int index = 0; index < 20; ++index) {
+        controller.update(source, true, true, 0.3);
+    }
+    EXPECT_EQ(probe->opens.load(), 2);
+    EXPECT_EQ(controller.snapshot_revision(), session_revision);
 }
 
 TEST(ProfilePreviewController, HiddenTabsSuspendAndSessionStopArePreserved) {

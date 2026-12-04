@@ -84,7 +84,7 @@ void ProfilePage::load_draft(const Profile& profile) {
     preview_.load_draft();
     preview_texture_.clear();
     preview_texture_status_.clear();
-    next_texture_ = 0.0;
+    preview_texture_revision_ = 0;
     app_->document().draft = profile;
     source_discovery_.reset_cameras();
 }
@@ -106,7 +106,7 @@ void ProfilePage::update(bool visible, double now) {
         preview_.update(app_->document().draft.source, false, false, now);
         preview_texture_.clear();
         preview_texture_status_.clear();
-        next_texture_ = 0.0;
+        preview_texture_revision_ = preview_.snapshot_revision();
         return;
     }
 
@@ -119,10 +119,10 @@ void ProfilePage::update(bool visible, double now) {
         );
     }
     preview_.update(source, true, app_->controller().session().running(), now);
-    const auto snapshot = preview_.snapshot();
-    if (snapshot.image.empty() || now >= next_texture_) {
-        next_texture_ = now + 0.1;
-        sync_preview_texture(snapshot);
+    const auto snapshot_revision = preview_.snapshot_revision();
+    if (snapshot_revision != preview_texture_revision_) {
+        preview_texture_revision_ = snapshot_revision;
+        sync_preview_texture(preview_.snapshot());
     }
     if (std::holds_alternative<NdiSourceConfiguration>(source) &&
         source_discovery_.ndi_available() && !source_discovery_.ndi_search_busy() &&

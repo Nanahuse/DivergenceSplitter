@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cstdint>
+#include <optional>
 #include <string>
 
 #include "divergencesplitter/configuration/configuration.hpp"
@@ -28,16 +30,21 @@ public:
 
     [[nodiscard]] bool enabled() const noexcept { return preview_enabled_; }
     [[nodiscard]] const std::string& status() const noexcept { return status_; }
-    [[nodiscard]] ProfilePreviewSnapshot snapshot() const { return preview_.snapshot(); }
+    [[nodiscard]] const ProfilePreviewSnapshot& snapshot() const noexcept { return snapshot_; }
+    [[nodiscard]] std::uint64_t snapshot_revision() const noexcept {
+        return snapshot_.revision;
+    }
 
 private:
     static bool source_ready(const SourceConfiguration& source);
+    void stop_preview();
 
     ProfilePreview preview_;
+    ProfilePreviewSnapshot snapshot_;
+    std::optional<SourceConfiguration> configured_source_;
     bool preview_enabled_{true};
     bool preview_suspended_{};
     bool visible_{};
-    double next_preview_{};
     std::string status_;
 };
 

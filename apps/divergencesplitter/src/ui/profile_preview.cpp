@@ -17,9 +17,9 @@ void ProfilePreview::configure(const SourceConfiguration& source) {
     std::scoped_lock lock{mutex_};
     if (requested_ == source) return;
     requested_ = source;
-    ++revision_;
+    ++source_revision_;
     snapshot_ = {};
-    snapshot_.revision = revision_;
+    snapshot_.revision = ++publication_revision_;
     stopping_ = false;
     if (!thread_.joinable()) thread_ = std::thread(&ProfilePreview::run, this);
     cv_.notify_all();
@@ -42,8 +42,14 @@ ProfilePreviewSnapshot ProfilePreview::snapshot() const {
     return snapshot_;
 }
 
+std::uint64_t ProfilePreview::snapshot_revision() const {
+    std::scoped_lock lock{mutex_};
+    return snapshot_.revision;
+}
+
 void ProfilePreview::run() {
     using namespace std::chrono;
+    constexpr auto kPreviewInterval = milliseconds{100};
     std::unique_ptr<FrameSource> source;
     cv::Mat latest_frame;
     std::optional<SourceConfiguration> identity;
@@ -51,15 +57,15 @@ void ProfilePreview::run() {
     auto sample_started = next_preview;
     std::uint64_t frames{};
     double fps{};
-    std::uint64_t previous_revision{};
+    std::uint64_t last_published_source_revision{};
     while (true) {
         SourceConfiguration requested;
-        std::uint64_t revision;
+        std::uint64_t source_revision;
         {
             std::scoped_lock lock{mutex_};
             if (stopping_) break;
             requested = *requested_;
-            revision = revision_;
+            source_revision = source_revision_;
         }
         try {
             const auto next_identity = input_identity(requested);
@@ -81,9 +87,11 @@ void ProfilePreview::run() {
             if (!received.empty()) {
                 latest_frame = received;
                 ++frames;
-            } else if (latest_frame.empty() || previous_revision == revision) {
+            } else if (latest_frame.empty() || last_published_source_revision == source_revision) {
                 std::unique_lock lock{mutex_};
-                cv_.wait_for(lock, milliseconds{10}, [&] { return stopping_ || revision_ != revision; });
+                cv_.wait_for(lock, milliseconds{10}, [&] {
+                    return stopping_ || source_revision_ != source_revision;
+                });
                 continue;
             }
             const auto elapsed = duration<double>(now - sample_started).count();
@@ -92,11 +100,10 @@ void ProfilePreview::run() {
                 frames = 0;
                 sample_started = now;
             }
-            if (now < next_preview && previous_revision == revision) continue;
-            previous_revision = revision;
-            next_preview = now + milliseconds{100};
+            if (now < next_preview && last_published_source_revision == source_revision) continue;
+            last_published_source_revision = source_revision;
+            next_preview = now + kPreviewInterval;
             ProfilePreviewSnapshot result;
-            result.revision = revision;
             result.input = source->opened_format();
             if (result.input.width <= 0) result.input.width = latest_frame.cols;
             if (result.input.height <= 0) result.input.height = latest_frame.rows;
@@ -110,19 +117,22 @@ void ProfilePreview::run() {
                 result.error = error.what();
             }
             std::scoped_lock lock{mutex_};
-            if (!stopping_ && revision_ == revision) snapshot_ = std::move(result);
+            if (!stopping_ && source_revision_ == source_revision) {
+                result.revision = ++publication_revision_;
+                snapshot_ = std::move(result);
+            }
         } catch (const std::exception& error) {
             if (source) source->close();
             source.reset();
             latest_frame.release();
             identity.reset();
             std::unique_lock lock{mutex_};
-            if (revision_ == revision) {
+            if (!stopping_ && source_revision_ == source_revision) {
                 snapshot_ = {};
-                snapshot_.revision = revision;
+                snapshot_.revision = ++publication_revision_;
                 snapshot_.error = error.what();
             }
-            cv_.wait(lock, [&] { return stopping_ || revision_ != revision; });
+            cv_.wait(lock, [&] { return stopping_ || source_revision_ != source_revision; });
         }
     }
     if (source) source->close();

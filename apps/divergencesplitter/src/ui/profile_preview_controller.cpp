@@ -15,7 +15,6 @@ ProfilePreviewController::ProfilePreviewController(
 
 void ProfilePreviewController::load_draft() {
     stop();
-    next_preview_ = 0.0;
 }
 
 void ProfilePreviewController::update(
@@ -24,50 +23,53 @@ void ProfilePreviewController::update(
     bool session_running,
     double now
 ) {
+    (void)now;
     if (!visible) {
         if (visible_) {
-            stop();
+            stop_preview();
         }
         visible_ = false;
         return;
     }
     if (!visible_) {
         visible_ = true;
-        next_preview_ = 0.0;
     }
     if (!preview_enabled_) {
-        stop();
+        stop_preview();
         return;
     }
     if (preview_suspended_) {
-        stop();
+        stop_preview();
         status_ = "Preview paused while the Session starts.";
         return;
     }
     if (session_running) {
-        stop();
+        stop_preview();
         status_ =
             "Preview stopped while a Session is active. Stop the Session to preview "
             "draft settings.";
         return;
     }
     if (!source_ready(source)) {
-        stop();
+        stop_preview();
         status_ = "Select an input source to preview.";
         return;
     }
-    if (now < next_preview_) {
+    if (configured_source_ != source) {
+        preview_.configure(source);
+        configured_source_ = source;
+    }
+    const auto revision = preview_.snapshot_revision();
+    if (revision == snapshot_.revision) {
         return;
     }
-    next_preview_ = now + 0.1;
-    preview_.configure(source);
-    const auto snapshot = preview_.snapshot();
-    if (!snapshot.error.empty()) {
-        status_ = "Preview: " + snapshot.error +
+    snapshot_ = preview_.snapshot();
+    if (!snapshot_.error.empty()) {
+        status_ = "Preview: " + snapshot_.error +
                   ". Edit the source or toggle Preview input to retry.";
         return;
     }
-    if (snapshot.image.empty()) {
+    if (snapshot_.image.empty()) {
         status_ = "Opening input / waiting for a frame...";
         return;
     }
@@ -76,12 +78,12 @@ void ProfilePreviewController::update(
         text,
         sizeof(text),
         "Opened input: %d x %d, %.2f fps reported | %.1f fps received | Output: %d x %d",
-        snapshot.input.width,
-        snapshot.input.height,
-        snapshot.input.fps,
-        snapshot.measured_fps,
-        snapshot.image.cols,
-        snapshot.image.rows
+        snapshot_.input.width,
+        snapshot_.input.height,
+        snapshot_.input.fps,
+        snapshot_.measured_fps,
+        snapshot_.image.cols,
+        snapshot_.image.rows
     );
     status_ = text;
 }
@@ -92,11 +94,10 @@ void ProfilePreviewController::set_enabled(bool enabled) {
     }
     preview_enabled_ = enabled;
     stop();
-    next_preview_ = 0.0;
 }
 
 void ProfilePreviewController::source_edited() {
-    next_preview_ = 0.0;
+    configured_source_.reset();
 }
 
 void ProfilePreviewController::suspend() {
@@ -107,12 +108,20 @@ void ProfilePreviewController::suspend() {
 
 void ProfilePreviewController::resume() {
     preview_suspended_ = false;
-    next_preview_ = 0.0;
 }
 
 void ProfilePreviewController::stop() {
-    preview_.stop();
+    stop_preview();
     status_ = "Preview stopped.";
+}
+
+void ProfilePreviewController::stop_preview() {
+    if (!configured_source_.has_value() && snapshot_.revision == 0) {
+        return;
+    }
+    preview_.stop();
+    configured_source_.reset();
+    snapshot_ = {};
 }
 
 bool ProfilePreviewController::source_ready(const SourceConfiguration& source) {

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <functional>
 #include <optional>
 #include <string>
@@ -68,7 +69,7 @@ private:
     SourceDiscoveryState source_discovery_;
     ProfilePreviewController preview_;
     ImageTexture preview_texture_;
-    double next_texture_{};
+    std::uint64_t preview_texture_revision_{};
     std::string preview_texture_status_;
     std::string status_;
 };
