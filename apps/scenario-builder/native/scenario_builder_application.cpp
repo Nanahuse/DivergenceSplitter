@@ -99,11 +99,13 @@ ScenarioBuilderOperationResult ScenarioBuilderApplication::new_document() {
     if (!result.proceed) {
         return result;
     }
-    session_ = new_editor_session(
+    EditorSession candidate_session = new_editor_session(
         workspace_.is_open() ? workspace_.root() : std::filesystem::path{}
     );
+    json candidate_state = state_for(candidate_session, workspace_, true);
+    session_ = std::move(candidate_session);
     result.title = window_title();
-    append_state_or_error(result);
+    result.messages.push_back(std::move(candidate_state));
     return result;
 }
 
@@ -264,7 +266,7 @@ ScenarioBuilderOperationResult ScenarioBuilderApplication::save(bool force_picke
     }
     save_editor_session(session_, path);
     result.title = window_title();
-    append_state_or_error(result);
+    append_state_or_error(result, true);
     return result;
 }
 
@@ -332,10 +334,11 @@ json ScenarioBuilderApplication::workspace_json(
 }
 
 void ScenarioBuilderApplication::append_state_or_error(
-    ScenarioBuilderOperationResult& result
+    ScenarioBuilderOperationResult& result,
+    bool tolerate_listing_errors
 ) {
     try {
-        result.messages.push_back(state());
+        result.messages.push_back(state_for(session_, workspace_, tolerate_listing_errors));
     } catch (const std::exception& error) {
         result.messages.push_back(state_error_message(error.what()));
     }

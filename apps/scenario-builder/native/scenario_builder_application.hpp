@@ -72,7 +72,10 @@ private:
         bool tolerate_listing_errors,
         std::string& warning
     ) const;
-    void append_state_or_error(ScenarioBuilderOperationResult& result);
+    void append_state_or_error(
+        ScenarioBuilderOperationResult& result,
+        bool tolerate_listing_errors = false
+    );
 
     std::filesystem::path initial_document_;
     bool smoke_test_;

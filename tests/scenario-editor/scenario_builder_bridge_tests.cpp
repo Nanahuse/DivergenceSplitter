@@ -72,7 +72,8 @@ void write_scenario(const std::filesystem::path& path) {
 void write_image_scenario(const std::filesystem::path& path) {
     std::ofstream stream{path, std::ios::binary};
     ASSERT_TRUE(stream.good());
-    stream << "start_condition:\n"
+    stream << "schema_version: 2\n"
+              "start_condition:\n"
               "  type: detected\n"
               "  minimum_score: 0.9\n"
               "  detector:\n"
@@ -458,6 +459,36 @@ TEST(ScenarioEditorBridge, NewSavesDirtySessionBeforeResetting) {
     EXPECT_FALSE(result.messages[1]["document"]["dirty"].get<bool>());
     EXPECT_TRUE(std::filesystem::is_regular_file(target));
     EXPECT_FALSE(harness.application.session().dirty);
+}
+
+TEST(ScenarioEditorBridge, NewPublishesReplacementStateWhenListingFails) {
+#ifdef _WIN32
+    TemporaryDirectory workspace_directory;
+    Harness harness;
+    harness.platform.workspace_path = workspace_directory.path();
+    (void)harness.send(json{{"type", "openWorkspace"}});
+    mark_dirty(harness);
+    harness.platform.decision = DiscardChangesDecision::discard;
+
+    DirectoryListingDenial denial(workspace_directory.path());
+    if (!denial.active()) {
+        GTEST_SKIP() << denial.error();
+    }
+
+    const auto result = harness.send(json{{"type", "new"}});
+    ASSERT_EQ(result.messages.size(), 1U);
+    ASSERT_EQ(result.messages[0]["type"], "state");
+    EXPECT_TRUE(result.messages[0]["document"]["path"].get<std::string>().empty());
+    EXPECT_FALSE(result.messages[0]["document"]["dirty"].get<bool>());
+    ASSERT_FALSE(result.messages[0]["workspace"].is_null());
+    EXPECT_EQ(result.messages[0]["warning"], "could not list workspace scenarios");
+    ASSERT_TRUE(result.title.has_value());
+    EXPECT_EQ(*result.title, "Scenario Builder - Untitled");
+    EXPECT_TRUE(harness.application.session().path.empty());
+    EXPECT_FALSE(harness.application.session().dirty);
+#else
+    GTEST_SKIP() << "directory permission denial is Windows-specific";
+#endif
 }
 
 TEST(ScenarioEditorBridge, OpenWorkspaceCreatesWorkspaceState) {
@@ -860,11 +891,21 @@ TEST(ScenarioEditorBridge, AddAssetAcknowledgesImportAfterStatePublicationError)
     Harness harness;
     harness.platform.workspace_path = workspace_directory.path();
     write_image_scenario(workspace_directory.path() / "level.yaml");
-    (void)harness.send(json{{"type", "openWorkspace"}});
-    (void)harness.send(json{
+    const auto opened_workspace = harness.send(json{{"type", "openWorkspace"}});
+    ASSERT_EQ(opened_workspace.messages.size(), 1U);
+    ASSERT_EQ(opened_workspace.messages[0]["type"], "state");
+    const auto opened_scenario = harness.send(json{
         {"type", "openScenario"},
         {"name", "level.yaml"},
     });
+    ASSERT_EQ(opened_scenario.messages.size(), 1U);
+    ASSERT_EQ(opened_scenario.messages[0]["type"], "state");
+    EXPECT_EQ(
+        opened_scenario.messages[0]["document"]["start_condition"]["detector"]["reference"],
+        "reference.png"
+    );
+    ASSERT_TRUE(opened_scenario.title.has_value());
+    EXPECT_EQ(*opened_scenario.title, "Scenario Builder - level.yaml");
 
     const auto source = source_directory.path() / "source.png";
     write_image(source);
@@ -1066,6 +1107,38 @@ TEST(ScenarioEditorBridge, SaveAsForcesTheSaveDialog) {
     EXPECT_EQ(harness.platform.save_calls, 2);
     EXPECT_EQ(harness.platform.last_save_current, first);
     EXPECT_TRUE(std::filesystem::is_regular_file(second));
+}
+
+TEST(ScenarioEditorBridge, SaveAsPublishesDocumentStateWhenListingFails) {
+#ifdef _WIN32
+    TemporaryDirectory workspace_directory;
+    Harness harness;
+    harness.platform.workspace_path = workspace_directory.path();
+    (void)harness.send(json{{"type", "openWorkspace"}});
+    mark_dirty(harness);
+    const auto target = workspace_directory.path() / "saved-as.yaml";
+    harness.platform.save_path = target;
+
+    DirectoryListingDenial denial(workspace_directory.path());
+    if (!denial.active()) {
+        GTEST_SKIP() << denial.error();
+    }
+
+    const auto result = harness.send(json{{"type", "saveAs"}});
+    ASSERT_EQ(result.messages.size(), 1U);
+    ASSERT_EQ(result.messages[0]["type"], "state");
+    EXPECT_EQ(result.messages[0]["document"]["path"], path_to_utf8(target));
+    EXPECT_FALSE(result.messages[0]["document"]["dirty"].get<bool>());
+    ASSERT_FALSE(result.messages[0]["workspace"].is_null());
+    EXPECT_EQ(result.messages[0]["warning"], "could not list workspace scenarios");
+    ASSERT_TRUE(result.title.has_value());
+    EXPECT_EQ(*result.title, "Scenario Builder - saved-as.yaml");
+    EXPECT_TRUE(std::filesystem::is_regular_file(target));
+    EXPECT_EQ(harness.application.session().path, target);
+    EXPECT_FALSE(harness.application.session().dirty);
+#else
+    GTEST_SKIP() << "directory permission denial is Windows-specific";
+#endif
 }
 
 TEST(ScenarioEditorBridge, WindowTitlePreservesUtf8FileNames) {
