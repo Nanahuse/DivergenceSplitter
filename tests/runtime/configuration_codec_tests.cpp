@@ -182,6 +182,25 @@ TEST(ProfileCodec, RoundTripsUtf8PathsWithoutFiles) {
     EXPECT_EQ(loaded.profile, profile);
 }
 
+TEST(ProfileCodec, RejectsInvalidUtf8PathsFromJsonObject) {
+    json invalid_video = video_profile_document();
+    invalid_video["source"]["path"] = absolute_path("run.mp4") + "\xFF";
+    EXPECT_EQ(
+        error_message([&] { (void)decode_profile_json(invalid_video); }),
+        "video source path must be valid UTF-8"
+    );
+
+    json invalid_scenario = video_profile_document();
+    invalid_scenario["instances"].push_back({
+        {"connection", {{"port", 54000}}},
+        {"scenario", absolute_path("scenario.yaml") + "\xFF"},
+    });
+    EXPECT_EQ(
+        error_message([&] { (void)decode_profile_json(invalid_scenario); }),
+        "scenario path must be valid UTF-8"
+    );
+}
+
 TEST(ProfileCodec, MigratesVersion1PortsWithoutFiles) {
     const json document = {
         {"version", 1},
@@ -258,6 +277,25 @@ TEST(ProfileCodec, RejectsLegacyPortOverflowBeforeParsingOutOfRangeInstance) {
     );
 }
 
+TEST(ProfileCodec, RejectsMalformedInRangeInstanceInOversizedLegacyList) {
+    constexpr std::size_t kMaximumLegacyInstances = 65535 - 54000 + 1;
+    json instances = json::array({nullptr});
+    const json valid_instance = legacy_instance_document();
+    for (std::size_t index = 0; index < kMaximumLegacyInstances; ++index) {
+        instances.push_back(valid_instance);
+    }
+
+    const json document = {
+        {"version", 1},
+        {"source", {{"type", "video"}, {"path", absolute_path("legacy.mp4")}}},
+        {"instances", std::move(instances)},
+    };
+    EXPECT_EQ(
+        error_message([&] { (void)decode_profile_json(document); }),
+        "instances[0] must be an object"
+    );
+}
+
 TEST(ProfileCodec, PreservesProfileErrorMessages) {
     json unknown = video_profile_document();
     unknown["runtime"] = json::object();
@@ -318,6 +356,15 @@ TEST(AppSettingsCodec, RoundTripsWithoutFiles) {
     const json document = encode_app_settings(settings);
     expect_app_settings_equal(decode_app_settings_json(document), settings);
     expect_app_settings_equal(decode_app_settings(document.dump()), settings);
+}
+
+TEST(AppSettingsCodec, RejectsInvalidUtf8LastProfileFromJsonObject) {
+    json document = app_settings_document();
+    document["last_profile"] = absolute_path("profile.json") + "\xFF";
+    EXPECT_EQ(
+        error_message([&] { (void)decode_app_settings_json(document); }),
+        "last_profile must be valid UTF-8"
+    );
 }
 
 TEST(AppSettingsCodec, PreservesSettingsErrorMessages) {

@@ -6,6 +6,7 @@
 #include "divergencesplitter/text.hpp"
 
 #include <cmath>
+#include <filesystem>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -101,6 +102,58 @@ bool boolean_value(const json& value, std::string_view path) {
         fail(std::string(path) + " must be a boolean");
     }
     return value.get<bool>();
+}
+
+bool is_valid_utf8(std::string_view value) {
+    std::size_t index = 0;
+    while (index < value.size()) {
+        const auto lead = static_cast<unsigned char>(value[index]);
+        if (lead < 0x80) {
+            ++index;
+            continue;
+        }
+
+        std::size_t length = 0;
+        unsigned int code_point = 0;
+        if ((lead & 0xE0) == 0xC0) {
+            length = 2;
+            code_point = lead & 0x1F;
+        } else if ((lead & 0xF0) == 0xE0) {
+            length = 3;
+            code_point = lead & 0x0F;
+        } else if ((lead & 0xF8) == 0xF0) {
+            length = 4;
+            code_point = lead & 0x07;
+        } else {
+            return false;
+        }
+        if (index + length > value.size()) {
+            return false;
+        }
+        for (std::size_t offset = 1; offset < length; ++offset) {
+            const auto continuation = static_cast<unsigned char>(value[index + offset]);
+            if ((continuation & 0xC0) != 0x80) {
+                return false;
+            }
+            code_point = (code_point << 6) | (continuation & 0x3F);
+        }
+        if ((length == 2 && code_point < 0x80) ||
+            (length == 3 && code_point < 0x800) ||
+            (length == 4 && code_point < 0x10000) ||
+            code_point > 0x10FFFF ||
+            (code_point >= 0xD800 && code_point <= 0xDFFF)) {
+            return false;
+        }
+        index += length;
+    }
+    return true;
+}
+
+std::filesystem::path decoded_path(std::string_view value, std::string_view description) {
+    if (!is_valid_utf8(value)) {
+        fail(std::string(description) + " must be valid UTF-8");
+    }
+    return path_from_utf8(value);
 }
 
 std::optional<CameraBackend> camera_backend(const json& value, std::string_view path) {
@@ -340,14 +393,15 @@ json parse_document(std::string_view json_text) {
 
 void validate_profile_paths(const Profile& profile) {
     for (const auto& instance : profile.instances) {
-        const std::filesystem::path scenario_path = path_from_utf8(instance.scenario);
+        const std::filesystem::path scenario_path =
+            decoded_path(instance.scenario, "scenario path");
         if (!scenario_path.is_absolute()) {
             fail("scenario path must be an absolute path: " + instance.scenario);
         }
     }
     if (std::holds_alternative<VideoSourceConfiguration>(profile.source)) {
         const auto& video = std::get<VideoSourceConfiguration>(profile.source);
-        if (!path_from_utf8(video.path).is_absolute()) {
+        if (!decoded_path(video.path, "video source path").is_absolute()) {
             fail("video source path must be an absolute path: " + video.path);
         }
     }
@@ -369,11 +423,11 @@ ProfileLoadResult decode_profile_json(const json& document) {
     Profile profile;
     bool migrated = false;
     if (version == 1) {
-        validate_profile_v1_instance_count(values.size());
         LegacyProfileV1 legacy;
         legacy.source = std::move(source);
         legacy.instances.reserve(values.size());
         for (std::size_t index = 0; index < values.size(); ++index) {
+            validate_profile_v1_instance_count(index + 1);
             legacy.instances.push_back(parse_legacy_instance(values.at(index), index));
         }
         profile = migrate_profile_v1(std::move(legacy));
@@ -433,7 +487,7 @@ AppSettings decode_app_settings_json(const json& document) {
     std::optional<std::string> last_profile;
     if (root.contains("last_profile") && !root.at("last_profile").is_null()) {
         last_profile = string_value(root.at("last_profile"), "last_profile");
-        if (!path_from_utf8(*last_profile).is_absolute()) {
+        if (!decoded_path(*last_profile, "last_profile").is_absolute()) {
             fail("last_profile must be an absolute path");
         }
     }
