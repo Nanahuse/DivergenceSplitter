@@ -4,25 +4,16 @@
 #include <string>
 #include <utility>
 
+#include "scenario_builder_error.hpp"
+
 namespace divergencesplitter::scenario_builder {
 namespace {
 
 using nlohmann::json;
 
-json error_message(const std::string& message) {
-    return json{{"type", "error"}, {"message", message}};
-}
-
-json state_error_message(const std::string& message) {
-    return json{{"type", "error"}, {"message", message}, {"scope", "state"}};
-}
-
 std::string serialized_error(const std::string& message, bool state_publication) noexcept {
     try {
-        json error = error_message(message);
-        if (state_publication) {
-            error["scope"] = "state";
-        }
+        json error = error_message(message, state_publication);
         return error.dump();
     } catch (...) {
         return state_publication
@@ -74,7 +65,7 @@ ScenarioBuilderBridgeResult ScenarioBuilderBridge::handle_message(std::string_vi
             try {
                 result.messages.push_back(application_.state(true));
             } catch (const std::exception& error) {
-                result.messages.push_back(state_error_message(error.what()));
+                result.messages.push_back(error_message(error.what(), true));
             }
             return result;
         }

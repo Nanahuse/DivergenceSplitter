@@ -13,6 +13,7 @@
 #include <string_view>
 #include <utility>
 
+#include "divergencesplitter/text.hpp"
 #include "resource.h"
 #include "scenario_builder_application.hpp"
 #include "scenario_builder_bridge.hpp"
@@ -25,52 +26,6 @@ using Microsoft::WRL::Callback;
 using Microsoft::WRL::ComPtr;
 
 constexpr wchar_t window_class[] = L"DivergenceSplitterScenarioBuilder";
-
-std::wstring to_wide(std::string_view text) {
-    if (text.empty()) {
-        return {};
-    }
-    const int length = MultiByteToWideChar(
-        CP_UTF8, MB_ERR_INVALID_CHARS, text.data(), static_cast<int>(text.size()), nullptr, 0
-    );
-    if (length <= 0) {
-        return L"invalid UTF-8";
-    }
-    std::wstring result(static_cast<std::size_t>(length), L'\0');
-    MultiByteToWideChar(
-        CP_UTF8,
-        MB_ERR_INVALID_CHARS,
-        text.data(),
-        static_cast<int>(text.size()),
-        result.data(),
-        length
-    );
-    return result;
-}
-
-std::string to_utf8(std::wstring_view text) {
-    if (text.empty()) {
-        return {};
-    }
-    const int length = WideCharToMultiByte(
-        CP_UTF8, 0, text.data(), static_cast<int>(text.size()), nullptr, 0, nullptr, nullptr
-    );
-    if (length <= 0) {
-        return {};
-    }
-    std::string result(static_cast<std::size_t>(length), '\0');
-    WideCharToMultiByte(
-        CP_UTF8,
-        0,
-        text.data(),
-        static_cast<int>(text.size()),
-        result.data(),
-        length,
-        nullptr,
-        nullptr
-    );
-    return result;
-}
 
 std::filesystem::path executable_directory() {
     std::wstring buffer(32768, L'\0');
@@ -376,7 +331,7 @@ private:
             );
             webview_->Navigate(L"https://app.local/index.html");
         } catch (const std::exception& error) {
-            const std::wstring message = to_wide(error.what());
+            const std::wstring message = to_wide_strict(error.what(), L"invalid UTF-8");
             webview_failed(message.c_str());
         }
     }
@@ -408,7 +363,7 @@ private:
         if (!webview_) {
             return;
         }
-        const std::wstring serialized = to_wide(message);
+        const std::wstring serialized = to_wide_strict(message, L"invalid UTF-8");
         webview_->PostWebMessageAsJson(serialized.c_str());
     }
 
@@ -417,7 +372,7 @@ private:
     }
 
     void update_title(const std::string& title) {
-        SetWindowTextW(window_, to_wide(title).c_str());
+        SetWindowTextW(window_, to_wide_strict(title, L"invalid UTF-8").c_str());
     }
 
     Win32ScenarioBuilderPlatform platform_;
@@ -440,7 +395,7 @@ int run_scenario_builder(
         return host.run();
     } catch (const std::exception& error) {
         if (!smoke_test) {
-            const std::wstring message = to_wide(error.what());
+            const std::wstring message = to_wide_strict(error.what(), L"invalid UTF-8");
             MessageBoxW(
                 nullptr,
                 message.c_str(),

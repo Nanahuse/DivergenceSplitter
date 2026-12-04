@@ -21,14 +21,17 @@
 #include <nlohmann/json.hpp>
 
 #include "divergencesplitter/scenario/editor/document.hpp"
+#include "divergencesplitter/text.hpp"
 #include "scenario_builder_application.hpp"
 #include "scenario_builder_bridge.hpp"
+#include "scenario_builder_error.hpp"
 #include "scenario_builder_platform.hpp"
 #include "test_filesystem.hpp"
 
 namespace {
 
 using divergencesplitter::scenario_builder::DiscardChangesDecision;
+using divergencesplitter::scenario_builder::error_message;
 using divergencesplitter::scenario_builder::prepare_response;
 using divergencesplitter::scenario_builder::ScenarioBuilderApplication;
 using divergencesplitter::scenario_builder::ScenarioBuilderBridge;
@@ -328,6 +331,18 @@ TEST(ScenarioEditorBridge, ReadyPublishesWarningAndRequestsSmokeExitWhenWorkspac
     EXPECT_EQ(*result.exit_code, 0);
 }
 
+TEST(ScenarioEditorBridge, ErrorMessageBuildsScopedErrors) {
+    const json plain = error_message("could not open");
+    EXPECT_EQ(plain["type"], "error");
+    EXPECT_EQ(plain["message"], "could not open");
+    EXPECT_FALSE(plain.contains("scope"));
+
+    const json state = error_message("could not list workspace assets", true);
+    EXPECT_EQ(state["type"], "error");
+    EXPECT_EQ(state["message"], "could not list workspace assets");
+    EXPECT_EQ(state["scope"], "state");
+}
+
 TEST(ScenarioEditorBridge, ResponseSerializationConvertsInvalidUtf8ToError) {
     ScenarioBuilderBridgeResult response;
     response.messages.push_back(json{
@@ -368,6 +383,25 @@ TEST(ScenarioEditorBridge, ResponseSerializationKeepsMessagesAfterInvalidUtf8) {
     const auto added = json::parse(prepared.messages[1]);
     EXPECT_EQ(added["type"], "assetAdded");
     EXPECT_EQ(added["asset"], "Asset/source.png");
+}
+
+TEST(ScenarioEditorBridge, NativeDiagnosticsFallbackOnMalformedUtf8) {
+    const std::string malformed{"\x81\x40", 2};
+    EXPECT_EQ(
+        divergencesplitter::to_wide_strict(malformed, L"invalid UTF-8"),
+        L"invalid UTF-8"
+    );
+    EXPECT_EQ(
+        divergencesplitter::to_wide_strict(
+            "\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E",
+            L"invalid UTF-8"
+        ),
+        L"\u65E5\u672C\u8A9E"
+    );
+    EXPECT_EQ(
+        divergencesplitter::to_wide_strict("valid diagnostic", L"invalid UTF-8"),
+        L"valid diagnostic"
+    );
 }
 
 TEST(ScenarioEditorBridge, CommandCommitsOnlyWhenValid) {
