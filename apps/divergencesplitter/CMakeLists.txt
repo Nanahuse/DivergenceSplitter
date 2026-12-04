@@ -19,12 +19,26 @@ add_library(divergencesplitter_implot STATIC
 target_include_directories(divergencesplitter_implot SYSTEM PUBLIC "${implot_SOURCE_DIR}")
 target_link_libraries(divergencesplitter_implot PUBLIC divergencesplitter_imgui)
 
+add_library(divergencesplitter_history_plot_model STATIC
+    src/ui/history_plot_color.hpp
+    src/ui/history_plot_color.cpp
+    src/ui/history_plot_model.hpp
+    src/ui/history_plot_model.cpp
+)
+add_library(divergencesplitter::history_plot_model ALIAS divergencesplitter_history_plot_model)
+target_compile_features(divergencesplitter_history_plot_model PUBLIC cxx_std_23)
+target_include_directories(divergencesplitter_history_plot_model PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src/ui")
+target_link_libraries(divergencesplitter_history_plot_model PUBLIC divergencesplitter::runtime)
+
 add_library(divergencesplitter_ui STATIC
     src/ui/about_page.hpp
     src/ui/app.hpp
     src/ui/app_controller.hpp
     src/ui/file_dialog.hpp
+    src/ui/history_plot_color.hpp
     src/ui/history_plot.hpp
+    src/ui/history_plot_model.hpp
+    src/ui/history_plot_renderer.hpp
     src/ui/image_texture.hpp
     src/ui/license_inventory.hpp
     src/ui/monitor_model.hpp
@@ -42,9 +56,9 @@ add_library(divergencesplitter_ui STATIC
     src/ui/app.cpp
     src/ui/app_controller.cpp
     src/ui/file_dialog.cpp
+    src/ui/history_plot_renderer.cpp
     src/ui/image_texture.cpp
     src/ui/license_inventory.cpp
-    src/ui/history_plot.cpp
     src/ui/monitor_model.cpp
     src/ui/monitor_page.cpp
     src/ui/monitor_row.cpp
@@ -66,6 +80,7 @@ target_compile_definitions(divergencesplitter_ui
 target_link_libraries(divergencesplitter_ui
     PUBLIC
         divergencesplitter::runtime
+        divergencesplitter::history_plot_model
     PRIVATE
         divergencesplitter_imgui
         divergencesplitter_implot

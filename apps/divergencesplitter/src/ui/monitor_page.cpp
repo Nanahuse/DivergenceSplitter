@@ -75,20 +75,19 @@ void MonitorPage::update(double now) {
             if (selected_instance_ == instance.index) details_open_ = false;
             plots = {};
         }
-        plots.plots.clear();
         plots.identity = identity;
+        plots.model.plots.clear();
         if (history) {
             const auto sources = shared_history_groups(card, monitor_window);
-            plots.normal = prepare_shared_chart(sources.normal, history->sampled_at, monitor_window, history->timer_resets,
-                std::move(plots.normal));
-            plots.reset = prepare_shared_chart(sources.reset, history->sampled_at, monitor_window, history->timer_resets,
-                std::move(plots.reset));
+            HistoryPaths empty_paths;
+            const HistoryPaths* requested_paths = &empty_paths;
+            std::set<std::string> holds;
             if (const auto requested = requested_paths_.find(instance.index); requested != requested_paths_.end()) {
-                std::set<std::string> holds;
+                requested_paths = &requested->second;
                 for (const auto& path : requested->second)
                     if (const auto* node = find_condition(card, path); node && node->type == "hold") holds.insert(path);
-                plots.plots = prepare_history(*history, holds, &requested->second);
             }
+            plots.model = build_history_plot_model(*history, sources, monitor_window, holds, requested_paths);
         }
         data_.cards.push_back(std::move(card));
     }
@@ -205,15 +204,15 @@ void MonitorPage::draw_card(const ScenarioCardModel& card) {
     std::string normal_title = "Start / Split";
     for (const auto& group : groups)
         if (group.source->path != "reset") normal_title += "  |  " + group.label;
-    const auto& plots = plots_.at(card.index);
+    auto& plots = plots_.at(card.index);
     const auto generation = std::to_string(plots.identity);
     ImGui::PushID(generation.c_str());
     const auto& plot_palette = theme::chart_colors(app_->theme_mode());
     const auto chart = [&](const char* id, const std::string& title, const SharedHistoryChart& history,
-                           float height, bool reset) {
+                           SharedPlotRenderCache& cache, float height, bool reset) {
         ImGui::TextColored(plot_palette.text, "%s", title.c_str());
         const auto click = draw_shared_chart(id, history, draw_time_, monitor_seconds,
-            ImVec2(ImGui::GetContentRegionAvail().x, height * scale), plot_palette, scale);
+            ImVec2(ImGui::GetContentRegionAvail().x, height * scale), plot_palette, scale, &cache);
         if (!click.clicked) return;
         if (const auto* condition = click.path.empty() ? nullptr : find_condition(card, click.path)) {
             select_condition(card, *condition);
@@ -229,8 +228,8 @@ void MonitorPage::draw_card(const ScenarioCardModel& card) {
         if (fallback) select_condition(card, *fallback->condition);
         else open_inspector(card);
     };
-    chart("##normal_history", normal_title, plots.normal, 168, false);
-    chart("##reset_history", "Reset", plots.reset, 129, true);
+    chart("##normal_history", normal_title, plots.model.shared, plots.shared_cache, 168, false);
+    chart("##reset_history", "Reset", plots.model.reset, plots.reset_cache, 129, true);
     ImGui::PopID();
 
     int remaining = 6;
@@ -441,7 +440,7 @@ void MonitorPage::draw_details() {
                     }
                 });
             if (nodes.empty()) text_muted("Select detectors on the left.");
-            else draw_detector_comparison(nodes, plots_[card->index].plots, draw_time_, inspector_seconds,
+            else draw_detector_comparison(nodes, plots_[card->index].model.plots, draw_time_, inspector_seconds,
                 std::max(180 * scale, ImGui::GetContentRegionAvail().y - 40 * scale), palette, &comparison_view_);
         } else if (const auto* selected = find_condition(*card, selected_path_)) {
             requested_paths_[card->index].insert(selected->path);
@@ -464,9 +463,9 @@ void MonitorPage::draw_details() {
                 }
             }
             const float plot_space = std::max(260 * scale, ImGui::GetContentRegionAvail().y - 90 * scale);
-            draw_history_plot("History", *selected, plots_[card->index].plots, draw_time_, inspector_seconds,
+            draw_history_plot("History", *selected, plots_[card->index].model.plots, draw_time_, inspector_seconds,
                              plot_space * 0.65f, palette, true, false, &detail_view_);
-            draw_history_plot("Result timeline", *selected, plots_[card->index].plots, draw_time_, inspector_seconds,
+            draw_history_plot("Result timeline", *selected, plots_[card->index].model.plots, draw_time_, inspector_seconds,
                              plot_space * 0.35f, palette, true, true, &detail_view_);
             ImGui::TextColored(palette.axis_text, "Blank: unmeasured | Orange: reset | Green: transition | Red: error");
             ImGui::PopID();
