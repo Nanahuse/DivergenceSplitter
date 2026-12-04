@@ -697,7 +697,7 @@ TEST(HistoryPlot, SharedCacheInvalidatesAReplacementProjectionAtTheSameTimestamp
     original_history.path = original_node.path;
     original_history.last_observation = {59'000'000'000};
     original_history.samples = {{{55'000'000'000}, 0.4}, {{59'000'000'000}, 0.8}};
-    const auto original = prepare_shared_chart({{&original_node, &original_history, true}},
+    SharedHistoryChart chart = prepare_shared_chart({{&original_node, &original_history, true}},
         {60'000'000'000}, 30s, {});
 
     ConditionDiagnosticsNode replacement_node;
@@ -722,7 +722,7 @@ TEST(HistoryPlot, SharedCacheInvalidatesAReplacementProjectionAtTheSameTimestamp
         {60'000'000'000}, 30s, {});
 
     ASSERT_EQ(replacement.series.size(), 2);
-    ASSERT_NE(original.revision, replacement.revision);
+    ASSERT_NE(chart.revision, replacement.revision);
     SharedPlotRenderCache cache;
     const auto draw = [&](const SharedHistoryChart& chart) {
         fixture.begin();
@@ -741,11 +741,12 @@ TEST(HistoryPlot, SharedCacheInvalidatesAReplacementProjectionAtTheSameTimestamp
     ASSERT_NE(original_ink, replacement_ink);
     ASSERT_NE(replacement_ink, state_ink);
 
-    const auto before = draw(original);
+    const auto before = draw(chart);
     EXPECT_TRUE(contains(before, original_ink));
     EXPECT_FALSE(contains(before, replacement_ink));
 
-    const auto after = draw(replacement);
+    chart = replacement;
+    const auto after = draw(chart);
     EXPECT_TRUE(contains(after, replacement_ink));
     EXPECT_FALSE(contains(after, original_ink));
     EXPECT_TRUE(contains(after, state_ink));
