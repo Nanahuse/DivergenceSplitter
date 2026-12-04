@@ -31,11 +31,14 @@ add_library(divergencesplitter_ui STATIC
     src/ui/monitor_page.hpp
     src/ui/monitor_row.hpp
     src/ui/ndi_discovery.hpp
+    src/ui/profile_draft_validator.hpp
     src/ui/profile_document.hpp
     src/ui/profile_page.hpp
     src/ui/profile_preview.hpp
+    src/ui/profile_preview_controller.hpp
     src/ui/profile_source_ui.hpp
     src/ui/settings_page.hpp
+    src/ui/source_discovery_state.hpp
     src/ui/theme.hpp
     src/ui/ui_helpers.hpp
     src/ui/about_page.cpp
@@ -49,10 +52,13 @@ add_library(divergencesplitter_ui STATIC
     src/ui/monitor_page.cpp
     src/ui/monitor_row.cpp
     src/ui/ndi_discovery.cpp
+    src/ui/profile_draft_validator.cpp
     src/ui/profile_page.cpp
     src/ui/profile_preview.cpp
+    src/ui/profile_preview_controller.cpp
     src/ui/profile_source_ui.cpp
     src/ui/settings_page.cpp
+    src/ui/source_discovery_state.cpp
     src/ui/theme.cpp
     src/ui/ui_helpers.cpp
 )
