@@ -1,7 +1,15 @@
 add_library(divergencesplitter_core STATIC
     src/frame_normalizer.cpp
+    src/divergencesplitter/detector/color_range.cpp
     src/divergencesplitter/detector/common.hpp
-    src/detectors.cpp
+    src/divergencesplitter/detector/common.cpp
+    src/divergencesplitter/detector/difference_hash.cpp
+    src/divergencesplitter/detector/histogram.cpp
+    src/divergencesplitter/detector/mean_brightness.cpp
+    src/divergencesplitter/detector/perceptual_hash.cpp
+    src/divergencesplitter/detector/phase_correlation.cpp
+    src/divergencesplitter/detector/similarity.cpp
+    src/divergencesplitter/detector/template_match.cpp
     src/conditions.cpp
     src/rules.cpp
     src/scenario_inheritance.cpp
