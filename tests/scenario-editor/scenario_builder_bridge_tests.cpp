@@ -20,6 +20,7 @@
 namespace {
 
 using divergencesplitter::scenario_builder::DiscardChangesDecision;
+using divergencesplitter::scenario_builder::prepare_response;
 using divergencesplitter::scenario_builder::ScenarioBuilderApplication;
 using divergencesplitter::scenario_builder::ScenarioBuilderBridge;
 using divergencesplitter::scenario_builder::ScenarioBuilderBridgeResult;
@@ -188,6 +189,26 @@ TEST(ScenarioEditorBridge, ReadyStillRequestsSmokeExitWhenStatePublishingFails) 
     EXPECT_EQ(*result.exit_code, 0);
 }
 
+TEST(ScenarioEditorBridge, ResponseSerializationConvertsInvalidUtf8ToError) {
+    ScenarioBuilderBridgeResult response;
+    response.messages.push_back(json{
+        {"type", "state"},
+        {"extra_root", json{{"memo", std::string{"\x81\x40", 2}}}},
+    });
+    response.title = "Scenario Builder - cp932.yaml";
+    response.exit_code = 0;
+
+    const auto prepared = prepare_response(std::move(response));
+    ASSERT_EQ(prepared.messages.size(), 1U);
+    const auto message = json::parse(prepared.messages[0]);
+    EXPECT_EQ(message["type"], "error");
+    EXPECT_FALSE(message["message"].get<std::string>().empty());
+    ASSERT_TRUE(prepared.title.has_value());
+    EXPECT_EQ(*prepared.title, "Scenario Builder - cp932.yaml");
+    ASSERT_TRUE(prepared.exit_code.has_value());
+    EXPECT_EQ(*prepared.exit_code, 0);
+}
+
 TEST(ScenarioEditorBridge, CommandCommitsOnlyWhenValid) {
     Harness harness;
     const auto accepted = harness.send(json{
@@ -300,6 +321,28 @@ TEST(ScenarioEditorBridge, OpenWorkspaceCreatesWorkspaceState) {
     EXPECT_EQ(harness.platform.workspace_calls, 1);
 }
 
+TEST(ScenarioEditorBridge, OpenWorkspaceFailureKeepsSavedStateAndTitle) {
+    TemporaryDirectory directory;
+    const auto saved = directory.path() / "saved.yaml";
+
+    Harness harness;
+    mark_dirty(harness);
+    harness.platform.decision = DiscardChangesDecision::save;
+    harness.platform.save_path = saved;
+    harness.platform.workspace_path = directory.path() / "missing";
+
+    const auto result = harness.send(json{{"type", "openWorkspace"}});
+    ASSERT_EQ(result.messages.size(), 2U);
+    EXPECT_EQ(result.messages[0]["type"], "state");
+    EXPECT_EQ(result.messages[0]["document"]["path"], path_to_utf8(saved));
+    EXPECT_FALSE(result.messages[0]["document"]["dirty"].get<bool>());
+    EXPECT_EQ(result.messages[1]["type"], "error");
+    ASSERT_TRUE(result.title.has_value());
+    EXPECT_EQ(*result.title, "Scenario Builder - saved.yaml");
+    EXPECT_EQ(harness.application.session().path, saved);
+    EXPECT_TRUE(std::filesystem::is_regular_file(saved));
+}
+
 TEST(ScenarioEditorBridge, OpenScenarioByNameUsesWorkspaceRoot) {
     TemporaryDirectory workspace_directory;
     write_scenario(workspace_directory.path() / "level.yaml");
@@ -331,6 +374,38 @@ TEST(ScenarioEditorBridge, OpenScenarioWithoutWorkspaceReturnsError) {
     EXPECT_EQ(result.messages[0]["message"], "workspace is not open");
 }
 
+TEST(ScenarioEditorBridge, OpenScenarioFailureKeepsSavedStateAndTitle) {
+    TemporaryDirectory directory;
+    const auto saved = directory.path() / "saved.yaml";
+    const auto broken = directory.path() / "broken.yaml";
+    {
+        std::ofstream stream{broken, std::ios::binary};
+        stream << "schema_version: [\n";
+    }
+
+    Harness harness;
+    harness.platform.workspace_path = directory.path();
+    (void)harness.send(json{{"type", "openWorkspace"}});
+    mark_dirty(harness);
+    harness.platform.decision = DiscardChangesDecision::save;
+    harness.platform.save_path = saved;
+
+    const auto result = harness.send(json{
+        {"type", "openScenario"},
+        {"name", "broken.yaml"},
+    });
+    ASSERT_EQ(result.messages.size(), 2U);
+    EXPECT_EQ(result.messages[0]["type"], "state");
+    EXPECT_EQ(result.messages[0]["document"]["path"], path_to_utf8(saved));
+    EXPECT_FALSE(result.messages[0]["document"]["dirty"].get<bool>());
+    EXPECT_EQ(result.messages[1]["type"], "error");
+    ASSERT_TRUE(result.title.has_value());
+    EXPECT_EQ(*result.title, "Scenario Builder - saved.yaml");
+    EXPECT_FALSE(harness.application.session().dirty);
+    EXPECT_EQ(harness.application.session().path, saved);
+    EXPECT_TRUE(std::filesystem::is_regular_file(saved));
+}
+
 TEST(ScenarioEditorBridge, OpenDialogOpensSelectedFileAndWorkspace) {
     TemporaryDirectory directory;
     const auto scenario_path = directory.path() / "scene.yaml";
@@ -358,6 +433,33 @@ TEST(ScenarioEditorBridge, OpenDialogCancellationPublishesNothing) {
     EXPECT_FALSE(result.title.has_value());
     EXPECT_EQ(harness.platform.open_calls, 1);
     EXPECT_TRUE(harness.application.session().path.empty());
+}
+
+TEST(ScenarioEditorBridge, OpenDialogFailureKeepsSavedStateAndTitle) {
+    TemporaryDirectory directory;
+    const auto saved = directory.path() / "saved.yaml";
+    const auto broken = directory.path() / "broken.yaml";
+    {
+        std::ofstream stream{broken, std::ios::binary};
+        stream << "schema_version: [\n";
+    }
+
+    Harness harness;
+    mark_dirty(harness);
+    harness.platform.decision = DiscardChangesDecision::save;
+    harness.platform.save_path = saved;
+    harness.platform.open_path = broken;
+
+    const auto result = harness.send(json{{"type", "open"}});
+    ASSERT_EQ(result.messages.size(), 2U);
+    EXPECT_EQ(result.messages[0]["type"], "state");
+    EXPECT_EQ(result.messages[0]["document"]["path"], path_to_utf8(saved));
+    EXPECT_FALSE(result.messages[0]["document"]["dirty"].get<bool>());
+    EXPECT_EQ(result.messages[1]["type"], "error");
+    ASSERT_TRUE(result.title.has_value());
+    EXPECT_EQ(*result.title, "Scenario Builder - saved.yaml");
+    EXPECT_EQ(harness.application.session().path, saved);
+    EXPECT_TRUE(std::filesystem::is_regular_file(saved));
 }
 
 TEST(ScenarioEditorBridge, AddAssetImportsImageAndPublishesMessages) {

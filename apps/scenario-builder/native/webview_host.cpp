@@ -183,7 +183,7 @@ private:
         if (!result.proceed) {
             return false;
         }
-        apply(std::move(result));
+        apply(prepare_response(std::move(result)));
         return true;
     }
 
@@ -389,10 +389,10 @@ private:
     }
 
     void handle_message(const std::string& text) {
-        apply(bridge_.handle_message(text));
+        apply(prepare_response(bridge_.handle_message(text)));
     }
 
-    void apply(const ScenarioBuilderBridgeResult& result) {
+    void apply(const ScenarioBuilderPreparedResponse& result) {
         if (result.title) {
             update_title(*result.title);
         }
@@ -404,20 +404,11 @@ private:
         }
     }
 
-    void apply(ScenarioBuilderOperationResult operation) {
-        if (operation.title) {
-            update_title(*operation.title);
-        }
-        for (const auto& message : operation.messages) {
-            post_message(message);
-        }
-    }
-
-    void post_message(const nlohmann::json& message) {
+    void post_message(std::string_view message) {
         if (!webview_) {
             return;
         }
-        const std::wstring serialized = to_wide(message.dump());
+        const std::wstring serialized = to_wide(message);
         webview_->PostWebMessageAsJson(serialized.c_str());
     }
 

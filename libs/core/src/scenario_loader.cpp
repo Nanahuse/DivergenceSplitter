@@ -52,7 +52,7 @@ struct LoadContext {
 };
 
 std::string lower_extension(const std::filesystem::path& path) {
-    std::string extension = path.extension().string();
+    std::string extension = path_to_utf8(path.extension());
     std::transform(extension.begin(), extension.end(), extension.begin(), [](unsigned char value) {
         return static_cast<char>(std::tolower(value));
     });
@@ -277,18 +277,20 @@ cv::Mat read_reference(
     }
     std::ifstream stream{path, std::ios::binary};
     if (!stream) {
-        schema_error(std::string(field) + " could not be opened: " + path.string());
+        schema_error(std::string(field) + " could not be opened: " + path_to_utf8(path));
     }
     std::vector<unsigned char> bytes(
         (std::istreambuf_iterator<char>(stream)),
         std::istreambuf_iterator<char>()
     );
     if (bytes.empty()) {
-        schema_error(std::string(field) + " is empty: " + path.string());
+        schema_error(std::string(field) + " is empty: " + path_to_utf8(path));
     }
     cv::Mat image = cv::imdecode(bytes, cv::IMREAD_UNCHANGED);
     if (image.empty()) {
-        schema_error(std::string(field) + " could not be read as an image: " + path.string());
+        schema_error(
+            std::string(field) + " could not be read as an image: " + path_to_utf8(path)
+        );
     }
     if (context.reference_resize) {
         const auto& resize = *context.reference_resize;
@@ -661,13 +663,13 @@ LoadedScenario load_scenario(
         throw ScenarioLoadError(
             ScenarioErrorKind::unsupported_python,
             "Python scenario modules are no longer supported. Convert this scenario to YAML: " +
-                path.string()
+                path_to_utf8(path)
         );
     }
     if (extension != ".yaml" && extension != ".yml") {
         throw ScenarioLoadError(
             ScenarioErrorKind::schema,
-            "scenario must be a .yaml or .yml file: " + path.string()
+            "scenario must be a .yaml or .yml file: " + path_to_utf8(path)
         );
     }
 
@@ -675,13 +677,16 @@ LoadedScenario load_scenario(
     if (!stream) {
         throw ScenarioLoadError(
             ScenarioErrorKind::io,
-            "could not open scenario file: " + path.string()
+            "could not open scenario file: " + path_to_utf8(path)
         );
     }
 
     std::string source{std::istreambuf_iterator<char>{stream}, std::istreambuf_iterator<char>{}};
     if (stream.bad()) {
-        throw ScenarioLoadError(ScenarioErrorKind::io, "could not read scenario file: " + path.string());
+        throw ScenarioLoadError(
+            ScenarioErrorKind::io,
+            "could not read scenario file: " + path_to_utf8(path)
+        );
     }
     if (source.size() >= 3
         && static_cast<unsigned char>(source[0]) == 0xEF
@@ -694,7 +699,7 @@ LoadedScenario load_scenario(
     ryml::Tree tree{callbacks};
     ryml::EventHandlerTree handler{callbacks};
     ryml::Parser parser{&handler};
-    const auto filename = path.string();
+    const auto filename = path_to_utf8(path);
     ryml::parse_in_arena(&parser, ryml::csubstr{filename.data(), filename.size()},
                         ryml::csubstr{source.data(), source.size()}, &tree);
     ryml::ConstNodeRef root = tree.crootref();

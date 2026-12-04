@@ -21,7 +21,7 @@ namespace {
 constexpr std::size_t max_asset_name_attempts = 4096;
 
 std::string lower_extension(const std::filesystem::path& path) {
-    std::string extension = path.extension().string();
+    std::string extension = path_to_utf8(path.extension());
     std::transform(extension.begin(), extension.end(), extension.begin(), [](unsigned char value) {
         return static_cast<char>(std::tolower(value));
     });
@@ -109,12 +109,14 @@ std::vector<std::filesystem::path> ScenarioWorkspace::list_scenarios() const {
     }
     std::vector<std::filesystem::path> result;
     std::error_code error;
-    for (const auto& entry : std::filesystem::directory_iterator{root_, error}) {
-        if (error) {
-            throw ScenarioEditorError("could not list workspace scenarios");
-        }
+    std::filesystem::directory_iterator iterator{root_, error};
+    if (error) {
+        throw ScenarioEditorError("could not list workspace scenarios");
+    }
+    for (const auto& entry : iterator) {
         const auto status = entry.symlink_status(error);
         if (error || !std::filesystem::is_regular_file(status)) {
+            error.clear();
             continue;
         }
         const auto extension = lower_extension(entry.path());
@@ -132,12 +134,14 @@ std::vector<std::string> ScenarioWorkspace::list_assets() const {
     }
     std::vector<std::string> result;
     std::error_code error;
-    for (const auto& entry : std::filesystem::directory_iterator{asset_directory(), error}) {
-        if (error) {
-            throw ScenarioEditorError("could not list workspace assets");
-        }
+    std::filesystem::directory_iterator iterator{asset_directory(), error};
+    if (error) {
+        throw ScenarioEditorError("could not list workspace assets");
+    }
+    for (const auto& entry : iterator) {
         const auto status = entry.symlink_status(error);
         if (error || !std::filesystem::is_regular_file(status) || !supported_image(entry.path())) {
+            error.clear();
             continue;
         }
         result.push_back(asset_reference(path_to_utf8(entry.path().filename())));

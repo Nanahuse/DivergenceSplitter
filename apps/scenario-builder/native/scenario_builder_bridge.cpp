@@ -13,7 +13,37 @@ json error_message(const std::string& message) {
     return json{{"type", "error"}, {"message", message}};
 }
 
+std::string serialized_error(const std::string& message) noexcept {
+    try {
+        return error_message(message).dump();
+    } catch (...) {
+        return R"({"type":"error","message":"could not serialize response"})";
+    }
+}
+
 }  // namespace
+
+ScenarioBuilderPreparedResponse prepare_response(ScenarioBuilderBridgeResult result) {
+    ScenarioBuilderPreparedResponse prepared;
+    for (const auto& message : result.messages) {
+        try {
+            prepared.messages.push_back(message.dump());
+        } catch (const std::exception& error) {
+            prepared.messages.push_back(serialized_error(error.what()));
+            break;
+        }
+    }
+    prepared.title = std::move(result.title);
+    prepared.exit_code = result.exit_code;
+    return prepared;
+}
+
+ScenarioBuilderPreparedResponse prepare_response(ScenarioBuilderOperationResult result) {
+    ScenarioBuilderBridgeResult bridge_result;
+    bridge_result.messages = std::move(result.messages);
+    bridge_result.title = std::move(result.title);
+    return prepare_response(std::move(bridge_result));
+}
 
 ScenarioBuilderBridgeResult ScenarioBuilderBridge::handle_message(std::string_view text) {
     ScenarioBuilderBridgeResult result;

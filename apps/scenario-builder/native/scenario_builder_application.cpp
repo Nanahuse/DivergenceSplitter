@@ -112,10 +112,14 @@ ScenarioBuilderOperationResult ScenarioBuilderApplication::open_workspace() {
     if (directory.empty()) {
         return result;
     }
-    workspace_.open(directory);
-    session_ = new_editor_session(workspace_.root());
-    result.title = window_title();
-    append_state_or_error(result);
+    try {
+        workspace_.open(directory);
+        session_ = new_editor_session(workspace_.root());
+        result.title = window_title();
+        append_state_or_error(result);
+    } catch (const std::exception& error) {
+        result.messages.push_back(error_message(error.what()));
+    }
     return result;
 }
 
@@ -129,10 +133,14 @@ ScenarioBuilderOperationResult ScenarioBuilderApplication::open_scenario(
     if (!result.proceed) {
         return result;
     }
-    const auto path = workspace_.scenario_path(name);
-    session_ = open_editor_session(path, workspace_.root());
-    result.title = window_title();
-    append_state_or_error(result);
+    try {
+        const auto path = workspace_.scenario_path(name);
+        session_ = open_editor_session(path, workspace_.root());
+        result.title = window_title();
+        append_state_or_error(result);
+    } catch (const std::exception& error) {
+        result.messages.push_back(error_message(error.what()));
+    }
     return result;
 }
 
@@ -147,14 +155,18 @@ ScenarioBuilderOperationResult ScenarioBuilderApplication::open_scenario_dialog(
     if (path.empty()) {
         return result;
     }
-    if (!workspace_.is_open()) {
-        workspace_.open(path.parent_path());
-    } else {
-        workspace_.validate_scenario_destination(path);
+    try {
+        if (!workspace_.is_open()) {
+            workspace_.open(path.parent_path());
+        } else {
+            workspace_.validate_scenario_destination(path);
+        }
+        session_ = open_editor_session(path, workspace_.root());
+        result.title = window_title();
+        append_state_or_error(result);
+    } catch (const std::exception& error) {
+        result.messages.push_back(error_message(error.what()));
     }
-    session_ = open_editor_session(path, workspace_.root());
-    result.title = window_title();
-    append_state_or_error(result);
     return result;
 }
 
