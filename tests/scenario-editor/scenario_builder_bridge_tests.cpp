@@ -1,5 +1,13 @@
 #include <gtest/gtest.h>
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <aclapi.h>
+#include <windows.h>
+#endif
+
 #include <opencv2/imgcodecs.hpp>
 
 #include <filesystem>
@@ -145,6 +153,115 @@ public:
     ScenarioBuilderBridge bridge;
 };
 
+#ifdef _WIN32
+class DirectoryListingDenial {
+public:
+    explicit DirectoryListingDenial(const std::filesystem::path& path) : path_(path) {
+        std::wstring mutable_path = path_.wstring();
+        if (GetNamedSecurityInfoW(
+                mutable_path.data(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                nullptr,
+                nullptr,
+                &old_dacl_,
+                nullptr,
+                &descriptor_
+            ) != ERROR_SUCCESS) {
+            error_ = windows_error("could not read directory permissions");
+            return;
+        }
+
+        HANDLE token = nullptr;
+        if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
+            error_ = windows_error("could not open the current process token");
+            return;
+        }
+        DWORD buffer_size = 0;
+        (void)GetTokenInformation(token, TokenUser, nullptr, 0, &buffer_size);
+        std::vector<unsigned char> buffer(buffer_size);
+        if (buffer.empty() || !GetTokenInformation(
+                token,
+                TokenUser,
+                buffer.data(),
+                buffer_size,
+                &buffer_size
+            )) {
+            const DWORD error = GetLastError();
+            CloseHandle(token);
+            error_ = windows_error("could not read the current process user", error);
+            return;
+        }
+        CloseHandle(token);
+
+        const auto* user = reinterpret_cast<const TOKEN_USER*>(buffer.data());
+        EXPLICIT_ACCESSW access{};
+        access.grfAccessPermissions = FILE_LIST_DIRECTORY;
+        access.grfAccessMode = DENY_ACCESS;
+        access.grfInheritance = NO_INHERITANCE;
+        access.Trustee.TrusteeForm = TRUSTEE_IS_SID;
+        access.Trustee.TrusteeType = TRUSTEE_IS_USER;
+        access.Trustee.ptstrName = reinterpret_cast<LPWSTR>(user->User.Sid);
+        if (SetEntriesInAclW(1, &access, old_dacl_, &new_dacl_) != ERROR_SUCCESS) {
+            error_ = windows_error("could not build directory permissions");
+            return;
+        }
+        if (SetNamedSecurityInfoW(
+                mutable_path.data(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                nullptr,
+                nullptr,
+                new_dacl_,
+                nullptr
+            ) != ERROR_SUCCESS) {
+            error_ = windows_error("could not deny directory enumeration");
+            return;
+        }
+        active_ = true;
+    }
+
+    ~DirectoryListingDenial() {
+        if (active_) {
+            std::wstring mutable_path = path_.wstring();
+            (void)SetNamedSecurityInfoW(
+                mutable_path.data(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                nullptr,
+                nullptr,
+                old_dacl_,
+                nullptr
+            );
+        }
+        if (new_dacl_ != nullptr) {
+            LocalFree(new_dacl_);
+        }
+        if (descriptor_ != nullptr) {
+            LocalFree(descriptor_);
+        }
+    }
+
+    DirectoryListingDenial(const DirectoryListingDenial&) = delete;
+    DirectoryListingDenial& operator=(const DirectoryListingDenial&) = delete;
+
+    [[nodiscard]] bool active() const noexcept { return active_; }
+    [[nodiscard]] const std::string& error() const noexcept { return error_; }
+
+private:
+    static std::string windows_error(std::string_view action, DWORD error = GetLastError()) {
+        return std::string{action} + " (Windows error " + std::to_string(error) + ")";
+    }
+
+    std::filesystem::path path_;
+    PSECURITY_DESCRIPTOR descriptor_{};
+    PACL old_dacl_{};
+    PACL new_dacl_{};
+    bool active_{false};
+    std::string error_;
+};
+#endif
+
 void mark_dirty(Harness& harness) {
     const auto result = harness.send(json{
         {"type", "command"},
@@ -190,6 +307,7 @@ TEST(ScenarioEditorBridge, ReadyStillRequestsSmokeExitWhenStatePublishingFails) 
     const auto result = harness.send(json{{"type", "ready"}});
     ASSERT_EQ(result.messages.size(), 1U);
     EXPECT_EQ(result.messages[0]["type"], "error");
+    EXPECT_EQ(result.messages[0]["scope"], "state");
     ASSERT_TRUE(result.exit_code.has_value());
     EXPECT_EQ(*result.exit_code, 0);
 }
@@ -229,6 +347,7 @@ TEST(ScenarioEditorBridge, ResponseSerializationKeepsMessagesAfterInvalidUtf8) {
     ASSERT_EQ(prepared.messages.size(), 2U);
     const auto error = json::parse(prepared.messages[0]);
     EXPECT_EQ(error["type"], "error");
+    EXPECT_EQ(error["scope"], "state");
     EXPECT_FALSE(error["message"].get<std::string>().empty());
     const auto added = json::parse(prepared.messages[1]);
     EXPECT_EQ(added["type"], "assetAdded");
@@ -425,6 +544,55 @@ TEST(ScenarioEditorBridge, OpenWorkspaceFailureAfterValidationKeepsActiveWorkspa
     EXPECT_FALSE(saved_again.messages[0]["document"]["dirty"].get<bool>());
 }
 
+TEST(ScenarioEditorBridge, OpenWorkspaceEnumerationFailureKeepsActiveWorkspace) {
+#ifdef _WIN32
+    TemporaryDirectory active_directory;
+    TemporaryDirectory rejected_directory;
+    std::filesystem::create_directory(rejected_directory.path() / "Asset");
+    DirectoryListingDenial denial(rejected_directory.path() / "Asset");
+    if (!denial.active()) {
+        GTEST_SKIP() << denial.error();
+    }
+
+    Harness harness;
+    harness.platform.workspace_path = active_directory.path();
+    const auto opened = harness.send(json{{"type", "openWorkspace"}});
+    ASSERT_EQ(opened.messages.size(), 1U);
+
+    mark_dirty(harness);
+    const auto saved = active_directory.path() / "saved.yaml";
+    harness.platform.decision = DiscardChangesDecision::save;
+    harness.platform.save_path = saved;
+    harness.platform.workspace_path = rejected_directory.path();
+
+    const auto result = harness.send(json{{"type", "openWorkspace"}});
+    ASSERT_EQ(result.messages.size(), 2U);
+    EXPECT_EQ(result.messages[0]["type"], "state");
+    EXPECT_EQ(result.messages[0]["document"]["path"], path_to_utf8(saved));
+    EXPECT_FALSE(result.messages[0]["document"]["dirty"].get<bool>());
+    EXPECT_EQ(result.messages[1]["type"], "error");
+    EXPECT_EQ(result.messages[1]["scope"], "state");
+    EXPECT_EQ(result.messages[1]["message"], "could not list workspace assets");
+    ASSERT_TRUE(result.title.has_value());
+    EXPECT_EQ(*result.title, "Scenario Builder - saved.yaml");
+    EXPECT_EQ(harness.application.session().path, saved);
+    EXPECT_EQ(
+        harness.application.workspace().root(),
+        canonical_path(active_directory.path())
+    );
+
+    const auto ready = harness.send(json{{"type", "ready"}});
+    ASSERT_EQ(ready.messages.size(), 1U);
+    EXPECT_EQ(ready.messages[0]["type"], "state");
+    EXPECT_EQ(
+        ready.messages[0]["workspace"]["root"],
+        path_to_utf8(canonical_path(active_directory.path()))
+    );
+#else
+    GTEST_SKIP() << "directory permission denial is Windows-specific";
+#endif
+}
+
 TEST(ScenarioEditorBridge, OpenWorkspacePickerFailureKeepsSavedStateAndTitle) {
     TemporaryDirectory directory;
     const auto saved = directory.path() / "saved.yaml";
@@ -597,6 +765,37 @@ TEST(ScenarioEditorBridge, AddAssetImportsImageAndPublishesMessages) {
         workspace_directory.path() / "Asset" / "source.png"
     ));
     EXPECT_EQ(harness.platform.image_calls, 1);
+}
+
+TEST(ScenarioEditorBridge, AddAssetAcknowledgesImportAfterStatePublicationError) {
+#ifdef _WIN32
+    TemporaryDirectory workspace_directory;
+    TemporaryDirectory source_directory;
+    Harness harness;
+    harness.platform.workspace_path = workspace_directory.path();
+    (void)harness.send(json{{"type", "openWorkspace"}});
+
+    const auto source = source_directory.path() / "source.png";
+    write_image(source);
+    harness.platform.image_path = source;
+    DirectoryListingDenial denial(workspace_directory.path());
+    if (!denial.active()) {
+        GTEST_SKIP() << denial.error();
+    }
+
+    const auto result = harness.send(json{{"type", "addAsset"}});
+    ASSERT_EQ(result.messages.size(), 2U);
+    EXPECT_EQ(result.messages[0]["type"], "error");
+    EXPECT_EQ(result.messages[0]["scope"], "state");
+    EXPECT_EQ(result.messages[0]["message"], "could not list workspace scenarios");
+    EXPECT_EQ(result.messages[1]["type"], "assetAdded");
+    EXPECT_EQ(result.messages[1]["asset"], "Asset/source.png");
+    EXPECT_TRUE(std::filesystem::is_regular_file(
+        workspace_directory.path() / "Asset" / "source.png"
+    ));
+#else
+    GTEST_SKIP() << "directory permission denial is Windows-specific";
+#endif
 }
 
 TEST(ScenarioEditorBridge, AddAssetWithoutWorkspaceReturnsError) {

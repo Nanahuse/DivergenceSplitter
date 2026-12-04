@@ -13,11 +13,29 @@ json error_message(const std::string& message) {
     return json{{"type", "error"}, {"message", message}};
 }
 
-std::string serialized_error(const std::string& message) noexcept {
+json state_error_message(const std::string& message) {
+    return json{{"type", "error"}, {"message", message}, {"scope", "state"}};
+}
+
+std::string serialized_error(const std::string& message, bool state_publication) noexcept {
     try {
-        return error_message(message).dump();
+        json error = error_message(message);
+        if (state_publication) {
+            error["scope"] = "state";
+        }
+        return error.dump();
     } catch (...) {
-        return R"({"type":"error","message":"could not serialize response"})";
+        return state_publication
+            ? R"({"type":"error","message":"could not serialize response","scope":"state"})"
+            : R"({"type":"error","message":"could not serialize response"})";
+    }
+}
+
+bool is_state_message(const json& message) noexcept {
+    try {
+        return message.is_object() && message.value("type", std::string{}) == "state";
+    } catch (...) {
+        return false;
     }
 }
 
@@ -29,7 +47,7 @@ ScenarioBuilderPreparedResponse prepare_response(ScenarioBuilderBridgeResult res
         try {
             prepared.messages.push_back(message.dump());
         } catch (const std::exception& error) {
-            prepared.messages.push_back(serialized_error(error.what()));
+            prepared.messages.push_back(serialized_error(error.what(), is_state_message(message)));
         }
     }
     prepared.title = std::move(result.title);
@@ -56,7 +74,7 @@ ScenarioBuilderBridgeResult ScenarioBuilderBridge::handle_message(std::string_vi
             try {
                 result.messages.push_back(application_.state());
             } catch (const std::exception& error) {
-                result.messages.push_back(error_message(error.what()));
+                result.messages.push_back(state_error_message(error.what()));
             }
             return result;
         }

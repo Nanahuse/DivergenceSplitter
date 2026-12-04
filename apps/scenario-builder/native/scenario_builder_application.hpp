@@ -63,9 +63,12 @@ public:
 
 private:
     [[nodiscard]] nlohmann::json state_for(
-        const scenario_editor::EditorSession& session
+        const scenario_editor::EditorSession& session,
+        const scenario_editor::ScenarioWorkspace& workspace
     ) const;
-    [[nodiscard]] nlohmann::json workspace_json() const;
+    [[nodiscard]] nlohmann::json workspace_json(
+        const scenario_editor::ScenarioWorkspace& workspace
+    ) const;
     void append_state_or_error(ScenarioBuilderOperationResult& result);
 
     std::filesystem::path initial_document_;

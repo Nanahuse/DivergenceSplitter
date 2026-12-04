@@ -87,6 +87,9 @@ target_link_libraries(divergencesplitter_scenario_builder_tests
         divergencesplitter_test_support
         GTest::gtest_main
 )
+if(WIN32)
+    target_link_libraries(divergencesplitter_scenario_builder_tests PRIVATE advapi32)
+endif()
 gtest_discover_tests(divergencesplitter_scenario_builder_tests)
 
 add_dependencies(divergencesplitter_scenario_editor_tests divergencesplitter_scenario_builder_tests)

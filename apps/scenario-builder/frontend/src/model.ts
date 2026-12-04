@@ -121,6 +121,7 @@ export interface EditorState {
 export interface HostError {
   type: "error";
   message: string;
+  scope?: "state";
 }
 
 export type Path = (string | number)[];

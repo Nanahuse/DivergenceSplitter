@@ -22,6 +22,10 @@ json error_message(const std::string& message) {
     return json{{"type", "error"}, {"message", message}};
 }
 
+json state_error_message(const std::string& message) {
+    return json{{"type", "error"}, {"message", message}, {"scope", "state"}};
+}
+
 }  // namespace
 
 ScenarioBuilderApplication::ScenarioBuilderApplication(
@@ -82,7 +86,7 @@ ScenarioBuilderOperationResult ScenarioBuilderApplication::apply_command(
 ) {
     EditorSession next = session_;
     apply_editor_command(next, command);
-    json state = state_for(next);
+    json state = state_for(next, workspace_);
     session_ = std::move(next);
     ScenarioBuilderOperationResult result;
     result.messages.push_back(std::move(state));
@@ -108,17 +112,25 @@ ScenarioBuilderOperationResult ScenarioBuilderApplication::open_workspace() {
     if (!result.proceed) {
         return result;
     }
+    bool publishing_state = false;
     try {
         const auto directory = platform_.pick_workspace();
         if (directory.empty()) {
             return result;
         }
-        workspace_.open(directory);
-        session_ = new_editor_session(workspace_.root());
+        scenario_editor::ScenarioWorkspace candidate_workspace;
+        candidate_workspace.open(directory);
+        EditorSession candidate_session = new_editor_session(candidate_workspace.root());
+        publishing_state = true;
+        json candidate_state = state_for(candidate_session, candidate_workspace);
+        workspace_ = std::move(candidate_workspace);
+        session_ = std::move(candidate_session);
         result.title = window_title();
-        append_state_or_error(result);
+        result.messages.push_back(std::move(candidate_state));
     } catch (const std::exception& error) {
-        result.messages.push_back(error_message(error.what()));
+        result.messages.push_back(
+            publishing_state ? state_error_message(error.what()) : error_message(error.what())
+        );
     }
     return result;
 }
@@ -251,7 +263,7 @@ ScenarioBuilderOperationResult ScenarioBuilderApplication::save(bool force_picke
 }
 
 json ScenarioBuilderApplication::state() const {
-    return state_for(session_);
+    return state_for(session_, workspace_);
 }
 
 std::string ScenarioBuilderApplication::window_title() const {
@@ -261,20 +273,25 @@ std::string ScenarioBuilderApplication::window_title() const {
     return "Scenario Builder - " + name + (session_.dirty ? " *" : "");
 }
 
-json ScenarioBuilderApplication::state_for(const EditorSession& session) const {
+json ScenarioBuilderApplication::state_for(
+    const EditorSession& session,
+    const scenario_editor::ScenarioWorkspace& workspace
+) const {
     json state = editor_state_json(session);
     state["type"] = "state";
-    state["workspace"] = workspace_.is_open() ? workspace_json() : json(nullptr);
+    state["workspace"] = workspace.is_open() ? workspace_json(workspace) : json(nullptr);
     return state;
 }
 
-json ScenarioBuilderApplication::workspace_json() const {
+json ScenarioBuilderApplication::workspace_json(
+    const scenario_editor::ScenarioWorkspace& workspace
+) const {
     json result{
-        {"root", path_to_utf8(workspace_.root())},
-        {"assets", workspace_.list_assets()},
+        {"root", path_to_utf8(workspace.root())},
+        {"assets", workspace.list_assets()},
         {"scenarios", json::array()},
     };
-    for (const auto& scenario : workspace_.list_scenarios()) {
+    for (const auto& scenario : workspace.list_scenarios()) {
         result["scenarios"].push_back(path_to_utf8(scenario));
     }
     return result;
@@ -286,7 +303,7 @@ void ScenarioBuilderApplication::append_state_or_error(
     try {
         result.messages.push_back(state());
     } catch (const std::exception& error) {
-        result.messages.push_back(error_message(error.what()));
+        result.messages.push_back(state_error_message(error.what()));
     }
 }
 

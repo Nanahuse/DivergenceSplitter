@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { isWebViewHost, listenToHost, sendCommand, sendToHost } from "./bridge";
+import { isStatePublicationError } from "./hostError";
 import {
   emptyDemoState,
   type DefinitionKind,
@@ -112,7 +113,9 @@ export function useEditorSession() {
         setError(null);
       },
       onError(hostError) {
-        pendingAsset.current = null;
+        if (!isStatePublicationError(hostError)) {
+          pendingAsset.current = null;
+        }
         pendingRename.current = null;
         pendingCommands.current.shift();
         setError(hostError.message);
