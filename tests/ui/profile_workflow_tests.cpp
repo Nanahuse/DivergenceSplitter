@@ -3,6 +3,7 @@
 #include <atomic>
 #include <chrono>
 #include <filesystem>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -388,22 +389,39 @@ TEST(ProfilePreviewController, UsesSameSourceReadinessAsDraftValidation) {
     CameraSourceConfiguration camera_without_subtype = camera;
     camera_without_subtype.mode.subtype_guid.clear();
 
+    CameraSourceConfiguration camera_with_nan_fps = camera;
+    camera_with_nan_fps.mode.fps = std::numeric_limits<double>::quiet_NaN();
+
+    CameraSourceConfiguration camera_with_infinite_fps = camera;
+    camera_with_infinite_fps.mode.fps = std::numeric_limits<double>::infinity();
+
     struct ReadinessCase {
         const char* name;
         SourceConfiguration source;
         bool expected_ready;
     };
-    const std::vector<ReadinessCase> cases{
+    std::vector<ReadinessCase> cases{
         {"ready camera", camera, true},
         {"camera without device", camera_without_device, false},
         {"camera without mode", camera_without_mode, false},
         {"camera without subtype", camera_without_subtype, false},
+        {"camera with NaN fps", camera_with_nan_fps, false},
+        {"camera with infinite fps", camera_with_infinite_fps, false},
         {"ready video", VideoSourceConfiguration{video_path, {}}, true},
         {"video without path", VideoSourceConfiguration{"", {}}, false},
         {"relative video", VideoSourceConfiguration{"relative.mp4", {}}, false},
         {"ndi with name", NdiSourceConfiguration{"sender", {}}, ndi_enabled()},
         {"ndi without name", NdiSourceConfiguration{"", {}}, false},
     };
+#ifdef _WIN32
+    std::string malformed_video_path = "C:/";
+    malformed_video_path.push_back(static_cast<char>(0xC3));
+    malformed_video_path.push_back(static_cast<char>(0x28));
+    malformed_video_path += ".mp4";
+    cases.push_back(
+        {"video with malformed UTF-8", VideoSourceConfiguration{malformed_video_path, {}}, false}
+    );
+#endif
 
     for (const auto& test_case : cases) {
         SCOPED_TRACE(test_case.name);
@@ -423,7 +441,7 @@ TEST(ProfilePreviewController, UsesSameSourceReadinessAsDraftValidation) {
         const bool readiness_ready =
             check_source_readiness(test_case.source, readiness_environment).ready();
 
-        int attempts = 0;
+        std::atomic_int attempts{};
         auto probe = std::make_shared<PreviewProbe>();
         ProfilePreviewController controller([&](const auto&) {
             ++attempts;
@@ -433,9 +451,11 @@ TEST(ProfilePreviewController, UsesSameSourceReadinessAsDraftValidation) {
 
         if (validator_ready) {
             ASSERT_TRUE(wait_until([&] { return attempts == 1; }));
+            controller.stop();
         } else {
-            EXPECT_EQ(attempts, 0);
             EXPECT_EQ(controller.status(), "Select an input source to preview.");
+            controller.stop();
+            EXPECT_EQ(attempts.load(), 0);
         }
         EXPECT_EQ(validator_ready, readiness_ready);
         EXPECT_EQ(validator_ready, test_case.expected_ready);

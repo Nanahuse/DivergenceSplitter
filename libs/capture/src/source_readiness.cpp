@@ -1,5 +1,7 @@
 #include "divergencesplitter/capture/source_readiness.hpp"
 
+#include <cmath>
+#include <exception>
 #include <type_traits>
 #include <variant>
 
@@ -19,7 +21,7 @@ SourceReadiness check_source_readiness(
                     return {SourceReadinessIssue::camera_device_name_missing};
                 }
                 if (value.mode.width <= 0 || value.mode.height <= 0 ||
-                    value.mode.fps <= 0.0) {
+                    !std::isfinite(value.mode.fps) || value.mode.fps <= 0.0) {
                     return {SourceReadinessIssue::camera_capture_mode_invalid};
                 }
                 if (value.mode.subtype_guid.empty()) {
@@ -29,8 +31,12 @@ SourceReadiness check_source_readiness(
                 if (value.path.empty()) {
                     return {SourceReadinessIssue::video_path_missing};
                 }
-                if (!path_from_utf8(value.path).is_absolute()) {
-                    return {SourceReadinessIssue::video_path_not_absolute};
+                try {
+                    if (!path_from_utf8(value.path).is_absolute()) {
+                        return {SourceReadinessIssue::video_path_not_absolute};
+                    }
+                } catch (const std::exception&) {
+                    return {SourceReadinessIssue::video_path_invalid};
                 }
             } else {
                 if (!environment.ndi_available) {

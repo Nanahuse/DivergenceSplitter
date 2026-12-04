@@ -37,6 +37,8 @@ ProfileValidationResult invalid_source(
             );
         case SourceReadinessIssue::video_path_missing:
             return invalid("A video file path is required.");
+        case SourceReadinessIssue::video_path_invalid:
+            return invalid("The video file path is invalid.");
         case SourceReadinessIssue::video_path_not_absolute:
             return invalid("The video file path must be absolute.");
         case SourceReadinessIssue::ndi_runtime_unavailable:

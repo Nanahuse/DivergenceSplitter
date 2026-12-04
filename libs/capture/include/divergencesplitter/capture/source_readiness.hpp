@@ -14,6 +14,7 @@ enum class SourceReadinessIssue {
     camera_capture_mode_invalid,
     camera_subtype_guid_missing,
     video_path_missing,
+    video_path_invalid,
     video_path_not_absolute,
     ndi_runtime_unavailable,
     ndi_source_name_missing,
