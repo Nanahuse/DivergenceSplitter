@@ -20,13 +20,19 @@ using json = nlohmann::json;
 }
 
 std::string read_file(const std::filesystem::path& path) {
-    std::ifstream stream{path, std::ios::binary};
-    if (!stream) {
-        fail("could not open configuration file: " + path.string());
+    try {
+        std::ifstream stream{path, std::ios::binary};
+        if (!stream) {
+            fail("could not open configuration file: " + path.string());
+        }
+        std::ostringstream content;
+        content << stream.rdbuf();
+        return content.str();
+    } catch (const ConfigurationError&) {
+        throw;
+    } catch (const std::exception& error) {
+        fail("could not parse configuration file: " + std::string(error.what()));
     }
-    std::ostringstream content;
-    content << stream.rdbuf();
-    return content.str();
 }
 
 void write_json_file(

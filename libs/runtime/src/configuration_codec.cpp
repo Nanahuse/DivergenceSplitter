@@ -5,6 +5,7 @@
 #include "divergencesplitter/configuration/profile_migration.hpp"
 #include "divergencesplitter/text.hpp"
 
+#include <cmath>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -193,7 +194,8 @@ SourceConfiguration parse_source(const json& value) {
             number_value(mode_value.at("fps"), "source.mode.fps"),
             string_value(mode_value.at("subtype_guid"), "source.mode.subtype_guid"),
         };
-        if (mode.width <= 0 || mode.height <= 0 || mode.fps <= 0.0 ||
+        if (mode.width <= 0 || mode.height <= 0 || !std::isfinite(mode.fps) ||
+            mode.fps <= 0.0 ||
             mode.subtype_guid.empty()) {
             fail("camera mode is invalid");
         }
@@ -367,6 +369,7 @@ ProfileLoadResult decode_profile_json(const json& document) {
     Profile profile;
     bool migrated = false;
     if (version == 1) {
+        validate_profile_v1_instance_count(values.size());
         LegacyProfileV1 legacy;
         legacy.source = std::move(source);
         legacy.instances.reserve(values.size());

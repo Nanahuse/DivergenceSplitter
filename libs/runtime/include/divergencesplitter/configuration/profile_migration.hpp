@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <string>
 #include <vector>
 
@@ -21,5 +22,6 @@ struct LegacyProfileV1 {
 };
 
 [[nodiscard]] Profile migrate_profile_v1(LegacyProfileV1 legacy);
+void validate_profile_v1_instance_count(std::size_t count);
 
 }  // namespace divergencesplitter

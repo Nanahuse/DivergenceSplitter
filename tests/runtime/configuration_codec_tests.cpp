@@ -2,7 +2,9 @@
 
 #include <nlohmann/json.hpp>
 
+#include <cstddef>
 #include <filesystem>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -18,14 +20,20 @@ namespace {
 
 using json = nlohmann::json;
 
+std::filesystem::path synthetic_fixture_root() {
+#ifdef _WIN32
+    return path_from_utf8("C:/DivergenceSplitter-codec-tests");
+#else
+    return path_from_utf8("/divergencesplitter-codec-tests");
+#endif
+}
+
 std::string absolute_path(std::string_view filename) {
-    return path_to_utf8(std::filesystem::temp_directory_path() / std::string{filename});
+    return path_to_utf8(synthetic_fixture_root() / path_from_utf8(filename));
 }
 
 std::string utf8_path(std::string_view filename) {
-    return path_to_utf8(
-        std::filesystem::temp_directory_path() / path_from_utf8(filename)
-    );
+    return absolute_path(filename);
 }
 
 template <typename Function>
@@ -51,6 +59,42 @@ json video_profile_document() {
         {"version", 2},
         {"source", {{"type", "video"}, {"path", absolute_path("codec-video.mp4")}}},
         {"instances", json::array()},
+    };
+}
+
+json camera_profile_document(double fps) {
+    return {
+        {"version", 2},
+        {"source",
+         {
+             {"type", "camera"},
+             {"device",
+              {
+                  {"backend", "direct_show"},
+                  {"name", "USB Video"},
+                  {"index", 0},
+              }},
+             {"mode",
+              {
+                  {"width", 1920},
+                  {"height", 1080},
+                  {"fps", fps},
+                  {"subtype_guid", "47504A4D-0000-0010-8000-00AA00389B71"},
+              }},
+             {"request_60_fps", false},
+         }},
+        {"instances", json::array()},
+    };
+}
+
+json legacy_instance_document() {
+    return {
+        {"connection",
+         {
+             {"rpc_endpoint", "tcp://127.0.0.1:10000"},
+             {"event_endpoint", "tcp://127.0.0.1:10001"},
+         }},
+        {"scenario", absolute_path("legacy-scenario.yaml")},
     };
 }
 
@@ -113,6 +157,18 @@ TEST(ProfileCodec, RoundTripsVideoAndNdiTransforms) {
     ndi_profile.source = NdiSourceConfiguration{"PC (offline)", transform};
     ndi_profile.instances.push_back({ConnectionConfiguration{54001}, absolute_path("ndi.yaml")});
     EXPECT_EQ(decode_profile_json(encode_profile(ndi_profile)).profile, ndi_profile);
+}
+
+TEST(ProfileCodec, RejectsNonFiniteCameraFpsFromJsonObject) {
+    for (const double fps : {
+             std::numeric_limits<double>::infinity(),
+             std::numeric_limits<double>::quiet_NaN(),
+         }) {
+        EXPECT_EQ(
+            error_message([&] { (void)decode_profile_json(camera_profile_document(fps)); }),
+            "camera mode is invalid"
+        );
+    }
 }
 
 TEST(ProfileCodec, RoundTripsUtf8PathsWithoutFiles) {
@@ -178,6 +234,26 @@ TEST(ProfileMigration, RejectsLegacyPortOverflow) {
     legacy.instances.resize(11537);
     EXPECT_EQ(
         error_message([&] { (void)migrate_profile_v1(legacy); }),
+        "cannot migrate instances: WebSocket port exceeds 65535"
+    );
+}
+
+TEST(ProfileCodec, RejectsLegacyPortOverflowBeforeParsingOutOfRangeInstance) {
+    constexpr std::size_t kMaximumLegacyInstances = 65535 - 54000 + 1;
+    json instances = json::array();
+    const json valid_instance = legacy_instance_document();
+    for (std::size_t index = 0; index < kMaximumLegacyInstances; ++index) {
+        instances.push_back(valid_instance);
+    }
+    instances.push_back(nullptr);
+
+    const json document = {
+        {"version", 1},
+        {"source", {{"type", "video"}, {"path", absolute_path("legacy.mp4")}}},
+        {"instances", std::move(instances)},
+    };
+    EXPECT_EQ(
+        error_message([&] { (void)decode_profile_json(document); }),
         "cannot migrate instances: WebSocket port exceeds 65535"
     );
 }
@@ -272,6 +348,18 @@ TEST(AppSettingsCodec, PreservesSettingsErrorMessages) {
         error_message([&] { (void)decode_app_settings_json(relative_profile); }),
         "last_profile must be an absolute path"
     );
+}
+
+TEST(ConfigurationFiles, MissingUnicodePathsThrowConfigurationError) {
+    const auto profile_path = path_from_utf8(absolute_path(
+        "\xF0\x9F\xA6\x84-missing-profile.json"
+    ));
+    const auto settings_path = path_from_utf8(absolute_path(
+        "\xF0\x9F\xA6\x84-missing-settings.json"
+    ));
+
+    EXPECT_THROW((void)load_profile(profile_path), ConfigurationError);
+    EXPECT_THROW((void)load_app_settings(settings_path), ConfigurationError);
 }
 
 TEST(ConfigurationEnvironment, WindowsUsesAppDataWhenAvailable) {
