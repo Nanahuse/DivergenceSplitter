@@ -62,6 +62,8 @@ class ClassificationTests(unittest.TestCase):
             "licenses/NDI.md",
             "apps/scenario-builder/frontend/package.json",
             "apps/scenario-builder/frontend/package-lock.json",
+            "apps/scenario-builder/frontend/tsconfig.json",
+            "apps/scenario-builder/frontend/vite.config.ts",
         ):
             with self.subTest(path=path):
                 self.assert_routes(
@@ -88,6 +90,13 @@ class ClassificationTests(unittest.TestCase):
             [".github/workflows/scenario-builder.yml"],
             full_ci=False,
             scenario_only=True,
+            standalone_ci=True,
+        )
+
+        self.assert_routes(
+            [".github/workflows/ci.yml"],
+            full_ci=True,
+            scenario_only=False,
             standalone_ci=True,
         )
 
@@ -137,6 +146,9 @@ class ClassificationTests(unittest.TestCase):
             ("apps/scenario-builder/frontend/src/app.tsx", "false", "true", "false"),
             ("apps/scenario-builder/frontend/package.json", "true", "false", "true"),
             ("apps/scenario-builder/frontend/package-lock.json", "true", "false", "true"),
+            ("apps/scenario-builder/frontend/tsconfig.json", "true", "false", "true"),
+            ("apps/scenario-builder/frontend/vite.config.ts", "true", "false", "true"),
+            (".github/workflows/ci.yml", "true", "false", "true"),
             (".github/workflows/scenario-builder.yml", "false", "true", "true"),
             (".github/actions/setup-windows-build/action.yml", "true", "false", "true"),
             (".github/actions/windows-build/action.yml", "true", "false", "true"),

@@ -55,20 +55,27 @@ _STANDALONE_INSTALL_FILES = {
 }
 _STANDALONE_INSTALL_PREFIXES = ("cmake/", "licenses/")
 
-# The npm manifest and lockfile control the frontend installed into both ZIPs
-# and feed the generated license notices, so changes to them must exercise the
-# combined Windows build and the standalone ZIP verification.
+# The npm manifest, lockfile, Vite bundle configuration, and TypeScript build
+# configuration control the frontend installed into both ZIPs. The manifest and
+# lockfile also feed the generated license notices, so changes to any of these
+# shared build inputs must exercise the combined Windows build and the
+# standalone ZIP verification rather than the Scenario Builder-only route.
 _SCENARIO_BUILDER_FRONTEND_DEPENDENCY_FILES = {
     "apps/scenario-builder/frontend/package.json",
     "apps/scenario-builder/frontend/package-lock.json",
+    "apps/scenario-builder/frontend/tsconfig.json",
+    "apps/scenario-builder/frontend/vite.config.ts",
 }
 
 # The standalone Scenario Builder build reuses its own workflow and the shared
 # Windows build actions, and it names the test targets it builds explicitly.
-# Changes to those definitions, or to the CMake files for libraries linked into
-# the builder, must exercise the builder preset even when another changed path
-# also schedules the full CI build.
+# The main CI workflow owns the job condition and the reusable workflow
+# invocation, so changing it must exercise that standalone route too. Changes
+# to those definitions, or to the CMake files for libraries linked into the
+# builder, must exercise the builder preset even when another changed path also
+# schedules the full CI build.
 _STANDALONE_BUILD_DEFINITION_FILES = {
+    ".github/workflows/ci.yml",
     ".github/workflows/scenario-builder.yml",
     ".github/actions/setup-windows-build/action.yml",
     ".github/actions/windows-build/action.yml",
