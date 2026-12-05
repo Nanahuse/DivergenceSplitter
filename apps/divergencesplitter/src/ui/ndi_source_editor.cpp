@@ -78,8 +78,9 @@ std::optional<NdiSourceConfiguration> NdiSourceEditor::draw(
     ImGui::PushTextWrapPos(ImGui::GetContentRegionAvail().x);
     text_muted(
         "NDI® is a registered trademark of Vizrt NDI AB. The NDI runtime is not "
-        "bundled and is separately licensed. See licenses/NDI-TERMS.txt in the "
-        "distribution for its use terms."
+        "bundled and is separately licensed. See the terms installed with the NDI "
+        "Runtime or the official NDI SDK license agreement at "
+        "https://ndi.link/ndisdk_license."
     );
     ImGui::PopTextWrapPos();
     if (ndi == source) {
