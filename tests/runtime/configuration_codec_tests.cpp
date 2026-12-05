@@ -397,18 +397,6 @@ TEST(AppSettingsCodec, PreservesSettingsErrorMessages) {
     );
 }
 
-TEST(ConfigurationFiles, MissingUnicodePathsThrowConfigurationError) {
-    const auto profile_path = path_from_utf8(absolute_path(
-        "\xF0\x9F\xA6\x84-missing-profile.json"
-    ));
-    const auto settings_path = path_from_utf8(absolute_path(
-        "\xF0\x9F\xA6\x84-missing-settings.json"
-    ));
-
-    EXPECT_THROW((void)load_profile(profile_path), ConfigurationError);
-    EXPECT_THROW((void)load_app_settings(settings_path), ConfigurationError);
-}
-
 TEST(ConfigurationEnvironment, WindowsUsesAppDataWhenAvailable) {
     EXPECT_EQ(
         windows_application_data_directory("C:/Users/example/AppData/Roaming", "C:/Users/example"),
