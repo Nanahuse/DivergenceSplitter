@@ -98,4 +98,19 @@ bool open_file(std::string_view relative_path) {
            )) > 32;
 }
 
+bool open_url(std::string_view url) {
+    if (url.empty()) {
+        return false;
+    }
+    const std::wstring target = to_wide(url);
+    return reinterpret_cast<INT_PTR>(ShellExecuteW(
+               nullptr,
+               L"open",
+               target.c_str(),
+               nullptr,
+               nullptr,
+               SW_SHOWNORMAL
+           )) > 32;
+}
+
 }  // namespace divergencesplitter::ui
