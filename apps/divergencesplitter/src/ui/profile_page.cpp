@@ -100,8 +100,7 @@ void ProfilePage::update(bool visible, double now) {
     preview_display_.update(
         preview_.snapshot(),
         app_->device(),
-        app_->context(),
-        now
+        app_->context()
     );
     if (std::holds_alternative<NdiSourceConfiguration>(source) &&
         source_discovery_.ndi_available() && !source_discovery_.ndi_search_busy() &&
