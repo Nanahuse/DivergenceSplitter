@@ -22,8 +22,9 @@ void draw_details(const LicenseComponent& component) {
             text_muted("Not bundled in this build");
         }
     } else if (!component.url.empty()) {
-        const std::string label = "License##" + component.name;
-        ImGui::TextLinkOpenURL(label.c_str(), component.url.c_str());
+        if (ImGui::SmallButton(("License##" + component.name).c_str())) {
+            (void)open_url(component.url);
+        }
     } else {
         text_muted("-");
     }
