@@ -42,6 +42,7 @@ private:
     ProfilePreview preview_;
     ProfilePreviewSnapshot snapshot_;
     std::optional<SourceConfiguration> configured_source_;
+    bool preview_active_{};
     bool preview_enabled_{true};
     bool preview_suspended_{};
     bool visible_{};

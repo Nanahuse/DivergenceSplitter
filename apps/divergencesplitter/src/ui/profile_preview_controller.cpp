@@ -58,6 +58,7 @@ void ProfilePreviewController::update(
     if (configured_source_ != source) {
         preview_.configure(source);
         configured_source_ = source;
+        preview_active_ = true;
     }
     const auto revision = preview_.snapshot_revision();
     if (revision == snapshot_.revision) {
@@ -116,12 +117,13 @@ void ProfilePreviewController::stop() {
 }
 
 void ProfilePreviewController::stop_preview() {
-    if (!configured_source_.has_value() && snapshot_.revision == 0) {
+    if (!preview_active_) {
         return;
     }
     preview_.stop();
+    preview_active_ = false;
     configured_source_.reset();
-    snapshot_ = {};
+    snapshot_ = preview_.snapshot();
 }
 
 bool ProfilePreviewController::source_ready(const SourceConfiguration& source) {

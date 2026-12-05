@@ -428,6 +428,86 @@ TEST(ProfilePreviewController, ReusesInputAndPublishesNewFrames) {
     EXPECT_EQ(probe->opens.load(), 1);
 }
 
+TEST(ProfilePreviewController, ThrottlesRapidTransformEdits) {
+    auto probe = std::make_shared<FrameCounterProbe>();
+    ProfilePreviewController controller([probe](const auto&) {
+        return std::make_unique<FrameCounterSource>(probe);
+    });
+    SourceConfiguration source = VideoSourceConfiguration{absolute_path("input.mp4"), {}};
+
+    ASSERT_TRUE(wait_until([&] {
+        controller.update(source, true, false, 0.0);
+        return !controller.snapshot().image.empty();
+    }));
+
+    auto last_revision = controller.snapshot_revision();
+    auto last_publication = std::chrono::steady_clock::now();
+    std::vector<std::chrono::milliseconds> intervals;
+    int publications = 0;
+    int empty_revisions = 0;
+    int step = 0;
+    auto next_edit = std::chrono::steady_clock::now();
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds{650};
+    while (std::chrono::steady_clock::now() < deadline) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= next_edit) {
+            auto& video = std::get<VideoSourceConfiguration>(source);
+            video.transform.resize = ResizeConfiguration{
+                9 + step % 5,
+                5 + step % 3,
+                ResizeInterpolation::area,
+                false,
+            };
+            ++step;
+            next_edit = now + std::chrono::milliseconds{31 + step % 17};
+        }
+        controller.update(source, true, false, 0.0);
+        const auto& snapshot = controller.snapshot();
+        if (snapshot.revision != last_revision) {
+            if (!snapshot.image.empty()) {
+                const auto published_at = std::chrono::steady_clock::now();
+                intervals.push_back(
+                    std::chrono::duration_cast<std::chrono::milliseconds>(
+                        published_at - last_publication
+                    )
+                );
+                last_publication = published_at;
+                ++publications;
+            } else {
+                ++empty_revisions;
+            }
+            last_revision = snapshot.revision;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds{5});
+    }
+
+    EXPECT_GE(publications, 3);
+    EXPECT_EQ(empty_revisions, 0);
+    for (const auto interval : intervals) {
+        EXPECT_GE(interval.count(), 80);
+    }
+
+    auto& video = std::get<VideoSourceConfiguration>(source);
+    video.transform.resize = ResizeConfiguration{37, 19, ResizeInterpolation::area, false};
+    const auto final_edit_at = std::chrono::steady_clock::now();
+    ASSERT_TRUE(wait_until([&] {
+        controller.update(source, true, false, 0.0);
+        const auto& snapshot = controller.snapshot();
+        return snapshot.image.cols == 37 && snapshot.image.rows == 19;
+    }));
+    const auto final_published_at = std::chrono::steady_clock::now();
+    const auto final_transform_delay =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            final_published_at - final_edit_at
+        );
+    EXPECT_LE(final_transform_delay.count(), 300);
+    const auto final_interval = std::chrono::duration_cast<std::chrono::milliseconds>(
+        final_published_at - last_publication
+    );
+    EXPECT_GE(final_interval.count(), 80);
+}
+
 TEST(ProfilePreviewController, HiddenAndSessionStopPublishingInput) {
     auto probe = std::make_shared<FrameCounterProbe>();
     ProfilePreviewController controller([probe](const auto&) {
@@ -439,9 +519,12 @@ TEST(ProfilePreviewController, HiddenAndSessionStopPublishingInput) {
         controller.update(source, true, false, 0.0);
         return !controller.snapshot().image.empty();
     }));
+    const auto visible_revision = controller.snapshot_revision();
+    controller.source_edited();
     controller.update(source, false, false, 0.1);
     EXPECT_EQ(probe->closes.load(), 1);
     EXPECT_TRUE(controller.snapshot().image.empty());
+    EXPECT_GT(controller.snapshot_revision(), visible_revision);
     const auto hidden_revision = controller.snapshot_revision();
     for (int index = 0; index < 20; ++index) {
         controller.update(source, false, false, 0.1);
@@ -451,11 +534,15 @@ TEST(ProfilePreviewController, HiddenAndSessionStopPublishingInput) {
 
     ASSERT_TRUE(wait_until([&] {
         controller.update(source, true, false, 0.2);
-        return probe->opens.load() == 2;
+        return probe->opens.load() == 2 && !controller.snapshot().image.empty();
     }));
+    const auto resumed_revision = controller.snapshot_revision();
+    EXPECT_GT(resumed_revision, hidden_revision);
+    controller.source_edited();
     controller.update(source, true, true, 0.3);
     EXPECT_EQ(probe->closes.load(), 2);
     EXPECT_TRUE(controller.snapshot().image.empty());
+    EXPECT_GT(controller.snapshot_revision(), resumed_revision);
     const auto session_revision = controller.snapshot_revision();
     for (int index = 0; index < 20; ++index) {
         controller.update(source, true, true, 0.3);

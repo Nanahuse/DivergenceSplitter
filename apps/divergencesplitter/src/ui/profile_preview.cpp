@@ -16,10 +16,14 @@ ProfilePreview::~ProfilePreview() { stop(); }
 void ProfilePreview::configure(const SourceConfiguration& source) {
     std::scoped_lock lock{mutex_};
     if (requested_ == source) return;
+    const bool input_changed =
+        !requested_.has_value() || input_identity(*requested_) != input_identity(source);
     requested_ = source;
     ++source_revision_;
-    snapshot_ = {};
-    snapshot_.revision = ++publication_revision_;
+    if (input_changed) {
+        snapshot_ = {};
+        snapshot_.revision = ++publication_revision_;
+    }
     stopping_ = false;
     if (!thread_.joinable()) thread_ = std::thread(&ProfilePreview::run, this);
     cv_.notify_all();
@@ -35,6 +39,7 @@ void ProfilePreview::stop() {
     std::scoped_lock lock{mutex_};
     requested_.reset();
     snapshot_ = {};
+    snapshot_.revision = ++publication_revision_;
 }
 
 ProfilePreviewSnapshot ProfilePreview::snapshot() const {
@@ -100,9 +105,11 @@ void ProfilePreview::run() {
                 frames = 0;
                 sample_started = now;
             }
-            if (now < next_preview && last_published_source_revision == source_revision) continue;
-            last_published_source_revision = source_revision;
-            next_preview = now + kPreviewInterval;
+            if (now < next_preview) {
+                std::unique_lock lock{mutex_};
+                cv_.wait_until(lock, next_preview, [&] { return stopping_; });
+                continue;
+            }
             ProfilePreviewSnapshot result;
             result.input = source->opened_format();
             if (result.input.width <= 0) result.input.width = latest_frame.cols;
@@ -120,6 +127,8 @@ void ProfilePreview::run() {
             if (!stopping_ && source_revision_ == source_revision) {
                 result.revision = ++publication_revision_;
                 snapshot_ = std::move(result);
+                last_published_source_revision = source_revision;
+                next_preview = steady_clock::now() + kPreviewInterval;
             }
         } catch (const std::exception& error) {
             if (source) source->close();
