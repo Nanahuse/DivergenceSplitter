@@ -24,25 +24,24 @@ ProfilePreviewDisplay::ProfilePreviewDisplay(Uploader uploader)
 void ProfilePreviewDisplay::reset() {
     texture_.clear();
     upload_status_.clear();
-    next_upload_ = 0.0;
+    uploaded_revision_.reset();
 }
 
 void ProfilePreviewDisplay::update(
     const ProfilePreviewSnapshot& snapshot,
     ID3D11Device* device,
-    ID3D11DeviceContext* context,
-    double now
+    ID3D11DeviceContext* context
 ) {
     if (snapshot.image.empty()) {
         texture_.clear();
         upload_status_.clear();
-        next_upload_ = now + 0.1;
+        uploaded_revision_.reset();
         return;
     }
-    if (now < next_upload_) {
+    if (uploaded_revision_ && *uploaded_revision_ == snapshot.revision) {
         return;
     }
-    next_upload_ = now + 0.1;
+    uploaded_revision_ = snapshot.revision;
     if (!uploader_(texture_, device, context, snapshot.image)) {
         upload_status_ = "Could not upload the preview image.";
         return;

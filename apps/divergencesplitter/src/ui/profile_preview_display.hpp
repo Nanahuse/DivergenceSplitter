@@ -2,7 +2,9 @@
 
 #include <d3d11.h>
 
+#include <cstdint>
 #include <functional>
+#include <optional>
 #include <string>
 
 #include <opencv2/core.hpp>
@@ -28,8 +30,7 @@ public:
     void update(
         const ProfilePreviewSnapshot& snapshot,
         ID3D11Device* device,
-        ID3D11DeviceContext* context,
-        double now
+        ID3D11DeviceContext* context
     );
 
     [[nodiscard]] const ImageTexture& texture() const noexcept { return texture_; }
@@ -41,7 +42,7 @@ private:
     Uploader uploader_;
     ImageTexture texture_;
     std::string upload_status_;
-    double next_upload_{};
+    std::optional<std::uint64_t> uploaded_revision_;
 };
 
 }  // namespace divergencesplitter::ui

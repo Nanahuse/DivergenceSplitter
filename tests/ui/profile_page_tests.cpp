@@ -49,14 +49,17 @@ TEST_F(ProfilePreviewDisplayTest, ResetClearsTextureAndUploadStatus) {
         }
     );
     ProfilePreviewSnapshot snapshot;
+    snapshot.revision = 1;
     snapshot.image = cv::Mat(8, 16, CV_8UC3, cv::Scalar::all(10));
 
-    display.update(snapshot, device.Get(), context.Get(), 1.0);
+    display.update(snapshot, device.Get(), context.Get());
     EXPECT_TRUE(display.texture().valid());
     EXPECT_TRUE(display.upload_status().empty());
 
     fail_upload = true;
-    display.update(snapshot, device.Get(), context.Get(), 1.1);
+    snapshot.revision = 2;
+    snapshot.image = cv::Mat(8, 16, CV_8UC3, cv::Scalar::all(20));
+    display.update(snapshot, device.Get(), context.Get());
     EXPECT_TRUE(display.texture().valid());
     EXPECT_EQ(display.upload_status(), "Could not upload the preview image.");
 
@@ -65,7 +68,7 @@ TEST_F(ProfilePreviewDisplayTest, ResetClearsTextureAndUploadStatus) {
     EXPECT_TRUE(display.upload_status().empty());
 }
 
-TEST_F(ProfilePreviewDisplayTest, EmptySnapshotPreservesUploadInterval) {
+TEST_F(ProfilePreviewDisplayTest, UploadsNewRevisionsImmediatelyAndOnce) {
     int upload_count = 0;
     ProfilePreviewDisplay display(
         [&upload_count](
@@ -79,29 +82,88 @@ TEST_F(ProfilePreviewDisplayTest, EmptySnapshotPreservesUploadInterval) {
         }
     );
     ProfilePreviewSnapshot snapshot;
+    snapshot.revision = 1;
     snapshot.image = cv::Mat(8, 16, CV_8UC3, cv::Scalar::all(10));
-    const ProfilePreviewSnapshot empty_snapshot;
 
-    display.update(snapshot, device.Get(), context.Get(), 1.0);
+    display.update(snapshot, device.Get(), context.Get());
+    EXPECT_EQ(upload_count, 1);
+    EXPECT_TRUE(display.texture().valid());
+
+    display.update(snapshot, device.Get(), context.Get());
+    EXPECT_EQ(upload_count, 1);
+    EXPECT_TRUE(display.upload_status().empty());
+
+    snapshot.revision = 2;
+    snapshot.image = cv::Mat(8, 16, CV_8UC3, cv::Scalar::all(20));
+    display.update(snapshot, device.Get(), context.Get());
+    EXPECT_EQ(upload_count, 2);
+    EXPECT_TRUE(display.texture().valid());
+}
+
+TEST_F(ProfilePreviewDisplayTest, EmptySnapshotClearsTextureAndAllowsImmediateUpload) {
+    int upload_count = 0;
+    ProfilePreviewDisplay display(
+        [&upload_count](
+            ImageTexture& texture,
+            ID3D11Device* device,
+            ID3D11DeviceContext* context,
+            const cv::Mat& image
+        ) {
+            ++upload_count;
+            return texture.update(device, context, image);
+        }
+    );
+    ProfilePreviewSnapshot snapshot;
+    snapshot.revision = 1;
+    snapshot.image = cv::Mat(8, 16, CV_8UC3, cv::Scalar::all(10));
+
+    display.update(snapshot, device.Get(), context.Get());
     ASSERT_EQ(upload_count, 1);
     ASSERT_TRUE(display.texture().valid());
 
-    display.update(empty_snapshot, device.Get(), context.Get(), 1.02);
+    ProfilePreviewSnapshot empty_snapshot;
+    empty_snapshot.revision = 2;
+    display.update(empty_snapshot, device.Get(), context.Get());
     EXPECT_EQ(upload_count, 1);
     EXPECT_FALSE(display.texture().valid());
     EXPECT_TRUE(display.upload_status().empty());
 
-    display.update(snapshot, device.Get(), context.Get(), 1.04);
-    EXPECT_EQ(upload_count, 1);
-    EXPECT_FALSE(display.texture().valid());
-
-    display.update(snapshot, device.Get(), context.Get(), 1.12);
+    snapshot.image = cv::Mat(8, 16, CV_8UC3, cv::Scalar::all(20));
+    display.update(snapshot, device.Get(), context.Get());
     EXPECT_EQ(upload_count, 2);
     EXPECT_TRUE(display.texture().valid());
+    EXPECT_TRUE(display.upload_status().empty());
+}
+
+TEST_F(ProfilePreviewDisplayTest, ResetAllowsRevisionToUploadAgain) {
+    int upload_count = 0;
+    ProfilePreviewDisplay display(
+        [&upload_count](
+            ImageTexture& texture,
+            ID3D11Device* device,
+            ID3D11DeviceContext* context,
+            const cv::Mat& image
+        ) {
+            ++upload_count;
+            return texture.update(device, context, image);
+        }
+    );
+    ProfilePreviewSnapshot snapshot;
+    snapshot.revision = 1;
+    snapshot.image = cv::Mat(8, 16, CV_8UC3, cv::Scalar::all(10));
+
+    display.update(snapshot, device.Get(), context.Get());
+    ASSERT_EQ(upload_count, 1);
+    ASSERT_TRUE(display.texture().valid());
+    display.update(snapshot, device.Get(), context.Get());
+    ASSERT_EQ(upload_count, 1);
 
     display.reset();
-    display.update(snapshot, device.Get(), context.Get(), 1.13);
-    EXPECT_EQ(upload_count, 3);
+    EXPECT_FALSE(display.texture().valid());
+    EXPECT_TRUE(display.upload_status().empty());
+
+    display.update(snapshot, device.Get(), context.Get());
+    EXPECT_EQ(upload_count, 2);
     EXPECT_TRUE(display.texture().valid());
 }
 
