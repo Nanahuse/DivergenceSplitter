@@ -36,13 +36,14 @@ class ClassificationTests(unittest.TestCase):
                     standalone_ci=False,
                 )
 
-    def test_editor_and_core_cmake_inputs_force_full_ci(self):
+    def test_editor_core_and_test_cmake_inputs_force_full_ci(self):
         for path, standalone_ci in (
             ("libs/scenario-editor/CMakeLists.txt", True),
             ("libs/scenario-editor/native/CMakeLists.txt", False),
             ("libs/scenario-editor/native/editor.cmake", False),
             ("libs/scenario-editor/native/editor.vcxproj", False),
             ("libs/core/CMakeLists.txt", True),
+            ("tests/CMakeLists.txt", True),
         ):
             with self.subTest(path=path):
                 self.assert_routes(
@@ -129,6 +130,7 @@ class ClassificationTests(unittest.TestCase):
             ("cmake/Packaging.cmake", "true", "false", "true"),
             ("libs/scenario-editor/CMakeLists.txt", "true", "false", "true"),
             ("libs/core/CMakeLists.txt", "true", "false", "true"),
+            ("tests/CMakeLists.txt", "true", "false", "true"),
             ("libs/scenario-editor/native/CMakeLists.txt", "true", "false", "false"),
             ("apps/scenario-builder/frontend/src/app.tsx", "false", "true", "false"),
             (".github/workflows/scenario-builder.yml", "false", "true", "true"),
