@@ -53,6 +53,20 @@ class ClassificationTests(unittest.TestCase):
                     standalone_ci=standalone_ci,
                 )
 
+    def test_linked_library_source_changes_require_standalone_verification(self):
+        for paths in (
+            ["libs/core/src/scenario_v2.cpp"],
+            ["libs/core/include/divergencesplitter/scenario/v2.hpp"],
+            ["libs/scenario-editor/src/workspace.cpp", "README.md"],
+        ):
+            with self.subTest(paths=paths):
+                self.assert_routes(
+                    paths,
+                    full_ci=True,
+                    scenario_only=False,
+                    standalone_ci=True,
+                )
+
     def test_standalone_installer_inputs_require_both_verification_paths(self):
         for path in (
             "apps/scenario-builder/CMakeLists.txt",
@@ -168,6 +182,8 @@ class ClassificationTests(unittest.TestCase):
             ("cmake/Packaging.cmake", "true", "false", "true"),
             ("libs/scenario-editor/CMakeLists.txt", "true", "false", "true"),
             ("libs/core/CMakeLists.txt", "true", "false", "true"),
+            ("libs/core/src/scenario_v2.cpp", "true", "false", "true"),
+            ("libs/scenario-editor/src/workspace.cpp", "false", "true", "false"),
             ("tests/CMakeLists.txt", "true", "false", "true"),
             ("libs/scenario-editor/native/CMakeLists.txt", "true", "false", "false"),
             ("apps/scenario-builder/native/main.cpp", "true", "false", "true"),
@@ -228,6 +244,55 @@ class ClassificationTests(unittest.TestCase):
                             "standalone_ci": standalone_ci,
                         },
                     )
+
+    def test_cli_classifies_mixed_editor_source_with_other_paths(self):
+        script = Path(__file__).resolve().parents[1] / "ci_routing.py"
+        with tempfile.TemporaryDirectory() as temporary:
+            repository = Path(temporary)
+            subprocess.run(["git", "init", "-q"], cwd=repository, check=True)
+            subprocess.run(["git", "config", "user.email", "ci@example.invalid"], cwd=repository, check=True)
+            subprocess.run(["git", "config", "user.name", "CI"], cwd=repository, check=True)
+            subprocess.run(["git", "config", "commit.gpgsign", "false"], cwd=repository, check=True)
+            subprocess.run(["git", "commit", "-q", "--allow-empty", "-m", "base"], cwd=repository, check=True)
+
+            for path in ("libs/scenario-editor/src/workspace.cpp", "README.md"):
+                changed = repository / path
+                changed.parent.mkdir(parents=True, exist_ok=True)
+                changed.write_text("changed\n", encoding="utf-8")
+            subprocess.run(["git", "add", "--all"], cwd=repository, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "mixed editor source"], cwd=repository, check=True)
+
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    str(script),
+                    "classify",
+                    "--event-name",
+                    "pull_request",
+                    "--base-sha",
+                    "HEAD~1",
+                    "--head-sha",
+                    "HEAD",
+                ],
+                cwd=repository,
+                check=True,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+            )
+            outputs = dict(
+                line.split("=", 1)
+                for line in result.stdout.splitlines()
+                if "=" in line
+            )
+            self.assertEqual(
+                outputs,
+                {
+                    "full_ci": "true",
+                    "scenario_only": "false",
+                    "standalone_ci": "true",
+                },
+            )
 
 
 class WindowsCheckTests(unittest.TestCase):

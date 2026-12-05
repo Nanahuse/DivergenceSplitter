@@ -59,6 +59,14 @@ _STANDALONE_RUNTIME_PREFIXES = (
     "apps/scenario-builder/resources/",
 )
 
+# Scenario Builder links scenario_editor, which links core. Source or resource
+# changes in either library can alter the standalone executable's DLL imports,
+# so they must exercise the standalone packaging and startup check in addition
+# to the combined Windows build. Scenario Builder-only changes to the editor
+# already take the standalone route through ``scenario_only``.
+_STANDALONE_LINKED_LIBRARY_PREFIXES = ("libs/core/",)
+_SCENARIO_EDITOR_LIBRARY_PREFIX = "libs/scenario-editor/"
+
 # The HTML entry point, npm manifest, lockfile, Vite bundle configuration, and
 # TypeScript build configuration control the frontend installed into both ZIPs.
 # The manifest and lockfile also feed the generated license notices, so changes
@@ -129,6 +137,11 @@ def is_scenario_only_path(path: str) -> bool:
     return any(pattern.fullmatch(path) for pattern in _SCENARIO_ONLY_PATTERNS)
 
 
+def is_scenario_editor_source(path: str) -> bool:
+    path = normalize_path(path)
+    return path.startswith(_SCENARIO_EDITOR_LIBRARY_PREFIX) and not is_build_input(path)
+
+
 def requires_standalone_verification(path: str) -> bool:
     path = normalize_path(path)
     if path in _SCENARIO_BUILDER_FRONTEND_DEPENDENCY_FILES:
@@ -141,6 +154,8 @@ def requires_standalone_verification(path: str) -> bool:
         return True
     if path.startswith(_STANDALONE_RUNTIME_PREFIXES):
         return True
+    if path.startswith(_STANDALONE_LINKED_LIBRARY_PREFIXES):
+        return True
     return path.startswith("apps/scenario-builder/") and PurePosixPath(path).name == "CMakeLists.txt"
 
 
@@ -150,10 +165,13 @@ def classify_changes(paths: Iterable[str], event_name: str) -> ChangeClassificat
         return ChangeClassification(full_ci=True, scenario_only=False, standalone_ci=False)
 
     scenario_only = all(is_scenario_only_path(path) for path in changed)
+    standalone_ci = any(requires_standalone_verification(path) for path in changed)
+    if not scenario_only and any(is_scenario_editor_source(path) for path in changed):
+        standalone_ci = True
     return ChangeClassification(
         full_ci=not scenario_only,
         scenario_only=scenario_only,
-        standalone_ci=any(requires_standalone_verification(path) for path in changed),
+        standalone_ci=standalone_ci,
     )
 
 
