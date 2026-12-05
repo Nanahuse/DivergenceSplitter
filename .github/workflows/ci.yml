@@ -2,18 +2,6 @@ name: CI
 
 on:
   pull_request:
-    paths-ignore:
-      # These are the scenario-only paths. scenario-builder.yml runs its
-      # Windows job only when every changed file is listed here, so mixed PRs
-      # build and verify the combined distribution here exactly once.
-      - ".github/workflows/scenario-builder.yml"
-      - "apps/scenario-builder/frontend/**"
-      - "apps/scenario-builder/DISTRIBUTION-NOTICE.txt"
-      - "libs/scenario-editor/**"
-      - "tests/scenario-editor/**"
-      - "tests/core/scenario_v2_tests.cpp"
-      - "examples/scenario-v2.yaml"
-      - "docs/scenario-builder.md"
   push:
     branches: [main]
   workflow_dispatch:
@@ -23,8 +11,27 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  changes:
+    name: Classify changes
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      full_ci: ${{ steps.classify.outputs.full_ci }}
+      scenario_only: ${{ steps.classify.outputs.scenario_only }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Classify changed paths
+        id: classify
+        uses: ./.github/actions/classify-scenario-only
+
   windows:
-    name: Windows x64
+    name: Windows x64 build
+    needs: changes
+    if: needs.changes.outputs.full_ci == 'true'
     runs-on: windows-latest
     permissions:
       contents: read
@@ -149,6 +156,33 @@ jobs:
           path: build/ci/ctest-results.xml
           overwrite: true
           if-no-files-found: warn
+
+  windows-check:
+    name: Windows x64
+    needs: [changes, windows]
+    if: always()
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Check required Windows CI result
+        shell: bash
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          FULL_CI: ${{ needs.changes.outputs.full_ci }}
+          WINDOWS_RESULT: ${{ needs.windows.result }}
+        run: |
+          if [ "$CHANGES_RESULT" != "success" ]; then
+            echo "Change classification failed."
+            exit 1
+          fi
+          if [ "$FULL_CI" = "true" ] && [ "$WINDOWS_RESULT" != "success" ]; then
+            echo "The full Windows build did not succeed: $WINDOWS_RESULT"
+            exit 1
+          fi
+          if [ "$FULL_CI" != "true" ]; then
+            echo "Scenario Builder-only change: full Windows build delegated to Scenario Builder CI."
+          fi
 
   release:
     name: Publish Release
