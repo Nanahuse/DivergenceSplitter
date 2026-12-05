@@ -1,7 +1,5 @@
 #include <gtest/gtest.h>
 
-#include <opencv2/imgcodecs.hpp>
-
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -10,6 +8,7 @@
 
 #include "divergencesplitter/scenario/editor/document.hpp"
 #include "divergencesplitter/scenario/editor/workspace.hpp"
+#include "scenario_editor_test_helpers.hpp"
 #include "test_filesystem.hpp"
 
 using namespace divergencesplitter::scenario_editor;
@@ -18,28 +17,7 @@ namespace {
 
 using divergencesplitter::test::read_text;
 using divergencesplitter::test::TemporaryDirectory;
-
-void write_image(const std::filesystem::path& path) {
-    cv::Mat image(8, 8, CV_8UC3);
-    for (int row = 0; row < image.rows; ++row) {
-        for (int column = 0; column < image.cols; ++column) {
-            image.at<cv::Vec3b>(row, column) = cv::Vec3b{
-                static_cast<unsigned char>(row * 20),
-                static_cast<unsigned char>(column * 20),
-                static_cast<unsigned char>((row + column) * 10),
-            };
-        }
-    }
-    std::vector<unsigned char> encoded;
-    ASSERT_TRUE(cv::imencode(".png", image, encoded));
-    std::ofstream stream{path, std::ios::binary};
-    ASSERT_TRUE(stream.good());
-    stream.write(
-        reinterpret_cast<const char*>(encoded.data()),
-        static_cast<std::streamsize>(encoded.size())
-    );
-    ASSERT_TRUE(stream.good());
-}
+using divergencesplitter::test::scenario_editor_helpers::write_image;
 
 std::size_t file_count(const std::filesystem::path& directory) {
     std::size_t count = 0;
