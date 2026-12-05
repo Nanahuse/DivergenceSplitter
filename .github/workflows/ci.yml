@@ -170,19 +170,26 @@ jobs:
         env:
           CHANGES_RESULT: ${{ needs.changes.result }}
           FULL_CI: ${{ needs.changes.outputs.full_ci }}
+          SCENARIO_ONLY: ${{ needs.changes.outputs.scenario_only }}
           WINDOWS_RESULT: ${{ needs.windows.result }}
         run: |
           if [ "$CHANGES_RESULT" != "success" ]; then
             echo "Change classification failed."
             exit 1
           fi
-          if [ "$FULL_CI" = "true" ] && [ "$WINDOWS_RESULT" != "success" ]; then
-            echo "The full Windows build did not succeed: $WINDOWS_RESULT"
-            exit 1
+          if [ "$FULL_CI" = "true" ]; then
+            if [ "$WINDOWS_RESULT" != "success" ]; then
+              echo "The full Windows build did not succeed: $WINDOWS_RESULT"
+              exit 1
+            fi
+            exit 0
           fi
-          if [ "$FULL_CI" != "true" ]; then
+          if [ "$SCENARIO_ONLY" = "true" ]; then
             echo "Scenario Builder-only change: full Windows build delegated to Scenario Builder CI."
+            exit 0
           fi
+          echo "Change classification did not return a valid decision."
+          exit 1
 
   release:
     name: Publish Release
