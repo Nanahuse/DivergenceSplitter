@@ -73,6 +73,33 @@ class ClassificationTests(unittest.TestCase):
                     standalone_ci=True,
                 )
 
+    def test_native_runtime_changes_require_standalone_verification(self):
+        for paths in (
+            ["apps/scenario-builder/native/main.cpp"],
+            ["apps/scenario-builder/native/webview_host.cpp", "apps/scenario-builder/frontend/src/app.tsx"],
+            ["apps/scenario-builder/resources/app.rc", "apps/scenario-builder/frontend/src/app.tsx"],
+        ):
+            with self.subTest(paths=paths):
+                self.assert_routes(
+                    paths,
+                    full_ci=True,
+                    scenario_only=False,
+                    standalone_ci=True,
+                )
+
+    def test_frontend_html_entry_point_requires_both_verification_paths(self):
+        for paths in (
+            ["apps/scenario-builder/frontend/index.html"],
+            ["apps/scenario-builder/frontend/index.html", "README.md"],
+        ):
+            with self.subTest(paths=paths):
+                self.assert_routes(
+                    paths,
+                    full_ci=True,
+                    scenario_only=False,
+                    standalone_ci=True,
+                )
+
     def test_workflow_and_shared_build_definition_changes_require_standalone_ci(self):
         for path in (
             ".github/actions/setup-windows-build/action.yml",
@@ -143,6 +170,8 @@ class ClassificationTests(unittest.TestCase):
             ("libs/core/CMakeLists.txt", "true", "false", "true"),
             ("tests/CMakeLists.txt", "true", "false", "true"),
             ("libs/scenario-editor/native/CMakeLists.txt", "true", "false", "false"),
+            ("apps/scenario-builder/native/main.cpp", "true", "false", "true"),
+            ("apps/scenario-builder/frontend/index.html", "true", "false", "true"),
             ("apps/scenario-builder/frontend/src/app.tsx", "false", "true", "false"),
             ("apps/scenario-builder/frontend/package.json", "true", "false", "true"),
             ("apps/scenario-builder/frontend/package-lock.json", "true", "false", "true"),

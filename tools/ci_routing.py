@@ -54,13 +54,19 @@ _STANDALONE_INSTALL_FILES = {
     "tools/verify_windows_zip.py",
 }
 _STANDALONE_INSTALL_PREFIXES = ("cmake/", "licenses/")
+_STANDALONE_RUNTIME_PREFIXES = (
+    "apps/scenario-builder/native/",
+    "apps/scenario-builder/resources/",
+)
 
-# The npm manifest, lockfile, Vite bundle configuration, and TypeScript build
-# configuration control the frontend installed into both ZIPs. The manifest and
-# lockfile also feed the generated license notices, so changes to any of these
-# shared build inputs must exercise the combined Windows build and the
-# standalone ZIP verification rather than the Scenario Builder-only route.
+# The HTML entry point, npm manifest, lockfile, Vite bundle configuration, and
+# TypeScript build configuration control the frontend installed into both ZIPs.
+# The manifest and lockfile also feed the generated license notices, so changes
+# to any of these shared build inputs must exercise the combined Windows build
+# and the standalone ZIP verification rather than the Scenario Builder-only
+# route.
 _SCENARIO_BUILDER_FRONTEND_DEPENDENCY_FILES = {
+    "apps/scenario-builder/frontend/index.html",
     "apps/scenario-builder/frontend/package.json",
     "apps/scenario-builder/frontend/package-lock.json",
     "apps/scenario-builder/frontend/tsconfig.json",
@@ -132,6 +138,8 @@ def requires_standalone_verification(path: str) -> bool:
     if path in _STANDALONE_INSTALL_FILES:
         return True
     if path.startswith(_STANDALONE_INSTALL_PREFIXES):
+        return True
+    if path.startswith(_STANDALONE_RUNTIME_PREFIXES):
         return True
     return path.startswith("apps/scenario-builder/") and PurePosixPath(path).name == "CMakeLists.txt"
 
