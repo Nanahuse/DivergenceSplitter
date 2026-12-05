@@ -161,6 +161,8 @@ jobs:
           if-no-files-found: warn
 
   # Keep this job name aligned with the required "Windows x64" status check.
+  # It gives branch protection one stable result whether the real Windows job
+  # ran in this workflow or was delegated to Scenario Builder CI.
   windows-check:
     name: Windows x64
     needs: [changes, windows]
