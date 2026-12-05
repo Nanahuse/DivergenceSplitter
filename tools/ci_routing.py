@@ -55,6 +55,15 @@ _STANDALONE_INSTALL_FILES = {
 }
 _STANDALONE_INSTALL_PREFIXES = ("cmake/", "licenses/")
 
+# The standalone Scenario Builder build reuses its own workflow and the shared
+# Windows build actions. Changes to those definitions must exercise the builder
+# preset even when another changed path also schedules the full CI build.
+_STANDALONE_BUILD_DEFINITION_FILES = {
+    ".github/workflows/scenario-builder.yml",
+    ".github/actions/setup-windows-build/action.yml",
+    ".github/actions/windows-build/action.yml",
+}
+
 
 @dataclass(frozen=True)
 class ChangeClassification:
@@ -96,6 +105,8 @@ def is_scenario_only_path(path: str) -> bool:
 
 def requires_standalone_verification(path: str) -> bool:
     path = normalize_path(path)
+    if path in _STANDALONE_BUILD_DEFINITION_FILES:
+        return True
     if path in _STANDALONE_INSTALL_FILES:
         return True
     if path.startswith(_STANDALONE_INSTALL_PREFIXES):

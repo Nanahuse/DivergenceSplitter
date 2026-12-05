@@ -67,6 +67,37 @@ class ClassificationTests(unittest.TestCase):
                     standalone_ci=True,
                 )
 
+    def test_workflow_and_shared_build_definition_changes_require_standalone_ci(self):
+        for path in (
+            ".github/actions/setup-windows-build/action.yml",
+            ".github/actions/windows-build/action.yml",
+        ):
+            with self.subTest(path=path):
+                self.assert_routes(
+                    [path],
+                    full_ci=True,
+                    scenario_only=False,
+                    standalone_ci=True,
+                )
+
+        self.assert_routes(
+            [".github/workflows/scenario-builder.yml"],
+            full_ci=False,
+            scenario_only=True,
+            standalone_ci=True,
+        )
+
+    def test_mixed_workflow_change_also_runs_standalone_builder(self):
+        self.assert_routes(
+            [
+                ".github/workflows/scenario-builder.yml",
+                "libs/core/src/scenario.cpp",
+            ],
+            full_ci=True,
+            scenario_only=False,
+            standalone_ci=True,
+        )
+
     def test_mixed_scenario_and_shared_changes_use_full_ci(self):
         self.assert_routes(
             [
@@ -98,6 +129,9 @@ class ClassificationTests(unittest.TestCase):
             ("libs/scenario-editor/CMakeLists.txt", "true", "false", "false"),
             ("libs/scenario-editor/native/CMakeLists.txt", "true", "false", "false"),
             ("apps/scenario-builder/frontend/src/app.tsx", "false", "true", "false"),
+            (".github/workflows/scenario-builder.yml", "false", "true", "true"),
+            (".github/actions/setup-windows-build/action.yml", "true", "false", "true"),
+            (".github/actions/windows-build/action.yml", "true", "false", "true"),
         )
         with tempfile.TemporaryDirectory() as temporary:
             repository = Path(temporary)
@@ -186,6 +220,12 @@ class WindowsCheckTests(unittest.TestCase):
         self.assertIn(
             "standalone Scenario Builder",
             self.check(standalone_ci="true", scenario_result="failure"),
+        )
+
+    def test_skipped_standalone_job_fails_when_full_ci_also_runs(self):
+        self.assertIn(
+            "standalone Scenario Builder",
+            self.check(standalone_ci="true"),
         )
 
     def test_scenario_only_failure_is_reported(self):

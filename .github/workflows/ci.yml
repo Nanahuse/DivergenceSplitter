@@ -3,8 +3,8 @@ name: CI
 on:
   # Run on every pull request so the required "Windows x64" check can report
   # success. Scenario Builder-only PRs run the reusable Scenario Builder
-  # workflow below. Installer-input changes run both routes so the combined and
-  # standalone ZIP behaviors remain covered.
+  # workflow below. Installer-input and shared build-definition changes run both
+  # routes so the combined and standalone ZIP behaviors remain covered.
   pull_request:
   push:
     branches: [main]
