@@ -34,7 +34,9 @@ void ProfilePreviewDisplay::update(
     double now
 ) {
     if (snapshot.image.empty()) {
-        reset();
+        texture_.clear();
+        upload_status_.clear();
+        next_upload_ = now + 0.1;
         return;
     }
     if (now < next_upload_) {
