@@ -134,6 +134,7 @@ if(DIVERGENCESPLITTER_BUILD_UI)
         ui/history_plot_tests.cpp
         ui/profile_page_tests.cpp
         ui/profile_workflow_tests.cpp
+        ui/scoped_imgui_context.hpp
     )
     target_compile_features(divergencesplitter_ui_tests PRIVATE cxx_std_23)
     target_link_libraries(divergencesplitter_ui_tests
@@ -145,6 +146,19 @@ if(DIVERGENCESPLITTER_BUILD_UI)
     )
     target_include_directories(divergencesplitter_ui_tests PRIVATE "${PROJECT_SOURCE_DIR}/apps/divergencesplitter/src/ui")
     gtest_discover_tests(divergencesplitter_ui_tests)
+
+    add_executable(divergencesplitter_monitor_model_tests
+        ui/monitor_model_tests.cpp
+    )
+    target_compile_features(divergencesplitter_monitor_model_tests PRIVATE cxx_std_23)
+    target_link_libraries(divergencesplitter_monitor_model_tests
+        PRIVATE
+            divergencesplitter::ui
+            GTest::gtest_main
+    )
+    target_include_directories(divergencesplitter_monitor_model_tests PRIVATE
+        "${PROJECT_SOURCE_DIR}/apps/divergencesplitter/src/ui")
+    gtest_discover_tests(divergencesplitter_monitor_model_tests)
 
     add_executable(divergencesplitter_history_plot_model_tests
         ui/history_plot_model_tests.cpp
