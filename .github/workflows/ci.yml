@@ -3,9 +3,9 @@ name: CI
 on:
   pull_request:
     paths-ignore:
-      # Scenario Builder-only changes run once in scenario-builder.yml. Shared
-      # build, core, runtime, capture, UI, and packaging paths stay here so a
-      # change that can affect the combined distribution still runs full CI.
+      # These are the scenario-only paths. scenario-builder.yml runs its
+      # Windows job only when every changed file is listed here, so mixed PRs
+      # build and verify the combined distribution here exactly once.
       - ".github/workflows/scenario-builder.yml"
       - "apps/scenario-builder/frontend/**"
       - "apps/scenario-builder/DISTRIBUTION-NOTICE.txt"

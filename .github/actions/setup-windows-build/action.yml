@@ -54,7 +54,7 @@ runs:
       uses: actions/cache@v6
       with:
         path: |
-          ${{ env.VCPKG_ROOT }}\downloads
+          C:\vcpkg\downloads
           C:\vcpkg-cache
         # vcpkg still checks each package's ABI when an older archive is restored.
         key: cpp23-vcpkg-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.msvc }}-${{ steps.toolchain.outputs.vcpkg }}-${{ hashFiles('vcpkg.json') }}
@@ -74,7 +74,7 @@ runs:
     - name: Cache sccache
       uses: actions/cache@v6
       with:
-        path: ${{ env.SCCACHE_DIR }}
+        path: ${{ github.workspace }}\.cache\sccache
         key: sccache-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.msvc }}-${{ hashFiles('.github/actions/setup-windows-build/action.yml', '.github/actions/windows-build/action.yml', '.github/workflows/ci.yml', '.github/workflows/scenario-builder.yml', 'CMakeLists.txt', 'CMakePresets.json', 'vcpkg.json', 'cmake/**', 'apps/**', 'libs/**', 'tests/**', 'third_party/**') }}
         restore-keys: |
           sccache-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.msvc }}-

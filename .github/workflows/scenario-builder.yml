@@ -5,9 +5,9 @@ on:
   # distribution. This workflow covers isolated Scenario Builder PRs and manual runs.
   pull_request:
     paths:
-      # Scenario Builder-only paths here are excluded from full CI. Shared
-      # build files, libs/core, runtime/capture/UI, native host code, and most
-      # packaging stay on full CI so the combined distribution is covered.
+      # Keep this list identical to paths-ignore in ci.yml. The changes job
+      # below runs the Windows build only when every changed file is listed
+      # here, so PRs that also touch shared code use full CI exclusively.
       - ".github/workflows/scenario-builder.yml"
       - "apps/scenario-builder/frontend/**"
       - "apps/scenario-builder/DISTRIBUTION-NOTICE.txt"
@@ -23,8 +23,60 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  changes:
+    name: Classify changes
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      scenario_only: ${{ steps.classify.outputs.scenario_only }}
+    steps:
+      - name: Check out pull request history
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Decide whether only Scenario Builder paths changed
+        id: classify
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if [ "$EVENT_NAME" != "pull_request" ]; then
+            echo "scenario_only=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # Keep this pattern identical to the paths above and to the
+          # paths-ignore list in ci.yml.
+          scenario_path='^(\.github/workflows/scenario-builder\.yml|apps/scenario-builder/frontend/.+|apps/scenario-builder/DISTRIBUTION-NOTICE\.txt|libs/scenario-editor/.+|tests/scenario-editor/.+|tests/core/scenario_v2_tests\.cpp|examples/scenario-v2\.yaml|docs/scenario-builder\.md)$'
+
+          git -c core.quotePath=false diff --name-only --no-renames "$BASE_SHA...$HEAD_SHA" > changed-files.txt
+          cat changed-files.txt
+
+          scenario_only=true
+          while IFS= read -r file; do
+            if [ -z "$file" ]; then
+              continue
+            fi
+            if ! [[ "$file" =~ $scenario_path ]]; then
+              echo "Shared path changed: $file"
+              scenario_only=false
+            fi
+          done < changed-files.txt
+
+          if [ ! -s changed-files.txt ]; then
+            scenario_only=false
+          fi
+          echo "scenario_only=$scenario_only" >> "$GITHUB_OUTPUT"
+
   scenario-builder:
     name: Windows x64
+    needs: changes
+    if: needs.changes.outputs.scenario_only == 'true'
     runs-on: windows-latest
     permissions:
       contents: read

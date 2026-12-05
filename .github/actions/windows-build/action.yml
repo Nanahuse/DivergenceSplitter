@@ -39,11 +39,12 @@ runs:
       shell: pwsh
       run: |
         $targets = "${{ inputs.targets }}".Split(" ", [System.StringSplitOptions]::RemoveEmptyEntries)
-        $buildArguments = @("--build", "--preset", "${{ inputs.preset }}", "--parallel")
+        $buildArguments = @("--build", "--preset", "${{ inputs.preset }}")
         if ($targets.Length -gt 0) {
           $buildArguments += "--target"
           $buildArguments += $targets
         }
+        $buildArguments += "--parallel"
         cmake @buildArguments
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
