@@ -80,7 +80,9 @@ target_link_libraries(divergencesplitter_scenario_workspace_tests
 gtest_discover_tests(divergencesplitter_scenario_workspace_tests)
 
 add_executable(divergencesplitter_scenario_builder_tests
-    scenario-editor/scenario_builder_bridge_tests.cpp
+    scenario-editor/scenario_builder_application_lifecycle_tests.cpp
+    scenario-editor/scenario_builder_bridge_protocol_tests.cpp
+    scenario-editor/scenario_builder_workspace_asset_tests.cpp
     ${PROJECT_SOURCE_DIR}/apps/scenario-builder/native/image_data_url.cpp
     ${PROJECT_SOURCE_DIR}/apps/scenario-builder/native/scenario_builder_application.cpp
     ${PROJECT_SOURCE_DIR}/apps/scenario-builder/native/scenario_builder_bridge.cpp
