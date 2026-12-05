@@ -21,6 +21,7 @@ void ProfilePreview::configure(const SourceConfiguration& source) {
     requested_ = source;
     ++source_revision_;
     if (input_changed) {
+        ++input_revision_;
         snapshot_ = {};
         snapshot_.revision = ++publication_revision_;
     }
@@ -66,11 +67,13 @@ void ProfilePreview::run() {
     while (true) {
         SourceConfiguration requested;
         std::uint64_t source_revision;
+        std::uint64_t input_revision;
         {
             std::scoped_lock lock{mutex_};
             if (stopping_) break;
             requested = *requested_;
             source_revision = source_revision_;
+            input_revision = input_revision_;
         }
         try {
             const auto next_identity = input_identity(requested);
@@ -106,8 +109,9 @@ void ProfilePreview::run() {
                 sample_started = now;
             }
             if (now < next_preview) {
-                std::unique_lock lock{mutex_};
-                cv_.wait_until(lock, next_preview, [&] { return stopping_; });
+                // Keep reading while the publication slot is pending. Parking
+                // here would suspend acquisition and let paced sources such
+                // as video files fall behind their recorded frame rate.
                 continue;
             }
             ProfilePreviewSnapshot result;
@@ -124,7 +128,10 @@ void ProfilePreview::run() {
                 result.error = error.what();
             }
             std::scoped_lock lock{mutex_};
-            if (!stopping_ && source_revision_ == source_revision) {
+            // A transform edit while the frame is being normalized must not
+            // discard the result: the input itself is still current, and the
+            // next slot will publish the newer transform.
+            if (!stopping_ && input_revision_ == input_revision) {
                 result.revision = ++publication_revision_;
                 snapshot_ = std::move(result);
                 last_published_source_revision = source_revision;
@@ -136,7 +143,7 @@ void ProfilePreview::run() {
             latest_frame.release();
             identity.reset();
             std::unique_lock lock{mutex_};
-            if (!stopping_ && source_revision_ == source_revision) {
+            if (!stopping_ && input_revision_ == input_revision) {
                 snapshot_ = {};
                 snapshot_.revision = ++publication_revision_;
                 snapshot_.error = error.what();

@@ -2,9 +2,11 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <filesystem>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -127,6 +129,94 @@ public:
 
 private:
     std::shared_ptr<FrameCounterProbe> probe_;
+};
+
+struct GatedFrameControl {
+    std::atomic_int opens{};
+    std::atomic_int closes{};
+    std::atomic_uint reads{};
+    std::atomic_bool active{};
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool gate_closed{};
+    bool blocked{};
+    bool released{};
+
+    void close_gate() {
+        std::scoped_lock lock{mutex};
+        gate_closed = true;
+    }
+
+    void open_gate() {
+        std::scoped_lock lock{mutex};
+        gate_closed = false;
+        released = false;
+        cv.notify_all();
+    }
+
+    void release_one() {
+        std::scoped_lock lock{mutex};
+        released = true;
+        blocked = false;
+        cv.notify_all();
+    }
+
+    bool wait_until_blocked(
+        std::chrono::milliseconds timeout = std::chrono::seconds{2}
+    ) {
+        std::unique_lock lock{mutex};
+        return cv.wait_for(lock, timeout, [&] { return blocked; });
+    }
+};
+
+class GatedFrameSource final : public FrameSource {
+public:
+    explicit GatedFrameSource(std::shared_ptr<GatedFrameControl> control)
+        : control_(std::move(control)) {}
+
+    void open() override {
+        ++control_->opens;
+        control_->active = true;
+    }
+
+    cv::Mat read(MonotonicTime& captured_at) override {
+        const auto frame = ++control_->reads;
+        {
+            std::unique_lock lock{control_->mutex};
+            if (control_->gate_closed) {
+                control_->blocked = true;
+                control_->cv.notify_all();
+                control_->cv.wait(lock, [&] {
+                    return !control_->gate_closed || control_->released;
+                });
+                control_->released = false;
+                control_->blocked = false;
+            }
+        }
+        captured_at = monotonic_now();
+        return cv::Mat(
+            4,
+            8,
+            CV_8UC3,
+            cv::Scalar(
+                static_cast<double>(frame & 0xFF),
+                static_cast<double>((frame >> 8) & 0xFF),
+                static_cast<double>((frame >> 16) & 0xFF)
+            )
+        );
+    }
+
+    void close() noexcept override {
+        if (control_->active.exchange(false)) {
+            ++control_->closes;
+        }
+    }
+
+    std::string describe() const override { return "gated frame fixture"; }
+    Format opened_format() const override { return {8, 4, 60.0}; }
+
+private:
+    std::shared_ptr<GatedFrameControl> control_;
 };
 
 }  // namespace
@@ -428,6 +518,36 @@ TEST(ProfilePreviewController, ReusesInputAndPublishesNewFrames) {
     EXPECT_EQ(probe->opens.load(), 1);
 }
 
+TEST(ProfilePreviewController, KeepsAcquiringWhilePublicationIsThrottled) {
+    auto probe = std::make_shared<FrameCounterProbe>();
+    ProfilePreviewController controller([probe](const auto&) {
+        return std::make_unique<FrameCounterSource>(probe);
+    });
+    SourceConfiguration source = VideoSourceConfiguration{absolute_path("input.mp4"), {}};
+
+    ASSERT_TRUE(wait_until([&] {
+        controller.update(source, true, false, 0.0);
+        return !controller.snapshot().image.empty();
+    }));
+
+    const auto reads_before = probe->reads.load();
+    const auto revision_before = controller.snapshot_revision();
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds{500};
+    while (std::chrono::steady_clock::now() < deadline) {
+        controller.update(source, true, false, 0.0);
+        std::this_thread::sleep_for(std::chrono::milliseconds{5});
+    }
+
+    const auto reads =
+        static_cast<int>(probe->reads.load() - reads_before);
+    const auto publications = static_cast<int>(
+        controller.snapshot_revision() - revision_before
+    );
+    EXPECT_GE(publications, 2);
+    EXPECT_GT(reads, publications * 2);
+}
+
 TEST(ProfilePreviewController, ThrottlesRapidTransformEdits) {
     auto probe = std::make_shared<FrameCounterProbe>();
     ProfilePreviewController controller([probe](const auto&) {
@@ -506,6 +626,54 @@ TEST(ProfilePreviewController, ThrottlesRapidTransformEdits) {
         final_published_at - last_publication
     );
     EXPECT_GE(final_interval.count(), 80);
+}
+
+TEST(ProfilePreviewController, PublishesWhileTransformEditsOverlapProcessing) {
+    auto control = std::make_shared<GatedFrameControl>();
+    ProfilePreviewController controller([control](const auto&) {
+        return std::make_unique<GatedFrameSource>(control);
+    });
+    SourceConfiguration source = VideoSourceConfiguration{absolute_path("input.mp4"), {}};
+
+    ASSERT_TRUE(wait_until([&] {
+        controller.update(source, true, false, 0.0);
+        return !controller.snapshot().image.empty();
+    }));
+    const auto baseline_revision = controller.snapshot_revision();
+
+    control->close_gate();
+    if (!control->wait_until_blocked()) {
+        control->open_gate();
+        FAIL();
+    }
+
+    for (int step = 0; step < 12; ++step) {
+        auto& video = std::get<VideoSourceConfiguration>(source);
+        video.transform.resize = ResizeConfiguration{
+            9 + step % 5,
+            5 + step % 3,
+            ResizeInterpolation::area,
+            false,
+        };
+        controller.update(source, true, false, 0.0);
+        control->release_one();
+        std::this_thread::sleep_for(std::chrono::milliseconds{50});
+        if (step + 1 < 12 && !control->wait_until_blocked()) {
+            control->open_gate();
+            FAIL();
+        }
+    }
+
+    const auto published_during_edits =
+        controller.snapshot_revision() - baseline_revision;
+    EXPECT_GE(static_cast<int>(published_during_edits), 2);
+
+    control->open_gate();
+    ASSERT_TRUE(wait_until([&] {
+        controller.update(source, true, false, 0.0);
+        const auto& image = controller.snapshot().image;
+        return image.cols == 10 && image.rows == 7;
+    }, std::chrono::seconds{2}));
 }
 
 TEST(ProfilePreviewController, HiddenAndSessionStopPublishingInput) {

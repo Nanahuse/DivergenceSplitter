@@ -43,7 +43,10 @@ private:
     mutable std::mutex mutex_;
     std::condition_variable cv_;
     std::optional<SourceConfiguration> requested_;
+    // Any configuration edit, including transforms.
     std::uint64_t source_revision_{};
+    // Input identity changes only; transform edits leave it untouched.
+    std::uint64_t input_revision_{};
     std::uint64_t publication_revision_{};
     bool stopping_{};
     ProfilePreviewSnapshot snapshot_;
