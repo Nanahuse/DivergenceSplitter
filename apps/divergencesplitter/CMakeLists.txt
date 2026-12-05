@@ -36,7 +36,6 @@ add_library(divergencesplitter_ui STATIC
     src/ui/app_controller.hpp
     src/ui/file_dialog.hpp
     src/ui/history_plot_color.hpp
-    src/ui/history_plot.hpp
     src/ui/history_plot_model.hpp
     src/ui/history_plot_renderer.hpp
     src/ui/image_texture.hpp
