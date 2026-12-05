@@ -36,19 +36,20 @@ class ClassificationTests(unittest.TestCase):
                     standalone_ci=False,
                 )
 
-    def test_editor_cmake_inputs_force_full_ci(self):
-        for path in (
-            "libs/scenario-editor/CMakeLists.txt",
-            "libs/scenario-editor/native/CMakeLists.txt",
-            "libs/scenario-editor/native/editor.cmake",
-            "libs/scenario-editor/native/editor.vcxproj",
+    def test_editor_and_core_cmake_inputs_force_full_ci(self):
+        for path, standalone_ci in (
+            ("libs/scenario-editor/CMakeLists.txt", True),
+            ("libs/scenario-editor/native/CMakeLists.txt", False),
+            ("libs/scenario-editor/native/editor.cmake", False),
+            ("libs/scenario-editor/native/editor.vcxproj", False),
+            ("libs/core/CMakeLists.txt", True),
         ):
             with self.subTest(path=path):
                 self.assert_routes(
                     [path],
                     full_ci=True,
                     scenario_only=False,
-                    standalone_ci=False,
+                    standalone_ci=standalone_ci,
                 )
 
     def test_standalone_installer_inputs_require_both_verification_paths(self):
@@ -126,7 +127,8 @@ class ClassificationTests(unittest.TestCase):
         cases = (
             ("apps/scenario-builder/CMakeLists.txt", "true", "false", "true"),
             ("cmake/Packaging.cmake", "true", "false", "true"),
-            ("libs/scenario-editor/CMakeLists.txt", "true", "false", "false"),
+            ("libs/scenario-editor/CMakeLists.txt", "true", "false", "true"),
+            ("libs/core/CMakeLists.txt", "true", "false", "true"),
             ("libs/scenario-editor/native/CMakeLists.txt", "true", "false", "false"),
             ("apps/scenario-builder/frontend/src/app.tsx", "false", "true", "false"),
             (".github/workflows/scenario-builder.yml", "false", "true", "true"),

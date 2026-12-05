@@ -56,12 +56,15 @@ _STANDALONE_INSTALL_FILES = {
 _STANDALONE_INSTALL_PREFIXES = ("cmake/", "licenses/")
 
 # The standalone Scenario Builder build reuses its own workflow and the shared
-# Windows build actions. Changes to those definitions must exercise the builder
-# preset even when another changed path also schedules the full CI build.
+# Windows build actions. Changes to those definitions, or to the CMake files for
+# libraries linked into the builder, must exercise the builder preset even when
+# another changed path also schedules the full CI build.
 _STANDALONE_BUILD_DEFINITION_FILES = {
     ".github/workflows/scenario-builder.yml",
     ".github/actions/setup-windows-build/action.yml",
     ".github/actions/windows-build/action.yml",
+    "libs/core/CMakeLists.txt",
+    "libs/scenario-editor/CMakeLists.txt",
 }
 
 
