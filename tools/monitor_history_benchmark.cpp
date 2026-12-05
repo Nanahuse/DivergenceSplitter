@@ -10,7 +10,8 @@
 
 #include "divergencesplitter/condition/conditions.hpp"
 #include "divergencesplitter/runtime/scenario_runtime.hpp"
-#include "history_plot.hpp"
+#include "history_plot_model.hpp"
+#include "history_plot_renderer.hpp"
 #include "monitor_model.hpp"
 
 using namespace divergencesplitter;
@@ -145,7 +146,7 @@ void render_benchmark() {
             const bool refresh_frame = frame % 6 == 0;
             const MonotonicTime now{60'000'000'000 + static_cast<std::int64_t>(frame) * 1'000'000'000 / 60};
             if (refresh_frame) {
-                chart = prepare_shared_chart(sources, now, 60s, {}, std::move(chart));
+                chart = prepare_shared_chart(sources, now, 60s, {});
                 if (frame >= 6) preparation.push_back(ms(started));
             }
             started = std::chrono::steady_clock::now();

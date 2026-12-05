@@ -4,9 +4,10 @@
 #include <set>
 #include <vector>
 
+#include "history_plot_model.hpp"
+#include "history_plot_renderer.hpp"
 #include "image_texture.hpp"
 #include "monitor_model.hpp"
-#include "history_plot.hpp"
 
 namespace divergencesplitter::ui {
 

@@ -80,7 +80,9 @@ target_link_libraries(divergencesplitter_scenario_workspace_tests
 gtest_discover_tests(divergencesplitter_scenario_workspace_tests)
 
 add_executable(divergencesplitter_scenario_builder_tests
-    scenario-editor/scenario_builder_bridge_tests.cpp
+    scenario-editor/scenario_builder_application_lifecycle_tests.cpp
+    scenario-editor/scenario_builder_bridge_protocol_tests.cpp
+    scenario-editor/scenario_builder_workspace_asset_tests.cpp
     ${PROJECT_SOURCE_DIR}/apps/scenario-builder/native/image_data_url.cpp
     ${PROJECT_SOURCE_DIR}/apps/scenario-builder/native/scenario_builder_application.cpp
     ${PROJECT_SOURCE_DIR}/apps/scenario-builder/native/scenario_builder_bridge.cpp
@@ -132,6 +134,7 @@ if(DIVERGENCESPLITTER_BUILD_UI)
         ui/history_plot_tests.cpp
         ui/profile_page_tests.cpp
         ui/profile_workflow_tests.cpp
+        ui/scoped_imgui_context.hpp
     )
     target_compile_features(divergencesplitter_ui_tests PRIVATE cxx_std_23)
     target_link_libraries(divergencesplitter_ui_tests
@@ -143,6 +146,19 @@ if(DIVERGENCESPLITTER_BUILD_UI)
     )
     target_include_directories(divergencesplitter_ui_tests PRIVATE "${PROJECT_SOURCE_DIR}/apps/divergencesplitter/src/ui")
     gtest_discover_tests(divergencesplitter_ui_tests)
+
+    add_executable(divergencesplitter_monitor_model_tests
+        ui/monitor_model_tests.cpp
+    )
+    target_compile_features(divergencesplitter_monitor_model_tests PRIVATE cxx_std_23)
+    target_link_libraries(divergencesplitter_monitor_model_tests
+        PRIVATE
+            divergencesplitter::ui
+            GTest::gtest_main
+    )
+    target_include_directories(divergencesplitter_monitor_model_tests PRIVATE
+        "${PROJECT_SOURCE_DIR}/apps/divergencesplitter/src/ui")
+    gtest_discover_tests(divergencesplitter_monitor_model_tests)
 
     add_executable(divergencesplitter_history_plot_model_tests
         ui/history_plot_model_tests.cpp

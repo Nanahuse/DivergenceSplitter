@@ -22,6 +22,7 @@
 #include "profile_document.hpp"
 #include "profile_preview.hpp"
 #include "profile_source_ui.hpp"
+#include "scoped_imgui_context.hpp"
 
 namespace divergencesplitter::ui {
 namespace {
@@ -285,17 +286,12 @@ TEST(NdiDiscoveryWorker, BusySearchBlocksRestartAndReportsErrors) {
 
 
 TEST(ImGuiLabels, ResetButtonKeepsStableIdWhileCountingDown) {
-    ImGuiContext* context = ImGui::CreateContext();
-    ImGui::SetCurrentContext(context);
-    ImGui::GetIO().DisplaySize = ImVec2(800.0f, 600.0f);
-    ImGui::GetIO().Fonts->AddFontDefault();
-    ImGui::GetIO().Fonts->Build();
+    test::ScopedImGuiContext context;
     ImGui::NewFrame();
     const ImGuiID idle = ImGui::GetID("Reset All###reset_all");
     const ImGuiID holding = ImGui::GetID("Hold... 1.0 s###reset_all");
     const ImGuiID triggered = ImGui::GetID("Reset requested###reset_all");
     ImGui::EndFrame();
-    ImGui::DestroyContext(context);
     EXPECT_EQ(idle, holding);
     EXPECT_EQ(idle, triggered);
 }
@@ -329,13 +325,8 @@ TEST(ProfileSourceSwitching, SwitchesAllTypesAndPreservesTransform) {
 }
 
 TEST(ProfileSourceSwitching, RadioClickReturnsNewTypeInTheSameFrame) {
-    ImGuiContext* context = ImGui::CreateContext();
-    ImGui::SetCurrentContext(context);
+    test::ScopedImGuiContext context;
     ImGuiIO& io = ImGui::GetIO();
-    io.DisplaySize = ImVec2(800.0f, 600.0f);
-    io.DeltaTime = 1.0f / 60.0f;
-    io.Fonts->AddFontDefault();
-    io.Fonts->Build();
 
     Profile profile;
     profile.source = CameraSourceConfiguration{};
@@ -376,18 +367,11 @@ TEST(ProfileSourceSwitching, RadioClickReturnsNewTypeInTheSameFrame) {
     (void)frame(true, false);
     EXPECT_EQ(frame(false, true), 2);
     EXPECT_TRUE(std::holds_alternative<NdiSourceConfiguration>(profile.source));
-
-    ImGui::DestroyContext(context);
 }
 
 TEST(ProfileSourceSwitching, UnavailableNdiKeepsSavedSourceAndDisablesSwitch) {
-    ImGuiContext* context = ImGui::CreateContext();
-    ImGui::SetCurrentContext(context);
+    test::ScopedImGuiContext context;
     ImGuiIO& io = ImGui::GetIO();
-    io.DisplaySize = ImVec2(800.0f, 600.0f);
-    io.DeltaTime = 1.0f / 60.0f;
-    io.Fonts->AddFontDefault();
-    io.Fonts->Build();
 
     Profile profile;
     profile.source = CameraSourceConfiguration{};
@@ -423,8 +407,6 @@ TEST(ProfileSourceSwitching, UnavailableNdiKeepsSavedSourceAndDisablesSwitch) {
     profile.source = NdiSourceConfiguration{"offline", {}};
     EXPECT_EQ(frame(false, false), 2);
     EXPECT_EQ(std::get<NdiSourceConfiguration>(profile.source).name, "offline");
-
-    ImGui::DestroyContext(context);
 }
 
 }  // namespace divergencesplitter::ui

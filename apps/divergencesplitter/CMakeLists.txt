@@ -34,47 +34,58 @@ add_library(divergencesplitter_ui STATIC
     src/ui/about_page.hpp
     src/ui/app.hpp
     src/ui/app_controller.hpp
+    src/ui/camera_source_editor.hpp
     src/ui/file_dialog.hpp
     src/ui/history_plot_color.hpp
-    src/ui/history_plot.hpp
     src/ui/history_plot_model.hpp
     src/ui/history_plot_renderer.hpp
     src/ui/image_texture.hpp
+    src/ui/instance_list_editor.hpp
     src/ui/license_inventory.hpp
     src/ui/monitor_model.hpp
     src/ui/monitor_page.hpp
     src/ui/monitor_row.hpp
     src/ui/ndi_discovery.hpp
+    src/ui/ndi_source_editor.hpp
     src/ui/profile_draft_validator.hpp
     src/ui/profile_document.hpp
     src/ui/profile_page.hpp
     src/ui/profile_preview.hpp
     src/ui/profile_preview_controller.hpp
+    src/ui/profile_preview_display.hpp
     src/ui/profile_source_ui.hpp
     src/ui/settings_page.hpp
     src/ui/source_discovery_state.hpp
     src/ui/theme.hpp
+    src/ui/transform_editor.hpp
     src/ui/ui_helpers.hpp
+    src/ui/video_source_editor.hpp
     src/ui/about_page.cpp
     src/ui/app.cpp
     src/ui/app_controller.cpp
+    src/ui/camera_source_editor.cpp
     src/ui/file_dialog.cpp
     src/ui/history_plot_renderer.cpp
     src/ui/image_texture.cpp
+    src/ui/instance_list_editor.cpp
     src/ui/license_inventory.cpp
     src/ui/monitor_model.cpp
     src/ui/monitor_page.cpp
     src/ui/monitor_row.cpp
     src/ui/ndi_discovery.cpp
+    src/ui/ndi_source_editor.cpp
     src/ui/profile_draft_validator.cpp
     src/ui/profile_page.cpp
     src/ui/profile_preview.cpp
     src/ui/profile_preview_controller.cpp
+    src/ui/profile_preview_display.cpp
     src/ui/profile_source_ui.cpp
     src/ui/settings_page.cpp
     src/ui/source_discovery_state.cpp
     src/ui/theme.cpp
+    src/ui/transform_editor.cpp
     src/ui/ui_helpers.cpp
+    src/ui/video_source_editor.cpp
 )
 add_library(divergencesplitter::ui ALIAS divergencesplitter_ui)
 

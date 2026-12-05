@@ -1,16 +1,20 @@
 #pragma once
 
-#include <cstdint>
 #include <functional>
 #include <optional>
 #include <string>
 #include <vector>
 
+#include "camera_source_editor.hpp"
 #include "divergencesplitter/configuration/configuration.hpp"
-#include "image_texture.hpp"
+#include "instance_list_editor.hpp"
+#include "ndi_source_editor.hpp"
 #include "profile_draft_validator.hpp"
 #include "profile_preview_controller.hpp"
+#include "profile_preview_display.hpp"
 #include "source_discovery_state.hpp"
+#include "transform_editor.hpp"
+#include "video_source_editor.hpp"
 
 namespace divergencesplitter::ui {
 
@@ -35,23 +39,9 @@ public:
     [[nodiscard]] Profile draft_profile() const;
 
 private:
-    friend struct ProfilePageTestAccess;
-
     void draw_toolbar();
     void draw_input_tab();
     void draw_source_controls();
-    [[nodiscard]] std::optional<CameraSourceConfiguration> draw_camera_source(
-        const CameraSourceConfiguration& camera
-    );
-    [[nodiscard]] std::optional<VideoSourceConfiguration> draw_video_source(
-        const VideoSourceConfiguration& video
-    );
-    [[nodiscard]] std::optional<NdiSourceConfiguration> draw_ndi_source(
-        const NdiSourceConfiguration& ndi
-    );
-    [[nodiscard]] std::optional<TransformConfiguration> draw_transform_controls(
-        const TransformConfiguration& transform
-    );
     void draw_preview();
     void draw_scenarios_tab();
     void draw_actions();
@@ -60,17 +50,19 @@ private:
     void commit_source(SourceConfiguration source);
     void commit_transform(TransformConfiguration transform);
     void commit_instances(std::vector<InstanceConfiguration> instances);
-    void sync_preview_texture(const ProfilePreviewSnapshot& snapshot);
     [[nodiscard]] std::optional<std::string> browse_scenario(const std::string& current);
     [[nodiscard]] std::optional<std::string> browse_video(const std::string& current);
 
     App* app_;
     ProfileDraftValidator validator_;
     SourceDiscoveryState source_discovery_;
+    CameraSourceEditor camera_source_editor_;
+    VideoSourceEditor video_source_editor_;
+    NdiSourceEditor ndi_source_editor_;
+    TransformEditor transform_editor_;
+    InstanceListEditor instance_list_editor_;
     ProfilePreviewController preview_;
-    ImageTexture preview_texture_;
-    std::uint64_t preview_texture_revision_{};
-    std::string preview_texture_status_;
+    ProfilePreviewDisplay preview_display_;
     std::string status_;
 };
 
