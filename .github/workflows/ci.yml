@@ -2,6 +2,18 @@ name: CI
 
 on:
   pull_request:
+    paths-ignore:
+      # Scenario Builder-only changes run once in scenario-builder.yml. Shared
+      # build, core, runtime, capture, UI, and packaging paths stay here so a
+      # change that can affect the combined distribution still runs full CI.
+      - ".github/workflows/scenario-builder.yml"
+      - "apps/scenario-builder/frontend/**"
+      - "apps/scenario-builder/DISTRIBUTION-NOTICE.txt"
+      - "libs/scenario-editor/**"
+      - "tests/scenario-editor/**"
+      - "tests/core/scenario_v2_tests.cpp"
+      - "examples/scenario-v2.yaml"
+      - "docs/scenario-builder.md"
   push:
     branches: [main]
   workflow_dispatch:
@@ -21,74 +33,26 @@ jobs:
       artifact-id: ${{ steps.distribution.outputs.artifact-id }}
       zip-size: ${{ steps.package.outputs.size }}
     env:
-      VCPKG_BINARY_SOURCES: clear;files,C:\vcpkg-cache,readwrite
       NDI_SDK_URL_WINDOWS: ${{ secrets.NDI_SDK_URL_WINDOWS }}
-      SCCACHE_DIR: ${{ github.workspace }}\.cache\sccache
-      SCCACHE_CACHE_SIZE: 128M
-      SCCACHE_IGNORE_SERVER_IO_ERROR: '1'
       TESTHOST_REF: 4c14c0161eacd50b05411c0d20f5eff523e9c155
       TESTHOST_CONFIGURATION: Release
       TESTHOST_OUTPUT: .testhost/bin
     steps:
       - uses: actions/checkout@v5
 
-      - name: Set up Python
-        uses: actions/setup-python@v7
+      - name: Set up Windows build
+        uses: ./.github/actions/setup-windows-build
         with:
-          python-version: "3.13"
-
-      - name: Set up Node.js
-        uses: actions/setup-node@v7
-        with:
-          node-version: "22"
-          cache: npm
-          cache-dependency-path: apps/scenario-builder/frontend/package-lock.json
+          build-dir: build/ci
 
       - name: Test distribution scripts
         run: python -m unittest discover -s tools/tests -v
-
-      - name: Set up MSVC
-        uses: TheMrMilchmann/setup-msvc-dev@v4
-        with:
-          arch: x64
-
-      - name: Set vcpkg root after MSVC setup
-        run: '"VCPKG_ROOT=C:\vcpkg" >> $env:GITHUB_ENV'
 
       - name: Get official pinned NDI SDK for runtime integration test
         if: env.NDI_SDK_URL_WINDOWS != ''
         env:
           NDI_SDK_URL_WINDOWS: ${{ secrets.NDI_SDK_URL_WINDOWS }}
         run: python tools/get_ndi_sdk.py
-
-      - name: Bootstrap vcpkg and identify the toolchain
-        id: toolchain
-        run: |
-          & "$env:VCPKG_ROOT\bootstrap-vcpkg.bat"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & "$env:VCPKG_ROOT\vcpkg.exe" version
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $revision = git -C $env:VCPKG_ROOT rev-parse HEAD
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Write-Host "vcpkg checkout: $revision"
-          Write-Host "MSVC toolset: $env:VCToolsVersion, Windows SDK: $env:WindowsSDKVersion"
-          "vcpkg=$revision" >> $env:GITHUB_OUTPUT
-          "msvc=$env:VCToolsVersion" >> $env:GITHUB_OUTPUT
-
-      - name: Cache vcpkg
-        uses: actions/cache@v6
-        with:
-          path: |
-            ${{ env.VCPKG_ROOT }}\downloads
-            C:\vcpkg-cache
-          # vcpkg still checks each package's ABI when an older archive is restored.
-          key: cpp23-vcpkg-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.msvc }}-${{ steps.toolchain.outputs.vcpkg }}-${{ hashFiles('vcpkg.json') }}
-          restore-keys: |
-            cpp23-vcpkg-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.msvc }}-
-            cpp23-vcpkg-v3-${{ runner.os }}-${{ runner.arch }}-
-            cpp23-vcpkg-v2-${{ runner.os }}-${{ hashFiles('vcpkg.json') }}
-            cpp23-vcpkg-v2-${{ runner.os }}-
-            cpp23-vcpkg-${{ runner.os }}-
 
       - name: Identify runner image for TestHost cache
         id: testhost-image
@@ -124,40 +88,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Get-ChildItem -LiteralPath $env:TESTHOST_OUTPUT -Recurse -File -Filter '*.pdb' | Remove-Item
 
-      - name: Set up sccache
-        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+      - name: Configure, build, and test frontend
+        uses: ./.github/actions/windows-build
         with:
-          version: v0.19.0
-          disable_annotations: true
-
-      - name: Restore sccache
-        id: sccache
-        uses: actions/cache/restore@v6
-        with:
-          path: ${{ env.SCCACHE_DIR }}
-          key: sccache-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.msvc }}-${{ hashFiles('.github/workflows/ci.yml', 'CMakeLists.txt', 'CMakePresets.json', 'vcpkg.json', 'cmake/**', 'apps/**', 'libs/**', 'tests/**', 'third_party/**') }}
-          restore-keys: |
-            sccache-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.msvc }}-
-
-      - name: Cache WebView2 SDK
-        uses: actions/cache@v6
-        with:
-          path: build/ci/_deps/webview2
-          key: webview2-sdk-1.0.2903.40-${{ runner.os }}-${{ runner.arch }}
-
-      - name: Configure
-        run: cmake --preset ci -DCMAKE_CXX_COMPILER_LAUNCHER=sccache -DFETCHCONTENT_QUIET=OFF
-
-      - name: Build
-        run: cmake --build --preset ci --parallel
-
-      - name: Test frontend
-        working-directory: apps/scenario-builder/frontend
-        run: npm test
-
-      - name: Show sccache statistics
-        if: always() && steps.sccache.outcome == 'success'
-        run: sccache --show-stats
+          preset: ci
 
       - name: Test
         run: |
@@ -215,13 +149,6 @@ jobs:
           path: build/ci/ctest-results.xml
           overwrite: true
           if-no-files-found: warn
-
-      - name: Save sccache
-        if: steps.sccache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v6
-        with:
-          path: ${{ env.SCCACHE_DIR }}
-          key: ${{ steps.sccache.outputs.cache-primary-key }}
 
   release:
     name: Publish Release
