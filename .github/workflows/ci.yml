@@ -1,6 +1,9 @@
 name: CI
 
 on:
+  # Run on every pull request so the required "Windows x64" check can report
+  # success. Scenario Builder-only PRs skip the full Windows job and are covered
+  # by .github/workflows/scenario-builder.yml.
   pull_request:
   push:
     branches: [main]
@@ -157,6 +160,7 @@ jobs:
           overwrite: true
           if-no-files-found: warn
 
+  # Keep this job name aligned with the required "Windows x64" status check.
   windows-check:
     name: Windows x64
     needs: [changes, windows]
