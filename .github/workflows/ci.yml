@@ -2,8 +2,8 @@ name: CI
 
 on:
   # Run on every pull request so the required "Windows x64" check can report
-  # success. Scenario Builder-only PRs skip the full Windows job and are covered
-  # by .github/workflows/scenario-builder.yml.
+  # success. Scenario Builder-only PRs run the reusable Scenario Builder
+  # workflow below; all other PRs run the full Windows build.
   pull_request:
   push:
     branches: [main]
@@ -160,12 +160,19 @@ jobs:
           overwrite: true
           if-no-files-found: warn
 
+  scenario_builder:
+    name: Scenario Builder Windows x64
+    needs: changes
+    if: needs.changes.outputs.scenario_only == 'true'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/scenario-builder.yml
+
   # Keep this job name aligned with the required "Windows x64" status check.
-  # It gives branch protection one stable result whether the real Windows job
-  # ran in this workflow or was delegated to Scenario Builder CI.
+  # It reports the result of whichever Windows build ran for the change.
   windows-check:
     name: Windows x64
-    needs: [changes, windows]
+    needs: [changes, windows, scenario_builder]
     if: always()
     runs-on: ubuntu-latest
     permissions:
@@ -178,6 +185,7 @@ jobs:
           FULL_CI: ${{ needs.changes.outputs.full_ci }}
           SCENARIO_ONLY: ${{ needs.changes.outputs.scenario_only }}
           WINDOWS_RESULT: ${{ needs.windows.result }}
+          SCENARIO_RESULT: ${{ needs.scenario_builder.result }}
         run: |
           if [ "$CHANGES_RESULT" != "success" ]; then
             echo "Change classification failed."
@@ -191,7 +199,11 @@ jobs:
             exit 0
           fi
           if [ "$SCENARIO_ONLY" = "true" ]; then
-            echo "Scenario Builder-only change: full Windows build delegated to Scenario Builder CI."
+            if [ "$SCENARIO_RESULT" != "success" ]; then
+              echo "The Scenario Builder Windows build did not succeed: $SCENARIO_RESULT"
+              exit 1
+            fi
+            echo "Scenario Builder-only change: verified by the Scenario Builder Windows job."
             exit 0
           fi
           echo "Change classification did not return a valid decision."

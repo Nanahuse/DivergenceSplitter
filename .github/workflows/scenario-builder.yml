@@ -1,49 +1,15 @@
 name: Scenario Builder CI
 
 on:
-  # Main pushes are covered by full CI, which builds and verifies the combined
-  # distribution. This workflow covers isolated Scenario Builder PRs and manual runs.
-  pull_request:
-    paths:
-      # Keep this list identical to classify-scenario-only/action.yml. The
-      # shared classifier runs this Windows build only for Scenario Builder-only
-      # PRs; PRs that also touch shared code use full CI exclusively.
-      - ".github/workflows/scenario-builder.yml"
-      - "apps/scenario-builder/frontend/**"
-      - "apps/scenario-builder/DISTRIBUTION-NOTICE.txt"
-      - "libs/scenario-editor/**"
-      - "tests/scenario-editor/**"
-      - "tests/core/scenario_v2_tests.cpp"
-      - "examples/scenario-v2.yaml"
-      - "docs/scenario-builder.md"
+  # CI calls this workflow for Scenario Builder-only pull requests so the
+  # required "Windows x64" check waits for this build. Main pushes use the full
+  # CI build, and manual runs always build and verify the standalone package.
+  workflow_call:
   workflow_dispatch:
 
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
 jobs:
-  changes:
-    name: Classify changes
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    outputs:
-      scenario_only: ${{ steps.classify.outputs.scenario_only }}
-    steps:
-      - name: Check out history
-        uses: actions/checkout@v5
-        with:
-          fetch-depth: 0
-
-      - name: Classify changed paths
-        id: classify
-        uses: ./.github/actions/classify-scenario-only
-
   scenario-builder:
-    name: Windows x64
-    needs: changes
-    if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.scenario_only == 'true'
+    name: Scenario Builder Windows x64
     runs-on: windows-latest
     permissions:
       contents: read

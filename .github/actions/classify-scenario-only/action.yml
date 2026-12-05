@@ -27,10 +27,8 @@ runs:
           full_ci=false
           scenario_only=true
 
-          # Keep this pattern identical to on.pull_request.paths in
-          # scenario-builder.yml. Shared workflow, build-system, action, native,
-          # runtime, capture, UI, packaging, and all other paths deliberately
-          # fall through to full CI.
+          # Shared workflow, build-system, action, native, runtime, capture, UI,
+          # packaging, and all other paths deliberately fall through to full CI.
           scenario_path='^(\.github/workflows/scenario-builder\.yml|apps/scenario-builder/frontend/.+|apps/scenario-builder/DISTRIBUTION-NOTICE\.txt|libs/scenario-editor/.+|tests/scenario-editor/.+|tests/core/scenario_v2_tests\.cpp|examples/scenario-v2\.yaml|docs/scenario-builder\.md)$'
 
           git -c core.quotePath=false diff --name-only --no-renames "$BASE_SHA...$HEAD_SHA" > changed-files.txt
