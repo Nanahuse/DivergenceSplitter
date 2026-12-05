@@ -55,6 +55,14 @@ _STANDALONE_INSTALL_FILES = {
 }
 _STANDALONE_INSTALL_PREFIXES = ("cmake/", "licenses/")
 
+# The npm manifest and lockfile control the frontend installed into both ZIPs
+# and feed the generated license notices, so changes to them must exercise the
+# combined Windows build and the standalone ZIP verification.
+_SCENARIO_BUILDER_FRONTEND_DEPENDENCY_FILES = {
+    "apps/scenario-builder/frontend/package.json",
+    "apps/scenario-builder/frontend/package-lock.json",
+}
+
 # The standalone Scenario Builder build reuses its own workflow and the shared
 # Windows build actions, and it names the test targets it builds explicitly.
 # Changes to those definitions, or to the CMake files for libraries linked into
@@ -103,13 +111,15 @@ def is_build_input(path: str) -> bool:
 
 def is_scenario_only_path(path: str) -> bool:
     path = normalize_path(path)
-    if not path or is_build_input(path):
+    if not path or is_build_input(path) or path in _SCENARIO_BUILDER_FRONTEND_DEPENDENCY_FILES:
         return False
     return any(pattern.fullmatch(path) for pattern in _SCENARIO_ONLY_PATTERNS)
 
 
 def requires_standalone_verification(path: str) -> bool:
     path = normalize_path(path)
+    if path in _SCENARIO_BUILDER_FRONTEND_DEPENDENCY_FILES:
+        return True
     if path in _STANDALONE_BUILD_DEFINITION_FILES:
         return True
     if path in _STANDALONE_INSTALL_FILES:

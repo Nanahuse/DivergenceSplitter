@@ -60,6 +60,8 @@ class ClassificationTests(unittest.TestCase):
             "CMakePresets.json",
             "tools/verify_windows_zip.py",
             "licenses/NDI.md",
+            "apps/scenario-builder/frontend/package.json",
+            "apps/scenario-builder/frontend/package-lock.json",
         ):
             with self.subTest(path=path):
                 self.assert_routes(
@@ -133,6 +135,8 @@ class ClassificationTests(unittest.TestCase):
             ("tests/CMakeLists.txt", "true", "false", "true"),
             ("libs/scenario-editor/native/CMakeLists.txt", "true", "false", "false"),
             ("apps/scenario-builder/frontend/src/app.tsx", "false", "true", "false"),
+            ("apps/scenario-builder/frontend/package.json", "true", "false", "true"),
+            ("apps/scenario-builder/frontend/package-lock.json", "true", "false", "true"),
             (".github/workflows/scenario-builder.yml", "false", "true", "true"),
             (".github/actions/setup-windows-build/action.yml", "true", "false", "true"),
             (".github/actions/windows-build/action.yml", "true", "false", "true"),
