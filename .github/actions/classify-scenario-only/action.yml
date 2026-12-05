@@ -1,5 +1,5 @@
 name: Classify Scenario Builder-only changes
-description: Decide whether a pull request is owned entirely by Scenario Builder and its editor.
+description: Decide whether a pull request only touches Scenario Builder frontend or editor paths.
 
 outputs:
   full_ci:
