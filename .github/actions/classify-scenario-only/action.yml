@@ -1,0 +1,30 @@
+name: Classify Scenario Builder-only changes
+description: Decide which Windows CI routes a pull request requires.
+
+outputs:
+  full_ci:
+    description: Whether the full CI Windows build is required.
+    value: ${{ steps.classify.outputs.full_ci }}
+  scenario_only:
+    description: Whether every changed pull request file belongs to Scenario Builder.
+    value: ${{ steps.classify.outputs.scenario_only }}
+  standalone_ci:
+    description: Whether the standalone Scenario Builder installer must be packaged and verified.
+    value: ${{ steps.classify.outputs.standalone_ci }}
+
+runs:
+  using: composite
+  steps:
+    - name: Classify changed paths
+      id: classify
+      shell: bash
+      env:
+        EVENT_NAME: ${{ github.event_name }}
+        BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      run: |
+        python3 "$GITHUB_WORKSPACE/tools/ci_routing.py" classify \
+          --event-name "$EVENT_NAME" \
+          --base-sha "$BASE_SHA" \
+          --head-sha "$HEAD_SHA" \
+          --github-output "$GITHUB_OUTPUT"

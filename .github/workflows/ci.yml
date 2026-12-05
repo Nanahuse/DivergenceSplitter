@@ -1,6 +1,10 @@
 name: CI
 
 on:
+  # Run on every pull request so the required "Windows x64" check can report
+  # success. Scenario Builder-only PRs run the reusable Scenario Builder
+  # workflow below. Installer-input and shared build-definition changes run both
+  # routes so the combined and standalone ZIP behaviors remain covered.
   pull_request:
   push:
     branches: [main]
@@ -11,8 +15,28 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  changes:
+    name: Classify changes
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      full_ci: ${{ steps.classify.outputs.full_ci }}
+      scenario_only: ${{ steps.classify.outputs.scenario_only }}
+      standalone_ci: ${{ steps.classify.outputs.standalone_ci }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Classify changed paths
+        id: classify
+        uses: ./.github/actions/classify-scenario-only
+
   windows:
-    name: Windows x64
+    name: Windows x64 build
+    needs: changes
+    if: needs.changes.outputs.full_ci == 'true'
     runs-on: windows-latest
     permissions:
       contents: read
@@ -21,74 +45,26 @@ jobs:
       artifact-id: ${{ steps.distribution.outputs.artifact-id }}
       zip-size: ${{ steps.package.outputs.size }}
     env:
-      VCPKG_BINARY_SOURCES: clear;files,C:\vcpkg-cache,readwrite
       NDI_SDK_URL_WINDOWS: ${{ secrets.NDI_SDK_URL_WINDOWS }}
-      SCCACHE_DIR: ${{ github.workspace }}\.cache\sccache
-      SCCACHE_CACHE_SIZE: 128M
-      SCCACHE_IGNORE_SERVER_IO_ERROR: '1'
       TESTHOST_REF: 4c14c0161eacd50b05411c0d20f5eff523e9c155
       TESTHOST_CONFIGURATION: Release
       TESTHOST_OUTPUT: .testhost/bin
     steps:
       - uses: actions/checkout@v5
 
-      - name: Set up Python
-        uses: actions/setup-python@v7
+      - name: Set up Windows build
+        uses: ./.github/actions/setup-windows-build
         with:
-          python-version: "3.13"
-
-      - name: Set up Node.js
-        uses: actions/setup-node@v7
-        with:
-          node-version: "22"
-          cache: npm
-          cache-dependency-path: apps/scenario-builder/frontend/package-lock.json
+          build-dir: build/ci
 
       - name: Test distribution scripts
         run: python -m unittest discover -s tools/tests -v
-
-      - name: Set up MSVC
-        uses: TheMrMilchmann/setup-msvc-dev@v4
-        with:
-          arch: x64
-
-      - name: Set vcpkg root after MSVC setup
-        run: '"VCPKG_ROOT=C:\vcpkg" >> $env:GITHUB_ENV'
 
       - name: Get official pinned NDI SDK for runtime integration test
         if: env.NDI_SDK_URL_WINDOWS != ''
         env:
           NDI_SDK_URL_WINDOWS: ${{ secrets.NDI_SDK_URL_WINDOWS }}
         run: python tools/get_ndi_sdk.py
-
-      - name: Bootstrap vcpkg and identify the toolchain
-        id: toolchain
-        run: |
-          & "$env:VCPKG_ROOT\bootstrap-vcpkg.bat"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & "$env:VCPKG_ROOT\vcpkg.exe" version
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $revision = git -C $env:VCPKG_ROOT rev-parse HEAD
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Write-Host "vcpkg checkout: $revision"
-          Write-Host "MSVC toolset: $env:VCToolsVersion, Windows SDK: $env:WindowsSDKVersion"
-          "vcpkg=$revision" >> $env:GITHUB_OUTPUT
-          "msvc=$env:VCToolsVersion" >> $env:GITHUB_OUTPUT
-
-      - name: Cache vcpkg
-        uses: actions/cache@v6
-        with:
-          path: |
-            ${{ env.VCPKG_ROOT }}\downloads
-            C:\vcpkg-cache
-          # vcpkg still checks each package's ABI when an older archive is restored.
-          key: cpp23-vcpkg-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.msvc }}-${{ steps.toolchain.outputs.vcpkg }}-${{ hashFiles('vcpkg.json') }}
-          restore-keys: |
-            cpp23-vcpkg-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.msvc }}-
-            cpp23-vcpkg-v3-${{ runner.os }}-${{ runner.arch }}-
-            cpp23-vcpkg-v2-${{ runner.os }}-${{ hashFiles('vcpkg.json') }}
-            cpp23-vcpkg-v2-${{ runner.os }}-
-            cpp23-vcpkg-${{ runner.os }}-
 
       - name: Identify runner image for TestHost cache
         id: testhost-image
@@ -124,40 +100,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Get-ChildItem -LiteralPath $env:TESTHOST_OUTPUT -Recurse -File -Filter '*.pdb' | Remove-Item
 
-      - name: Set up sccache
-        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+      - name: Configure, build, and test frontend
+        uses: ./.github/actions/windows-build
         with:
-          version: v0.19.0
-          disable_annotations: true
-
-      - name: Restore sccache
-        id: sccache
-        uses: actions/cache/restore@v6
-        with:
-          path: ${{ env.SCCACHE_DIR }}
-          key: sccache-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.msvc }}-${{ hashFiles('.github/workflows/ci.yml', 'CMakeLists.txt', 'CMakePresets.json', 'vcpkg.json', 'cmake/**', 'apps/**', 'libs/**', 'tests/**', 'third_party/**') }}
-          restore-keys: |
-            sccache-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.msvc }}-
-
-      - name: Cache WebView2 SDK
-        uses: actions/cache@v6
-        with:
-          path: build/ci/_deps/webview2
-          key: webview2-sdk-1.0.2903.40-${{ runner.os }}-${{ runner.arch }}
-
-      - name: Configure
-        run: cmake --preset ci -DCMAKE_CXX_COMPILER_LAUNCHER=sccache -DFETCHCONTENT_QUIET=OFF
-
-      - name: Build
-        run: cmake --build --preset ci --parallel
-
-      - name: Test frontend
-        working-directory: apps/scenario-builder/frontend
-        run: npm test
-
-      - name: Show sccache statistics
-        if: always() && steps.sccache.outcome == 'success'
-        run: sccache --show-stats
+          preset: ci
 
       - name: Test
         run: |
@@ -216,12 +162,42 @@ jobs:
           overwrite: true
           if-no-files-found: warn
 
-      - name: Save sccache
-        if: steps.sccache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v6
-        with:
-          path: ${{ env.SCCACHE_DIR }}
-          key: ${{ steps.sccache.outputs.cache-primary-key }}
+  scenario_builder:
+    name: Scenario Builder Windows x64
+    needs: changes
+    if: needs.changes.outputs.scenario_only == 'true' || needs.changes.outputs.standalone_ci == 'true'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/scenario-builder.yml
+
+  # Keep this job name aligned with the required "Windows x64" status check.
+  # It reports the result of whichever Windows build ran for the change.
+  windows-check:
+    name: Windows x64
+    needs: [changes, windows, scenario_builder]
+    if: always()
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Check required Windows CI result
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          FULL_CI: ${{ needs.changes.outputs.full_ci }}
+          SCENARIO_ONLY: ${{ needs.changes.outputs.scenario_only }}
+          STANDALONE_CI: ${{ needs.changes.outputs.standalone_ci }}
+          WINDOWS_RESULT: ${{ needs.windows.result }}
+          SCENARIO_RESULT: ${{ needs.scenario_builder.result }}
+        run: >-
+          python3 tools/ci_routing.py check-windows
+          --changes-result "$CHANGES_RESULT"
+          --full-ci "$FULL_CI"
+          --scenario-only "$SCENARIO_ONLY"
+          --standalone-ci "$STANDALONE_CI"
+          --windows-result "$WINDOWS_RESULT"
+          --scenario-result "$SCENARIO_RESULT"
 
   release:
     name: Publish Release

@@ -1,108 +1,39 @@
 name: Scenario Builder CI
 
 on:
-  pull_request:
-    paths:
-      - ".github/workflows/scenario-builder.yml"
-      - "CMakeLists.txt"
-      - "CMakePresets.json"
-      - "vcpkg.json"
-      - "cmake/**"
-      - "libs/core/**"
-      - "libs/scenario-editor/**"
-      - "apps/scenario-builder/**"
-      - "tests/CMakeLists.txt"
-      - "tests/core/scenario_v2_tests.cpp"
-      - "tests/scenario-editor/**"
-      - "examples/scenario-v2.yaml"
-      - "docs/scenario-builder.md"
-      - "tools/verify_windows_zip.py"
-      - "tools/collect_licenses.py"
-      - "tools/ndi-sdk-lock.json"
-      - "licenses/**"
-      - "LICENSE"
-  push:
-    branches: [main]
+  # CI calls this workflow for Scenario Builder-only pull requests so the
+  # required "Windows x64" check waits for this build. Main pushes use the full
+  # CI build, and manual runs always build and verify the standalone package.
+  workflow_call:
   workflow_dispatch:
-
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   scenario-builder:
-    name: Windows x64
+    name: Scenario Builder Windows x64
     runs-on: windows-latest
     permissions:
       contents: read
 
-    env:
-      VCPKG_BINARY_SOURCES: clear;files,C:\vcpkg-cache,readwrite
-
     steps:
       - uses: actions/checkout@v5
 
-      - name: Set up Python
-        uses: actions/setup-python@v7
+      - name: Set up Windows build
+        uses: ./.github/actions/setup-windows-build
         with:
-          python-version: "3.13"
+          build-dir: build/builder
 
-      - name: Set up Node.js
-        uses: actions/setup-node@v7
+      - name: Configure, build, and test frontend
+        uses: ./.github/actions/windows-build
         with:
-          node-version: "22"
-          cache: npm
-          cache-dependency-path: apps/scenario-builder/frontend/package-lock.json
-
-      - name: Set up MSVC
-        uses: TheMrMilchmann/setup-msvc-dev@v4
-        with:
-          arch: x64
-
-      - name: Set vcpkg root after MSVC setup
-        run: '"VCPKG_ROOT=C:\vcpkg" >> $env:GITHUB_ENV'
-
-      - name: Bootstrap vcpkg
-        run: |
-          & "$env:VCPKG_ROOT\bootstrap-vcpkg.bat"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & "$env:VCPKG_ROOT\vcpkg.exe" version
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Cache vcpkg
-        uses: actions/cache@v6
-        with:
-          path: |
-            ${{ env.VCPKG_ROOT }}\downloads
-            C:\vcpkg-cache
-          key: scenario-builder-vcpkg-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('vcpkg.json') }}
-          restore-keys: |
-            scenario-builder-vcpkg-${{ runner.os }}-${{ runner.arch }}-
-            scenario-builder-vcpkg-${{ runner.os }}-
-            cpp23-vcpkg-v3-${{ runner.os }}-${{ runner.arch }}-
-
-      - name: Cache WebView2 SDK
-        uses: actions/cache@v6
-        with:
-          path: build/builder/_deps/webview2
-          key: scenario-builder-webview2-1.0.2903.40-${{ runner.os }}
-
-      - name: Configure
-        run: >-
-          cmake --preset builder
-          -DCMAKE_BUILD_TYPE=Release
-          -DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded
-          -DFETCHCONTENT_QUIET=OFF
-
-      - name: Build
-        run: >-
-          cmake --build build/builder
-          --target ScenarioBuilder divergencesplitter_scenario_editor_tests divergencesplitter_scenario_v2_tests divergencesplitter_scenario_workspace_tests
-          --parallel
-
-      - name: Test frontend
-        working-directory: apps/scenario-builder/frontend
-        run: npm test
+          preset: builder
+          configuration: Release
+          embedded-debug-info: "true"
+          targets: >-
+            ScenarioBuilder
+            divergencesplitter_scenario_editor_tests
+            divergencesplitter_scenario_builder_tests
+            divergencesplitter_scenario_v2_tests
+            divergencesplitter_scenario_workspace_tests
 
       - name: Test
         run: >-
