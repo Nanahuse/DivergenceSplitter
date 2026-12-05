@@ -1,0 +1,245 @@
+"""Route Windows CI work from pull request changes and validate its result."""
+
+from __future__ import annotations
+
+import argparse
+import re
+import subprocess
+import sys
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath
+from typing import Iterable, Sequence
+
+
+_SCENARIO_ONLY_PATTERNS = tuple(
+    re.compile(pattern)
+    for pattern in (
+        r"^\.github/workflows/scenario-builder\.yml$",
+        r"^apps/scenario-builder/frontend/.+",
+        r"^apps/scenario-builder/DISTRIBUTION-NOTICE\.txt$",
+        r"^libs/scenario-editor/.+",
+        r"^tests/scenario-editor/.+",
+        r"^tests/core/scenario_v2_tests\.cpp$",
+        r"^examples/scenario-v2\.yaml$",
+        r"^docs/scenario-builder\.md$",
+    )
+)
+
+_BUILD_INPUT_FILES = {
+    "CMakeLists.txt",
+    "CMakePresets.json",
+    "vcpkg.json",
+    "vcpkg-configuration.json",
+}
+_BUILD_INPUT_SUFFIXES = (
+    ".cmake",
+    ".cmake.in",
+    ".props",
+    ".targets",
+    ".sln",
+    ".vcxproj",
+    ".vcxproj.filters",
+)
+
+_STANDALONE_INSTALL_FILES = {
+    "CMakeLists.txt",
+    "CMakePresets.json",
+    "vcpkg.json",
+    "LICENSE",
+    "apps/scenario-builder/CMakeLists.txt",
+    "apps/scenario-builder/DISTRIBUTION-NOTICE.txt",
+    "tools/collect_licenses.py",
+    "tools/ndi-sdk-lock.json",
+    "tools/third-party-license-lock.json",
+    "tools/verify_windows_zip.py",
+}
+_STANDALONE_INSTALL_PREFIXES = ("cmake/", "licenses/")
+
+
+@dataclass(frozen=True)
+class ChangeClassification:
+    full_ci: bool
+    scenario_only: bool
+    standalone_ci: bool
+
+    def output_pairs(self) -> tuple[tuple[str, str], ...]:
+        return (
+            ("full_ci", _boolean(self.full_ci)),
+            ("scenario_only", _boolean(self.scenario_only)),
+            ("standalone_ci", _boolean(self.standalone_ci)),
+        )
+
+
+def _boolean(value: bool) -> str:
+    return "true" if value else "false"
+
+
+def normalize_path(path: str) -> str:
+    path = path.strip().replace("\\", "/")
+    while path.startswith("./"):
+        path = path[2:]
+    return path
+
+
+def is_build_input(path: str) -> bool:
+    path = normalize_path(path)
+    name = PurePosixPath(path).name
+    return name in _BUILD_INPUT_FILES or name.endswith(_BUILD_INPUT_SUFFIXES)
+
+
+def is_scenario_only_path(path: str) -> bool:
+    path = normalize_path(path)
+    if not path or is_build_input(path):
+        return False
+    return any(pattern.fullmatch(path) for pattern in _SCENARIO_ONLY_PATTERNS)
+
+
+def requires_standalone_verification(path: str) -> bool:
+    path = normalize_path(path)
+    if path in _STANDALONE_INSTALL_FILES:
+        return True
+    if path.startswith(_STANDALONE_INSTALL_PREFIXES):
+        return True
+    return path.startswith("apps/scenario-builder/") and PurePosixPath(path).name == "CMakeLists.txt"
+
+
+def classify_changes(paths: Iterable[str], event_name: str) -> ChangeClassification:
+    changed = tuple(normalize_path(path) for path in paths if normalize_path(path))
+    if event_name != "pull_request" or not changed:
+        return ChangeClassification(full_ci=True, scenario_only=False, standalone_ci=False)
+
+    scenario_only = all(is_scenario_only_path(path) for path in changed)
+    return ChangeClassification(
+        full_ci=not scenario_only,
+        scenario_only=scenario_only,
+        standalone_ci=any(requires_standalone_verification(path) for path in changed),
+    )
+
+
+def changed_paths(base_sha: str, head_sha: str) -> list[str]:
+    result = subprocess.run(
+        [
+            "git",
+            "-c",
+            "core.quotePath=false",
+            "diff",
+            "--name-only",
+            "--no-renames",
+            f"{base_sha}...{head_sha}",
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    return [line for line in result.stdout.splitlines() if line]
+
+
+def windows_check_error(
+    *,
+    changes_result: str,
+    full_ci: str,
+    scenario_only: str,
+    standalone_ci: str,
+    windows_result: str,
+    scenario_result: str,
+) -> str | None:
+    if changes_result != "success":
+        return "Change classification failed."
+    if full_ci not in {"true", "false"} or scenario_only not in {"true", "false"} or standalone_ci not in {"true", "false"}:
+        return "Change classification did not return a valid decision."
+
+    if full_ci == "true":
+        if scenario_only == "true":
+            return "Change classification requested both full and Scenario Builder-only CI."
+        if windows_result != "success":
+            return f"The full Windows build did not succeed: {windows_result or 'missing'}"
+        if standalone_ci == "true" and scenario_result != "success":
+            return f"The standalone Scenario Builder verification did not succeed: {scenario_result or 'missing'}"
+        return None
+
+    if scenario_only == "true":
+        if scenario_result != "success":
+            return f"The Scenario Builder Windows build did not succeed: {scenario_result or 'missing'}"
+        return None
+
+    return "Change classification did not return a valid decision."
+
+
+def _write_output(path: Path, pairs: Sequence[tuple[str, str]]) -> None:
+    with path.open("a", encoding="utf-8") as output:
+        for name, value in pairs:
+            output.write(f"{name}={value}\n")
+
+
+def _classify_command(args: argparse.Namespace) -> int:
+    if args.event_name != "pull_request":
+        paths: list[str] = []
+    elif not args.base_sha or not args.head_sha:
+        raise RuntimeError("Pull request classification requires base and head SHAs")
+    else:
+        paths = changed_paths(args.base_sha, args.head_sha)
+
+    classification = classify_changes(paths, args.event_name)
+    if paths:
+        print("Changed files:")
+        for path in paths:
+            print(f"  {path}")
+    for name, value in classification.output_pairs():
+        print(f"{name}={value}")
+    if args.github_output:
+        _write_output(Path(args.github_output), classification.output_pairs())
+    return 0
+
+
+def _check_windows_command(args: argparse.Namespace) -> int:
+    error = windows_check_error(
+        changes_result=args.changes_result,
+        full_ci=args.full_ci,
+        scenario_only=args.scenario_only,
+        standalone_ci=args.standalone_ci,
+        windows_result=args.windows_result,
+        scenario_result=args.scenario_result,
+    )
+    if error:
+        print(error, file=sys.stderr)
+        return 1
+    if args.full_ci == "true":
+        print("Full Windows CI requirement verified.")
+        if args.standalone_ci == "true":
+            print("Standalone Scenario Builder verification also passed.")
+    else:
+        print("Scenario Builder-only change: verified by the Scenario Builder Windows job.")
+    return 0
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    classify_parser = subparsers.add_parser("classify", help="classify changed paths")
+    classify_parser.add_argument("--event-name", default="")
+    classify_parser.add_argument("--base-sha", default="")
+    classify_parser.add_argument("--head-sha", default="")
+    classify_parser.add_argument("--github-output", type=Path)
+    classify_parser.set_defaults(handle=_classify_command)
+
+    check_parser = subparsers.add_parser("check-windows", help="validate required Windows jobs")
+    check_parser.add_argument("--changes-result", default="")
+    check_parser.add_argument("--full-ci", default="")
+    check_parser.add_argument("--scenario-only", default="")
+    check_parser.add_argument("--standalone-ci", default="")
+    check_parser.add_argument("--windows-result", default="")
+    check_parser.add_argument("--scenario-result", default="")
+    check_parser.set_defaults(handle=_check_windows_command)
+
+    args = parser.parse_args(argv)
+    try:
+        return args.handle(args)
+    except (OSError, RuntimeError, subprocess.CalledProcessError) as error:
+        print(str(error), file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
