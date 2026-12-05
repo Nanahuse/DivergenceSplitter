@@ -100,6 +100,44 @@ TEST_F(ProfilePreviewDisplayTest, UploadsNewRevisionsImmediatelyAndOnce) {
     EXPECT_TRUE(display.texture().valid());
 }
 
+TEST_F(ProfilePreviewDisplayTest, RetriesFailedUploadBeforeSuppressingRevision) {
+    int upload_count = 0;
+    bool fail_upload = true;
+    ProfilePreviewDisplay display(
+        [&upload_count, &fail_upload](
+            ImageTexture& texture,
+            ID3D11Device* device,
+            ID3D11DeviceContext* context,
+            const cv::Mat& image
+        ) {
+            ++upload_count;
+            if (fail_upload) {
+                return false;
+            }
+            return texture.update(device, context, image);
+        }
+    );
+    ProfilePreviewSnapshot snapshot;
+    snapshot.revision = 1;
+    snapshot.image = cv::Mat(8, 16, CV_8UC3, cv::Scalar::all(10));
+
+    display.update(snapshot, device.Get(), context.Get());
+    EXPECT_EQ(upload_count, 1);
+    EXPECT_FALSE(display.texture().valid());
+    EXPECT_EQ(display.upload_status(), "Could not upload the preview image.");
+
+    fail_upload = false;
+    display.update(snapshot, device.Get(), context.Get());
+    EXPECT_EQ(upload_count, 2);
+    EXPECT_TRUE(display.texture().valid());
+    EXPECT_TRUE(display.upload_status().empty());
+
+    display.update(snapshot, device.Get(), context.Get());
+    EXPECT_EQ(upload_count, 2);
+    EXPECT_TRUE(display.texture().valid());
+    EXPECT_TRUE(display.upload_status().empty());
+}
+
 TEST_F(ProfilePreviewDisplayTest, EmptySnapshotClearsTextureAndAllowsImmediateUpload) {
     int upload_count = 0;
     ProfilePreviewDisplay display(

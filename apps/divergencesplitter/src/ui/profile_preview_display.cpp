@@ -41,11 +41,11 @@ void ProfilePreviewDisplay::update(
     if (uploaded_revision_ && *uploaded_revision_ == snapshot.revision) {
         return;
     }
-    uploaded_revision_ = snapshot.revision;
     if (!uploader_(texture_, device, context, snapshot.image)) {
         upload_status_ = "Could not upload the preview image.";
         return;
     }
+    uploaded_revision_ = snapshot.revision;
     upload_status_.clear();
 }
 
