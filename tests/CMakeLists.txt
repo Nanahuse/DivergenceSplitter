@@ -102,6 +102,8 @@ if(WIN32)
 endif()
 gtest_discover_tests(divergencesplitter_scenario_builder_tests)
 
+add_dependencies(divergencesplitter_scenario_editor_tests divergencesplitter_scenario_builder_tests)
+
 add_executable(divergencesplitter_ndi_loopback_tests integration/ndi_loopback_tests.cpp)
 target_include_directories(divergencesplitter_ndi_loopback_tests SYSTEM PRIVATE
     "${PROJECT_SOURCE_DIR}/third_party/ndi/include")
