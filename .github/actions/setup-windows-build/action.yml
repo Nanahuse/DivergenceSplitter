@@ -84,4 +84,4 @@ runs:
       uses: actions/cache@v6
       with:
         path: ${{ inputs.build-dir }}/_deps/webview2
-        key: webview2-sdk-1.0.2903.40-${{ runner.os }}-${{ runner.arch }}
+        key: webview2-sdk-1.0.2903.40-${{ runner.os }}-${{ runner.arch }}-${{ inputs.build-dir }}
