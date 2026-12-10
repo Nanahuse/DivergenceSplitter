@@ -6,10 +6,13 @@
 #include <Processing.NDI.DynamicLoad.h>
 
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
+#include "ndi_sdk_testing.hpp"
 #include "divergencesplitter/text.hpp"
 
 namespace divergencesplitter {
@@ -147,50 +150,60 @@ NdiRuntimeStatus detect_runtime_status() {
     };
 }
 
+struct SdkLifetime {
+    const NDIlib_v5* functions{};
+    std::shared_ptr<void> library;
+    bool initialized{};
+
+    ~SdkLifetime() {
+        if (initialized) functions->destroy();
+    }
+};
+
+struct ReceiverToken {
+    std::shared_ptr<SdkLifetime> lifetime;
+    NDIlib_recv_instance_t handle{};
+
+    ~ReceiverToken() { lifetime->functions->recv_destroy(handle); }
+};
+
 class SdkApi final : public NdiApi {
 public:
-    explicit SdkApi(LoadedRuntime runtime)
-        : module_(runtime.module), functions_(runtime.functions) {}
-    ~SdkApi() override {
-        if (module_ != nullptr) {
-            if (initialized_) {
-                functions_->destroy();
-            }
-            FreeLibrary(module_);
-        }
-    }
+    SdkApi(const NDIlib_v5* functions, std::shared_ptr<void> library)
+        : lifetime_(std::make_shared<SdkLifetime>(
+              SdkLifetime{functions, std::move(library)}
+          )) {}
+    ~SdkApi() override { destroy(); }
     bool initialize() override {
-        if (!functions_->initialize()) {
+        if (!lifetime_ || lifetime_->initialized || !lifetime_->functions->initialize()) {
             return false;
         }
-        initialized_ = true;
+        lifetime_->initialized = true;
         return true;
     }
     void destroy() noexcept override {
-        if (initialized_) {
-            functions_->destroy();
-            initialized_ = false;
-        }
-        if (module_ != nullptr) {
-            FreeLibrary(module_);
-            module_ = nullptr;
-        }
+        // Receiver tokens retain the SDK and DLL until their frames and
+        // instances have been released.
+        lifetime_.reset();
     }
-    std::string version() const override { return functions_->version(); }
+    std::string version() const override { return lifetime_->functions->version(); }
     Handle create_finder() override {
         NDIlib_find_create_t settings;
         settings.show_local_sources = true;
-        return functions_->find_create_v2(&settings);
+        return lifetime_->functions->find_create_v2(&settings);
     }
     void destroy_finder(Handle finder) noexcept override {
-        functions_->find_destroy(static_cast<NDIlib_find_instance_t>(finder));
+        lifetime_->functions->find_destroy(static_cast<NDIlib_find_instance_t>(finder));
     }
     void wait_for_sources(Handle finder, std::uint32_t timeout_ms) override {
-        functions_->find_wait_for_sources(static_cast<NDIlib_find_instance_t>(finder), timeout_ms);
+        lifetime_->functions->find_wait_for_sources(
+            static_cast<NDIlib_find_instance_t>(finder),
+            timeout_ms
+        );
     }
     std::vector<std::string> sources(Handle finder) override {
         std::uint32_t count{};
-        const auto* values = functions_->find_get_current_sources(
+        const auto* values = lifetime_->functions->find_get_current_sources(
             static_cast<NDIlib_find_instance_t>(finder),
             &count
         );
@@ -210,24 +223,25 @@ public:
         settings.source_to_connect_to.p_ndi_name = name.c_str();
         settings.source_to_connect_to.p_url_address = nullptr;
         settings.p_ndi_recv_name = "DivergenceSplitter";
-        return Receiver{
-            functions_->recv_create_v3(&settings),
-            [functions = functions_](void* value) {
-                functions->recv_destroy(static_cast<NDIlib_recv_instance_t>(value));
-            }
-        };
+        auto* handle = lifetime_->functions->recv_create_v3(&settings);
+        if (handle == nullptr) return {};
+        return Receiver{new ReceiverToken{lifetime_, handle}};
     }
     NdiCapturedFrame capture(Receiver receiver, std::uint32_t timeout_ms) override {
+        if (!receiver) return {};
         struct Buffers {
             NDIlib_video_frame_v2_t video{};
             NDIlib_audio_frame_v2_t audio{};
             NDIlib_metadata_frame_t metadata{};
             NDIlib_frame_type_e type{NDIlib_frame_type_none};
             std::shared_ptr<void> receiver;
+
+            explicit Buffers(Receiver value) : receiver(std::move(value)) {}
         };
-        const auto* api = functions_;
-        auto buffers = std::shared_ptr<Buffers>(new Buffers, [api](Buffers* frame) {
-            const auto recv = static_cast<NDIlib_recv_instance_t>(frame->receiver.get());
+        const auto deleter = [](Buffers* frame) {
+            const auto* token = static_cast<const ReceiverToken*>(frame->receiver.get());
+            const auto* api = token->lifetime->functions;
+            const auto recv = token->handle;
             switch (frame->type) {
                 case NDIlib_frame_type_video: api->recv_free_video_v2(recv, &frame->video); break;
                 case NDIlib_frame_type_audio: api->recv_free_audio_v2(recv, &frame->audio); break;
@@ -235,11 +249,11 @@ public:
                 default: break;
             }
             delete frame;
-        });
-        const auto recv = static_cast<NDIlib_recv_instance_t>(receiver.get());
-        buffers->receiver = std::move(receiver);
-        buffers->type = api->recv_capture_v2(
-            recv,
+        };
+        auto buffers = std::shared_ptr<Buffers>(new Buffers{std::move(receiver)}, deleter);
+        const auto* token = static_cast<const ReceiverToken*>(buffers->receiver.get());
+        buffers->type = token->lifetime->functions->recv_capture_v2(
+            token->handle,
             &buffers->video,
             &buffers->audio,
             &buffers->metadata,
@@ -271,12 +285,17 @@ public:
     }
 
 private:
-    HMODULE module_{};
-    const NDIlib_v5* functions_{};
-    bool initialized_{};
+    std::shared_ptr<SdkLifetime> lifetime_;
 };
 
 }  // namespace
+
+std::shared_ptr<NdiApi> detail::make_ndi_sdk_api_for_testing(
+    const NDIlib_v5* functions,
+    std::shared_ptr<void> library
+) {
+    return std::make_shared<SdkApi>(functions, std::move(library));
+}
 
 const NdiRuntimeStatus& ndi_runtime_status() noexcept {
     static const NdiRuntimeStatus status = [] {
@@ -305,7 +324,12 @@ std::shared_ptr<NdiApi> make_ndi_sdk_api() {
             false
         );
     }
-    return std::make_shared<SdkApi>(std::move(*attempt.runtime));
+    LoadedRuntime runtime = std::move(*attempt.runtime);
+    std::shared_ptr<void> library{
+        runtime.module,
+        [](void* module) { FreeLibrary(static_cast<HMODULE>(module)); }
+    };
+    return std::make_shared<SdkApi>(runtime.functions, std::move(library));
 }
 
 }  // namespace divergencesplitter

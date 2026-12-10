@@ -23,6 +23,15 @@ add_executable(divergencesplitter_tests
     support/test_support.cpp
 )
 target_compile_features(divergencesplitter_tests PRIVATE cxx_std_23)
+target_include_directories(divergencesplitter_tests PRIVATE
+    "${PROJECT_SOURCE_DIR}/libs/capture/src"
+)
+target_include_directories(divergencesplitter_tests SYSTEM PRIVATE
+    "${PROJECT_SOURCE_DIR}/third_party/ndi/include"
+)
+if(WIN32)
+    target_compile_definitions(divergencesplitter_tests PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+endif()
 target_link_libraries(divergencesplitter_tests
     PRIVATE
         divergencesplitter::runtime
