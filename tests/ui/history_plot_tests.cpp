@@ -555,6 +555,53 @@ TEST(HistoryPlot, DenseChartSubmitsValidDrawCommands) {
     }
 }
 
+TEST(HistoryPlot, CachedSharedChartSplitsPastSixteenBitIndexRange) {
+    PlotFixture fixture;
+    ImGui::GetIO().BackendFlags |= ImGuiBackendFlags_RendererHasVtxOffset;
+    SharedHistoryChart chart;
+    SharedPlotRenderCache cache;
+    chart.seconds = 30;
+    auto& line = chart.series.emplace_back();
+    line.path = "dense";
+    line.current = true;
+    line.last_observation = 59;
+    auto& points = line.segments.emplace_back();
+    constexpr int sample_count = 70'000;
+    points.reserve(sample_count);
+    for (int i = 0; i < sample_count; ++i)
+        points.push_back({{30'000'000'000LL + static_cast<long long>(i) * 400'000LL},
+            i % 2 == 0 ? 0.2f : 0.8f});
+
+    for (int frame = 0; frame < 2; ++frame) {
+        fixture.begin();
+        draw_shared_chart("shared", chart, 60, 30, {300, 120},
+            theme::chart_colors(theme::Mode::dark), 1, &cache);
+        fixture.end();
+        const auto* data = ImGui::GetDrawData();
+        ASSERT_NE(data, nullptr);
+        ASSERT_GT(data->TotalVtxCount, 65'535);
+        ASSERT_GT(data->TotalIdxCount, 65'535);
+        int nonempty_commands = 0;
+        for (int i = 0; i < data->CmdListsCount; ++i) {
+            const auto& draw = *data->CmdLists[i];
+            for (const auto& command : draw.CmdBuffer) {
+                if (command.ElemCount == 0) continue;
+                ++nonempty_commands;
+                const auto index_count = static_cast<unsigned int>(draw.IdxBuffer.Size);
+                ASSERT_LE(command.IdxOffset, index_count);
+                ASSERT_LE(command.ElemCount, index_count - command.IdxOffset);
+                const auto vertex_count = static_cast<unsigned int>(draw.VtxBuffer.Size);
+                for (unsigned int index = 0; index < command.ElemCount; ++index) {
+                    const auto vertex = static_cast<std::uint64_t>(command.VtxOffset) +
+                        draw.IdxBuffer[command.IdxOffset + index];
+                    ASSERT_LT(vertex, static_cast<std::uint64_t>(vertex_count));
+                }
+            }
+        }
+        EXPECT_GE(nonempty_commands, 2);
+    }
+}
+
 TEST(HistoryPlot, SharedGraphClickSelectsAVisibleHistoricalTrace) {
     using namespace std::chrono_literals;
     PlotFixture fixture;

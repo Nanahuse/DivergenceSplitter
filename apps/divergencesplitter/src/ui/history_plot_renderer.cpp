@@ -6,6 +6,7 @@
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <limits>
 
 namespace divergencesplitter::ui {
 namespace {
@@ -95,6 +96,7 @@ struct SharedTraceMesh {
     ImVector<ImDrawVert> vertices;
     ImVector<ImDrawIdx> indices;
     ImVector<ImDrawCmd> commands;
+    ImVector<int> command_vertex_counts;
     const SharedHistoryChart* chart{};
     const ImDrawListSharedData* shared{};
     bool valid{};
@@ -118,46 +120,118 @@ struct SharedPlotRenderCache::State {
 };
 
 namespace {
-void capture_trace_mesh(SharedTraceMesh& mesh, const ImDrawList& draw,
+bool range_within(std::uint64_t offset, std::uint64_t count, int size) {
+    if (size < 0) return false;
+    const auto extent = static_cast<std::uint64_t>(size);
+    return offset <= extent && count <= extent - offset;
+}
+
+bool capture_trace_mesh(SharedTraceMesh& mesh, const ImDrawList& draw,
     int first_vertex, int first_index, int first_command) {
+    mesh.vertices.resize(0);
+    mesh.indices.resize(0);
+    mesh.commands.resize(0);
+    mesh.command_vertex_counts.resize(0);
+    mesh.valid = false;
+    if (first_vertex < 0 || first_index < 0 || first_command < 0 ||
+        first_vertex > draw.VtxBuffer.Size || first_index > draw.IdxBuffer.Size ||
+        first_command > draw.CmdBuffer.Size)
+        return false;
+
     const auto vertices = draw.VtxBuffer.Size - first_vertex;
     const auto indices = draw.IdxBuffer.Size - first_index;
     mesh.vertices.resize(vertices);
     mesh.indices.resize(indices);
-    mesh.commands.resize(0);
-    if (indices == 0) return;
+    if (indices == 0) return true;
 
-    std::memcpy(mesh.vertices.Data, draw.VtxBuffer.Data + first_vertex, vertices * sizeof(ImDrawVert));
+    if (vertices > 0)
+        std::memcpy(mesh.vertices.Data, draw.VtxBuffer.Data + first_vertex, vertices * sizeof(ImDrawVert));
     std::memcpy(mesh.indices.Data, draw.IdxBuffer.Data + first_index, indices * sizeof(ImDrawIdx));
     for (int i = first_command; i < draw.CmdBuffer.Size; ++i) {
         const auto& source = draw.CmdBuffer[i];
-        const auto start = std::max<unsigned int>(first_index, source.IdxOffset);
-        const auto end = source.IdxOffset + source.ElemCount;
+        if (!range_within(source.IdxOffset, source.ElemCount, draw.IdxBuffer.Size) ||
+            source.VtxOffset > static_cast<unsigned int>(draw.VtxBuffer.Size) ||
+            source.UserCallback != nullptr)
+            return false;
+
+        const auto start = std::max<std::uint64_t>(first_index, source.IdxOffset);
+        const auto end = static_cast<std::uint64_t>(source.IdxOffset) + source.ElemCount;
         if (start >= end) continue;
+
+        auto minimum = std::numeric_limits<std::uint64_t>::max();
+        auto maximum = std::uint64_t{};
+        for (auto j = start; j < end; ++j) {
+            const auto index = static_cast<int>(j - first_index);
+            const auto vertex = static_cast<std::uint64_t>(source.VtxOffset) + mesh.indices[index];
+            if (vertex < static_cast<std::uint64_t>(first_vertex) ||
+                vertex >= static_cast<std::uint64_t>(draw.VtxBuffer.Size))
+                return false;
+            minimum = std::min(minimum, vertex);
+            maximum = std::max(maximum, vertex);
+        }
+
+        const auto vertex_count = maximum - minimum + 1;
+        if (vertex_count > static_cast<std::uint64_t>(std::numeric_limits<int>::max()) ||
+            vertex_count > static_cast<std::uint64_t>(std::numeric_limits<ImDrawIdx>::max()) + 1)
+            return false;
+
         ImDrawCmd command;
-        command.IdxOffset = start - first_index;
-        command.ElemCount = end - start;
-        if (source.VtxOffset >= static_cast<unsigned int>(first_vertex)) {
-            command.VtxOffset = source.VtxOffset - first_vertex;
-        } else {
-            // The first batch can share an existing window draw command.
-            const auto prefix = first_vertex - source.VtxOffset;
-            for (unsigned int j = command.IdxOffset; j < command.IdxOffset + command.ElemCount; ++j)
-                mesh.indices[j] = static_cast<ImDrawIdx>(mesh.indices[j] - prefix);
+        command.IdxOffset = static_cast<unsigned int>(start - first_index);
+        command.ElemCount = static_cast<unsigned int>(end - start);
+        command.VtxOffset = static_cast<unsigned int>(minimum - first_vertex);
+        for (auto j = start; j < end; ++j) {
+            const auto source_index = static_cast<int>(j - first_index);
+            const auto vertex = static_cast<std::uint64_t>(source.VtxOffset) + mesh.indices[source_index];
+            mesh.indices[source_index] = static_cast<ImDrawIdx>(vertex - minimum);
         }
         mesh.commands.push_back(command);
+        mesh.command_vertex_counts.push_back(static_cast<int>(vertex_count));
     }
+    if (mesh.commands.Size == 0) return false;
+    return true;
 }
 
-void append_trace_mesh(ImDrawList& draw, const SharedTraceMesh& mesh, float x, float y) {
+bool append_trace_mesh(ImDrawList& draw, const SharedTraceMesh& mesh, float x, float y) {
     // The source commands share a texture and clip rect. Each splits the mesh
     // at an ImDrawIdx boundary, so PrimReserve can rebase it in the live list.
+    if (mesh.commands.Size != mesh.command_vertex_counts.Size) return false;
+    const auto index_limit = static_cast<std::uint64_t>(std::numeric_limits<ImDrawIdx>::max());
+    const auto split_allowed = sizeof(ImDrawIdx) != 2 || (draw.Flags & ImDrawListFlags_AllowVtxOffset) != 0;
+    auto base = static_cast<std::uint64_t>(draw._VtxCurrentIdx);
+    auto vertex_total = static_cast<std::uint64_t>(draw.VtxBuffer.Size);
+    auto index_total = static_cast<std::uint64_t>(draw.IdxBuffer.Size);
+
     for (int i = 0; i < mesh.commands.Size; ++i) {
         const auto& command = mesh.commands[i];
         if (command.ElemCount == 0) continue;
-        const auto end = i + 1 < mesh.commands.Size ? mesh.commands[i + 1].VtxOffset : mesh.vertices.Size;
-        const auto count = static_cast<int>(end - command.VtxOffset);
-        draw.PrimReserve(command.ElemCount, count);
+        const auto count = mesh.command_vertex_counts[i];
+        if (count <= 0 || command.ElemCount > static_cast<unsigned int>(std::numeric_limits<int>::max()) ||
+            command.VtxOffset > static_cast<unsigned int>(mesh.vertices.Size) ||
+            !range_within(command.VtxOffset, count, mesh.vertices.Size) ||
+            !range_within(command.IdxOffset, command.ElemCount, mesh.indices.Size))
+            return false;
+
+        const auto indices = mesh.indices.Data + command.IdxOffset;
+        for (unsigned int j = 0; j < command.ElemCount; ++j)
+            if (static_cast<std::uint64_t>(indices[j]) >= static_cast<std::uint64_t>(count)) return false;
+
+        if (static_cast<std::uint64_t>(count) > index_limit + 1) return false;
+        if (!split_allowed && base + static_cast<std::uint64_t>(count) > index_limit + 1) return false;
+        if (split_allowed && base + static_cast<std::uint64_t>(count) >= index_limit + 1) base = 0;
+        if (base + static_cast<std::uint64_t>(count - 1) > index_limit) return false;
+        base += static_cast<std::uint64_t>(count);
+        vertex_total += static_cast<std::uint64_t>(count);
+        index_total += command.ElemCount;
+        if (vertex_total > static_cast<std::uint64_t>(std::numeric_limits<int>::max()) ||
+            index_total > static_cast<std::uint64_t>(std::numeric_limits<int>::max()))
+            return false;
+    }
+
+    for (int i = 0; i < mesh.commands.Size; ++i) {
+        const auto& command = mesh.commands[i];
+        if (command.ElemCount == 0) continue;
+        const auto count = mesh.command_vertex_counts[i];
+        draw.PrimReserve(static_cast<int>(command.ElemCount), count);
         const auto* source = mesh.vertices.Data + command.VtxOffset;
         for (int j = 0; j < count; ++j) {
             auto vertex = source[j];
@@ -170,13 +244,16 @@ void append_trace_mesh(ImDrawList& draw, const SharedTraceMesh& mesh, float x, f
         if (base == 0) {
             std::memcpy(draw._IdxWritePtr, indices, command.ElemCount * sizeof(ImDrawIdx));
         } else {
-            for (unsigned int j = 0; j < command.ElemCount; ++j)
-                draw._IdxWritePtr[j] = static_cast<ImDrawIdx>(base + indices[j]);
+            for (unsigned int j = 0; j < command.ElemCount; ++j) {
+                const auto index = static_cast<std::uint64_t>(base) + indices[j];
+                draw._IdxWritePtr[j] = static_cast<ImDrawIdx>(index);
+            }
         }
         draw._VtxWritePtr += count;
         draw._VtxCurrentIdx += count;
         draw._IdxWritePtr += command.ElemCount;
     }
+    return true;
 }
 
 void draw_shared_traces(ImDrawList& draw, const SharedHistoryChart& chart, double now,
@@ -239,13 +316,14 @@ void draw_shared_traces(ImDrawList& draw, const SharedHistoryChart& chart, doubl
                 else draw.AddPolyline(points.data(), static_cast<int>(points.size()), ink, ImDrawFlags_None, stroke);
             }
         }
-        capture_trace_mesh(mesh, draw, first_vertex, first_index, first_command);
-        mesh.valid = true;
+        mesh.valid = capture_trace_mesh(mesh, draw, first_vertex, first_index, first_command);
         return;
     }
     const auto& mesh = *cached_mesh;
-    append_trace_mesh(draw, mesh, right - mesh.right + static_cast<float>((mesh.anchor - now) * pixels_per_second),
-        bottom - mesh.bottom);
+    if (!append_trace_mesh(draw, mesh,
+            right - mesh.right + static_cast<float>((mesh.anchor - now) * pixels_per_second),
+            bottom - mesh.bottom))
+        cached_mesh->valid = false;
 }
 } // namespace
 
