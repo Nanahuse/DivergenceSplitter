@@ -200,7 +200,7 @@ public:
         }
         return result;
     }
-    Handle create_receiver(const std::string& name) override {
+    Receiver create_receiver(const std::string& name) override {
         NDIlib_recv_create_v3_t settings;
         // Explicit 8-bit format and deinterlacing avoid fastest-mode single
         // fields / high-bit-depth formats that the image pipeline cannot use.
@@ -210,21 +210,24 @@ public:
         settings.source_to_connect_to.p_ndi_name = name.c_str();
         settings.source_to_connect_to.p_url_address = nullptr;
         settings.p_ndi_recv_name = "DivergenceSplitter";
-        return functions_->recv_create_v3(&settings);
+        return Receiver{
+            functions_->recv_create_v3(&settings),
+            [functions = functions_](void* value) {
+                functions->recv_destroy(static_cast<NDIlib_recv_instance_t>(value));
+            }
+        };
     }
-    void destroy_receiver(Handle receiver) noexcept override {
-        functions_->recv_destroy(static_cast<NDIlib_recv_instance_t>(receiver));
-    }
-    NdiCapturedFrame capture(Handle receiver, std::uint32_t timeout_ms) override {
+    NdiCapturedFrame capture(Receiver receiver, std::uint32_t timeout_ms) override {
         struct Buffers {
             NDIlib_video_frame_v2_t video{};
             NDIlib_audio_frame_v2_t audio{};
             NDIlib_metadata_frame_t metadata{};
             NDIlib_frame_type_e type{NDIlib_frame_type_none};
+            std::shared_ptr<void> receiver;
         };
-        const auto recv = static_cast<NDIlib_recv_instance_t>(receiver);
         const auto* api = functions_;
-        auto buffers = std::shared_ptr<Buffers>(new Buffers, [api, recv](Buffers* frame) {
+        auto buffers = std::shared_ptr<Buffers>(new Buffers, [api](Buffers* frame) {
+            const auto recv = static_cast<NDIlib_recv_instance_t>(frame->receiver.get());
             switch (frame->type) {
                 case NDIlib_frame_type_video: api->recv_free_video_v2(recv, &frame->video); break;
                 case NDIlib_frame_type_audio: api->recv_free_audio_v2(recv, &frame->audio); break;
@@ -233,6 +236,8 @@ public:
             }
             delete frame;
         });
+        const auto recv = static_cast<NDIlib_recv_instance_t>(receiver.get());
+        buffers->receiver = std::move(receiver);
         buffers->type = api->recv_capture_v2(
             recv,
             &buffers->video,

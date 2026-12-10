@@ -33,14 +33,23 @@ struct FakeApi final : NdiApi {
         if (fail_sources) throw std::runtime_error("discovery failed");
         return names;
     }
-    Handle create_receiver(const std::string& name) override {
-        ++receivers; selected = name; return receiver_ok ? this : nullptr;
+    Receiver create_receiver(const std::string& name) override {
+        ++receivers;
+        selected = name;
+        if (!receiver_ok) return {};
+        return Receiver{this, [this](void*) { ++freed_receivers; }};
     }
-    void destroy_receiver(Handle) noexcept override { ++freed_receivers; }
-    NdiCapturedFrame capture(Handle, std::uint32_t timeout) override {
+    NdiCapturedFrame capture(Receiver receiver, std::uint32_t timeout) override {
         last_timeout = timeout;
+        struct Lease {
+            std::shared_ptr<void> receiver;
+        };
+        auto lease = std::shared_ptr<void>(new Lease{std::move(receiver)}, [this](void* value) {
+            ++freed_frames;
+            delete static_cast<Lease*>(value);
+        });
         return {next_type, {2, 1, 8, next_format, pixels.data()},
-            std::shared_ptr<void>(this, [this](void*) { ++freed_frames; })};
+            std::move(lease)};
     }
 };
 }
@@ -108,6 +117,18 @@ TEST(Ndi, ReceiverCreationFailureAndIdempotentClose) {
     source.close();
     source.close();
     EXPECT_EQ(api->receivers, 2);
+    EXPECT_EQ(api->freed_receivers, 1);
+}
+
+TEST(Ndi, FrameLeaseKeepsReceiverAliveAfterHandleIsReleased) {
+    auto api = std::make_shared<FakeApi>();
+    api->next_type = NdiFrameType::video;
+    auto receiver = api->create_receiver("sender");
+    auto frame = api->capture(receiver, 50);
+    receiver.reset();
+    EXPECT_EQ(api->freed_receivers, 0);
+    frame.lease.reset();
+    EXPECT_EQ(api->freed_frames, 1);
     EXPECT_EQ(api->freed_receivers, 1);
 }
 
