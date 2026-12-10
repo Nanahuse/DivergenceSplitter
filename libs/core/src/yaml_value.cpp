@@ -7,6 +7,7 @@
 #include <string>
 #include <string_view>
 
+#include "divergencesplitter/scenario/limits.hpp"
 #include "scenario_yaml.hpp"
 
 namespace divergencesplitter::scenario {
@@ -36,9 +37,19 @@ ryml::NodeRef append_key(ryml::NodeRef parent, const std::string& key) {
     return child;
 }
 
-}  // namespace
+void check_budget(TraversalBudget& budget, std::size_t depth, std::string_view subject) {
+    const auto status = budget.consume(depth);
+    if (status != TraversalBudget::Status::within_limits) {
+        value_error(limit_message(status, subject));
+    }
+}
 
-Value value_from_yaml(ryml::ConstNodeRef node) {
+Value value_from_yaml_impl(
+    ryml::ConstNodeRef node,
+    TraversalBudget& budget,
+    std::size_t depth
+) {
+    check_budget(budget, depth, "YAML value");
     if (node.is_val_ref()) {
         value_error("YAML aliases must be resolved before scenario v2 conversion");
     }
@@ -65,7 +76,7 @@ Value value_from_yaml(ryml::ConstNodeRef node) {
         for (const auto entry : node.children()) {
             result.set(
                 scenario_yaml::copy_scalar(entry.key()),
-                value_from_yaml(entry)
+                value_from_yaml_impl(entry, budget, depth + 1)
             );
         }
         return result;
@@ -73,7 +84,7 @@ Value value_from_yaml(ryml::ConstNodeRef node) {
     if (node.is_seq()) {
         Value result = Value::make_sequence();
         for (const auto item : node.children()) {
-            result.sequence.push_back(value_from_yaml(item));
+            result.sequence.push_back(value_from_yaml_impl(item, budget, depth + 1));
         }
         return result;
     }
@@ -88,7 +99,13 @@ Value value_from_yaml(ryml::ConstNodeRef node) {
     return result;
 }
 
-void write_yaml_value(ryml::NodeRef node, const Value& value) {
+void write_yaml_value_impl(
+    ryml::NodeRef node,
+    const Value& value,
+    TraversalBudget& budget,
+    std::size_t depth
+) {
+    check_budget(budget, depth, "YAML value");
     switch (value.kind) {
     case ValueKind::null_value:
         node.set_val("null");
@@ -116,16 +133,28 @@ void write_yaml_value(ryml::NodeRef node, const Value& value) {
     case ValueKind::sequence:
         node.set_seq();
         for (const auto& item : value.sequence) {
-            write_yaml_value(node.append_child(), item);
+            write_yaml_value_impl(node.append_child(), item, budget, depth + 1);
         }
         break;
     case ValueKind::mapping:
         node.set_map();
         for (const auto& [key, item] : value.mapping) {
-            write_yaml_value(append_key(node, key), item);
+            write_yaml_value_impl(append_key(node, key), item, budget, depth + 1);
         }
         break;
     }
+}
+
+}  // namespace
+
+Value value_from_yaml(ryml::ConstNodeRef node) {
+    TraversalBudget budget;
+    return value_from_yaml_impl(node, budget, 0);
+}
+
+void write_yaml_value(ryml::NodeRef node, const Value& value) {
+    TraversalBudget budget;
+    write_yaml_value_impl(node, value, budget, 0);
 }
 
 }  // namespace divergencesplitter::scenario

@@ -12,6 +12,8 @@
 #include <utility>
 #include <vector>
 
+#include "divergencesplitter/scenario/limits.hpp"
+#include "divergencesplitter/scenario/yaml_limits.hpp"
 #include "divergencesplitter/scenario/yaml_value.hpp"
 
 namespace divergencesplitter::scenario_editor {
@@ -45,36 +47,74 @@ ryml::Callbacks yaml_callbacks() {
 }
 
 void validate_and_resolve_yaml(ryml::Tree& tree, ConstNodeRef root) {
+    enum class AliasBinding {
+        key,
+        value,
+    };
     std::map<std::string, ConstNodeRef> anchors;
-    const auto target_for = [&](ConstNodeRef node, ryml::csubstr name) {
+    std::map<std::pair<ryml::id_type, AliasBinding>, ConstNodeRef> alias_targets;
+    scenario::TraversalBudget budget;
+    const auto target_for = [&](ConstNodeRef alias, ryml::csubstr name,
+                                AliasBinding binding) {
+        const auto key = std::make_pair(alias.id(), binding);
+        const auto bound = alias_targets.find(key);
+        if (bound != alias_targets.end()) {
+            return bound->second;
+        }
         const auto found = anchors.find(copy_scalar(name));
         if (found == anchors.end()) {
             yaml_error("anchor not found: " + copy_scalar(name));
         }
         const auto value = found->second;
         if (!value.invalid()
-            && (value.id() == node.id()
-                || node.tree()->is_ancestor(node.id(), value.id()))) {
+            && (value.id() == alias.id()
+                || alias.tree()->is_ancestor(alias.id(), value.id()))) {
             yaml_error("cyclic alias: " + copy_scalar(name));
         }
+        alias_targets.emplace(key, value);
         return value;
     };
+    const auto value_target_for = [&](ConstNodeRef alias, ryml::csubstr name) {
+        return target_for(alias, name, AliasBinding::value);
+    };
 
-    const auto visit = [&](auto&& self, ConstNodeRef node) -> void {
+    const auto visit = [&](auto&& self, ConstNodeRef node, std::size_t depth) -> void {
+        const auto status = budget.consume(depth);
+        if (status != scenario::TraversalBudget::Status::within_limits) {
+            throw ScenarioEditorError(scenario::limit_message(status, "scenario YAML"));
+        }
         if (node.is_key_ref()) {
-            const auto value = target_for(node, node.key_ref());
+            const auto value = target_for(node, node.key_ref(), AliasBinding::key);
             if (!value.invalid() && value.is_container()) {
                 yaml_error("mapping keys must be strings");
             }
         }
         if (node.is_val_ref()) {
-            const auto value = target_for(node, node.val_ref());
+            const auto value = target_for(node, node.val_ref(), AliasBinding::value);
             const auto parent = node.parent();
             const bool merge = (node.has_key() && node.key() == "<<")
                 || (!parent.invalid() && parent.is_seq() && parent.has_key()
                     && parent.key() == "<<");
             if (merge && (value.invalid() || !value.is_map())) {
                 yaml_error("merge aliases must refer to mappings");
+            }
+            const auto expansion_status = scenario::account_yaml_alias_expansion(
+                node,
+                depth,
+                budget,
+                value_target_for
+            );
+            if (expansion_status == scenario::YamlExpansionStatus::cyclic_alias) {
+                yaml_error("cyclic alias: " + copy_scalar(node.val_ref()));
+            }
+            if (expansion_status != scenario::YamlExpansionStatus::within_limits) {
+                const auto status = expansion_status == scenario::YamlExpansionStatus::depth_exceeded
+                    ? scenario::TraversalBudget::Status::depth_exceeded
+                    : scenario::TraversalBudget::Status::node_budget_exceeded;
+                throw ScenarioEditorError(scenario::limit_message(
+                    status,
+                    "scenario YAML after alias expansion"
+                ));
             }
         }
         if (node.has_key_anchor()) {
@@ -105,11 +145,23 @@ void validate_and_resolve_yaml(ryml::Tree& tree, ConstNodeRef root) {
                     yaml_error("duplicate scenario field: " + key);
                 }
             }
-            self(self, item);
+            self(self, item, depth + 1);
         }
     };
-    visit(visit, root);
+    visit(visit, root, 0);
     tree.resolve();
+
+    scenario::TraversalBudget resolved_budget;
+    const auto validate_resolved = [&](auto&& self, ConstNodeRef node, std::size_t depth) -> void {
+        const auto status = resolved_budget.consume(depth);
+        if (status != scenario::TraversalBudget::Status::within_limits) {
+            throw ScenarioEditorError(scenario::limit_message(status, "resolved scenario YAML"));
+        }
+        for (const auto child : node.children()) {
+            self(self, child, depth + 1);
+        }
+    };
+    validate_resolved(validate_resolved, root, 0);
 }
 
 std::string scalar_field(const Value& value, std::string_view key, const std::string& path) {
@@ -248,7 +300,7 @@ ScenarioDocument import_scenario_yaml(std::string_view source, std::string sourc
         }
         root = root.first_child();
         while (!root.next_sibling().invalid()) {
-            tree.remove(root.next_sibling().id());
+            scenario::remove_yaml_subtree_iteratively(tree, root.next_sibling().id());
         }
     }
     if (root.invalid() || !root.is_map()) {
@@ -256,15 +308,21 @@ ScenarioDocument import_scenario_yaml(std::string_view source, std::string sourc
     }
     validate_and_resolve_yaml(tree, root);
 
-    const Value value = scenario::value_from_yaml(root);
-    if (value.find("schema_version") == nullptr) {
-        throw ScenarioEditorError(
-            "Scenario Builder requires YAML v2 (schema_version: 2). "
-            "Legacy YAML remains supported by DivergenceSplitter, but legacy import "
-            "into the builder is not implemented yet."
-        );
+    try {
+        const Value value = scenario::value_from_yaml(root);
+        if (value.find("schema_version") == nullptr) {
+            throw ScenarioEditorError(
+                "Scenario Builder requires YAML v2 (schema_version: 2). "
+                "Legacy YAML remains supported by DivergenceSplitter, but legacy import "
+                "into the builder is not implemented yet."
+            );
+        }
+        return document_from_v2(scenario::v2::parse_document(value));
+    } catch (const ScenarioEditorError&) {
+        throw;
+    } catch (const std::exception& error) {
+        throw ScenarioEditorError(error.what());
     }
-    return document_from_v2(scenario::v2::parse_document(value));
 }
 
 ScenarioDocument load_scenario_document(const std::filesystem::path& path) {
