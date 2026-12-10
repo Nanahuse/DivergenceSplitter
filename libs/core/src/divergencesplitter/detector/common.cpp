@@ -33,7 +33,7 @@ void validate_region(const cv::Mat& image, const std::optional<Region>& region) 
     if (!region->valid()) {
         throw std::invalid_argument("region must be non-negative with positive dimensions");
     }
-    if (region->x + region->width > image.cols || region->y + region->height > image.rows) {
+    if (region->x > image.cols - region->width || region->y > image.rows - region->height) {
         throw std::invalid_argument("region does not fit in image");
     }
 }

@@ -422,6 +422,28 @@ TEST(Detectors, ColorSimilaritiesRejectInvalidImagesMasksAndRegions) {
     }
 }
 
+TEST(Detectors, ColorSimilaritiesRejectRegionsThatOverflowImageBounds) {
+    const cv::Mat reference = color_texture();
+    test::ManualTimeProvider clock;
+    constexpr int maximum = std::numeric_limits<int>::max();
+    const std::array<Region, 7> regions = {{
+        {maximum, 0, 1, 1},
+        {0, maximum, 1, 1},
+        {1, 0, maximum, 1},
+        {0, 1, 1, maximum},
+        {maximum - 1, 0, 2, 1},
+        {0, maximum - 1, 1, 2},
+        {maximum, maximum, maximum, maximum},
+    }};
+
+    for (const Region& region : regions) {
+        for (const auto& detector : color_similarities(reference, region)) {
+            auto context = test::make_context(reference, clock);
+            EXPECT_THROW((void)detector->detect(context), std::invalid_argument);
+        }
+    }
+}
+
 TEST(Detectors, ColorSimilarityConditionsMeasureTheirOwnReferenceOnEachFrame) {
     const auto texture = color_texture();
     const auto black = cv::Mat::zeros(texture.size(), CV_8UC3);
