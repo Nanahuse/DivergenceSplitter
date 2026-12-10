@@ -128,6 +128,31 @@ struct PlotFixture {
     }
     void end() { ImGui::End(); ImGui::Render(); }
 };
+
+std::size_t first_trace_vertex(const ImDrawData& data, ImU32 rgb) {
+    for (int i = 0; i < data.CmdListsCount; ++i) {
+        const auto& vertices = data.CmdLists[i]->VtxBuffer;
+        int run = 0;
+        std::size_t start = 0;
+        for (int vertex = 0; vertex < vertices.Size; ++vertex) {
+            if (((vertices[vertex].col ^ rgb) & ~IM_COL32_A_MASK) != 0) {
+                run = 0;
+                continue;
+            }
+            if (run == 0) start = static_cast<std::size_t>(vertex);
+            if (++run == 8) return start;
+        }
+    }
+    return std::numeric_limits<std::size_t>::max();
+}
+
+std::size_t count_vertices_with_color(const ImDrawData& data, ImU32 rgb) {
+    std::size_t count = 0;
+    for (int i = 0; i < data.CmdListsCount; ++i)
+        for (const auto& vertex : data.CmdLists[i]->VtxBuffer)
+            count += ((vertex.col ^ rgb) & ~IM_COL32_A_MASK) == 0;
+    return count;
+}
 }
 
 TEST(HistoryPlot, SmallConditionAndComparisonPlotsOpenOnClick) {
@@ -582,6 +607,7 @@ TEST(HistoryPlot, CachedSharedChartSplitsPastSixteenBitIndexRange) {
 
     for (int frame = 0; frame < 2; ++frame) {
         fixture.begin();
+        ImGui::GetWindowDrawList()->Flags &= ~ImDrawListFlags_AntiAliasedLinesUseTex;
         const auto origin = ImGui::GetCursorScreenPos();
         draw_shared_chart("shared", chart, 60, 30, {300, 120},
             palette, 1, &cache);
@@ -613,7 +639,7 @@ TEST(HistoryPlot, CachedSharedChartSplitsPastSixteenBitIndexRange) {
                     minimum_vertex = std::min(minimum_vertex, vertex);
                     maximum_vertex = std::max(maximum_vertex, vertex);
                 }
-                EXPECT_LE(maximum_vertex - minimum_vertex + 1, 65'536);
+                EXPECT_LT(maximum_vertex - minimum_vertex + 1, 65'536);
 
                 ASSERT_EQ(command.ElemCount % 3, 0);
                 for (unsigned int index = 0; index + 2 < command.ElemCount; index += 3) {
@@ -645,6 +671,60 @@ TEST(HistoryPlot, CachedSharedChartSplitsPastSixteenBitIndexRange) {
         EXPECT_NEAR(trace_left, expected_left, 3.0f);
         EXPECT_NEAR(trace_right, expected_right, 3.0f);
     }
+}
+
+TEST(HistoryPlot, CachedSharedChartRecalculatesCapacityAfterNearFullRebase) {
+    PlotFixture fixture;
+    ImGui::GetIO().BackendFlags |= ImGuiBackendFlags_RendererHasVtxOffset;
+    const auto palette = theme::chart_colors(theme::Mode::dark);
+    const auto trace_ink = ImGui::ColorConvertFloat4ToU32(shared_series_color("dense", palette, true));
+    const auto trace_rgb = trace_ink & ~IM_COL32_A_MASK;
+    const auto make_chart = [&](int sample_count) {
+        SharedHistoryChart chart;
+        chart.seconds = 30;
+        auto& line = chart.series.emplace_back();
+        line.path = "dense";
+        line.current = true;
+        line.last_observation = 59;
+        auto& points = line.segments.emplace_back();
+        points.reserve(sample_count);
+        for (int i = 0; i < sample_count; ++i)
+            points.push_back({{30'000'000'000LL + static_cast<long long>(i) * 400'000LL},
+                i % 2 == 0 ? 0.2f : 0.8f});
+        return chart;
+    };
+
+    auto calibration = make_chart(2);
+    fixture.begin();
+    ImGui::GetWindowDrawList()->Flags &= ~ImDrawListFlags_AntiAliasedLinesUseTex;
+    draw_shared_chart("shared", calibration, 60, 30, {300, 120}, palette, 1);
+    fixture.end();
+    const auto* calibration_data = ImGui::GetDrawData();
+    ASSERT_NE(calibration_data, nullptr);
+    const auto chart_prefix = first_trace_vertex(*calibration_data, trace_rgb);
+    ASSERT_NE(chart_prefix, std::numeric_limits<std::size_t>::max());
+    ASSERT_LT(chart_prefix, 65'532u);
+
+    constexpr int sample_count = 20'000;
+    auto chart = make_chart(sample_count);
+    SharedPlotRenderCache cache;
+    const auto seed_vertices = (65'528u - chart_prefix) / 4 * 4;
+    fixture.begin();
+    auto* draw = ImGui::GetWindowDrawList();
+    draw->Flags &= ~ImDrawListFlags_AntiAliasedLinesUseTex;
+    for (std::size_t i = 0; i < seed_vertices / 4; ++i)
+        draw->AddRectFilled(ImVec2(0, 0), ImVec2(1, 1), IM_COL32_WHITE);
+    draw_shared_chart("shared", chart, 60, 30, {300, 120}, palette, 1, &cache);
+    fixture.end();
+    const auto* data = ImGui::GetDrawData();
+    ASSERT_NE(data, nullptr);
+
+    const auto trace_start = first_trace_vertex(*data, trace_rgb);
+    ASSERT_NE(trace_start, std::numeric_limits<std::size_t>::max());
+    EXPECT_GE(trace_start, 65'528u);
+    EXPECT_LT(trace_start, 65'536u);
+    const auto trace_vertices = count_vertices_with_color(*data, trace_rgb);
+    EXPECT_LE(trace_vertices, static_cast<std::size_t>(sample_count) * 4 + 64);
 }
 
 TEST(HistoryPlot, SharedGraphClickSelectsAVisibleHistoricalTrace) {

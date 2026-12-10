@@ -172,7 +172,7 @@ bool capture_trace_mesh(SharedTraceMesh& mesh, const ImDrawList& draw,
 
         const auto vertex_count = maximum - minimum + 1;
         if (vertex_count > static_cast<std::uint64_t>(std::numeric_limits<int>::max()) ||
-            vertex_count > static_cast<std::uint64_t>(std::numeric_limits<ImDrawIdx>::max()) + 1)
+            vertex_count >= static_cast<std::uint64_t>(std::numeric_limits<ImDrawIdx>::max()) + 1)
             return false;
 
         ImDrawCmd command;
@@ -215,7 +215,7 @@ bool append_trace_mesh(ImDrawList& draw, const SharedTraceMesh& mesh, float x, f
         for (unsigned int j = 0; j < command.ElemCount; ++j)
             if (static_cast<std::uint64_t>(indices[j]) >= static_cast<std::uint64_t>(count)) return false;
 
-        if (static_cast<std::uint64_t>(count) > index_limit + 1) return false;
+        if (static_cast<std::uint64_t>(count) >= index_limit + 1) return false;
         if (!split_allowed && base + static_cast<std::uint64_t>(count) > index_limit + 1) return false;
         if (split_allowed && base + static_cast<std::uint64_t>(count) >= index_limit + 1) base = 0;
         if (base + static_cast<std::uint64_t>(count - 1) > index_limit) return false;
@@ -259,18 +259,26 @@ bool append_trace_mesh(ImDrawList& draw, const SharedTraceMesh& mesh, float x, f
 void add_trace_polyline(ImDrawList& draw, const std::vector<ImVec2>& points, ImU32 color, float stroke) {
     if (points.size() < 2) return;
     // AddPolyline reserves its complete mesh in one call. Keep every submission
-    // inside one ImDrawIdx span, using the worst-case four vertices per point.
-    constexpr auto index_capacity =
+    // strictly below one ImDrawIdx span, using the worst-case four vertices per point.
+    constexpr auto vertex_capacity =
         static_cast<std::uint64_t>(std::numeric_limits<ImDrawIdx>::max()) + 1;
     constexpr auto maximum_vertices_per_point = std::uint64_t{4};
-    constexpr auto maximum_points = static_cast<int>(index_capacity / maximum_vertices_per_point);
-    const auto current = std::min(static_cast<std::uint64_t>(draw._VtxCurrentIdx), index_capacity);
-    const auto remaining = index_capacity - current;
-    const auto active_capacity = std::max(2, static_cast<int>(remaining / maximum_vertices_per_point));
-    const auto batch_limit = std::min(maximum_points, active_capacity);
+    constexpr auto maximum_points = (vertex_capacity - 1) / maximum_vertices_per_point;
+    const auto split_allowed = sizeof(ImDrawIdx) != 2 ||
+        (draw.Flags & ImDrawListFlags_AllowVtxOffset) != 0;
 
     for (auto begin = std::size_t{}; begin + 1 < points.size();) {
-        const auto end = std::min(points.size(), begin + static_cast<std::size_t>(batch_limit));
+        const auto current = std::min(static_cast<std::uint64_t>(draw._VtxCurrentIdx), vertex_capacity);
+        const auto remaining = vertex_capacity - current;
+        auto active_capacity = remaining / maximum_vertices_per_point;
+        if (active_capacity < 2) {
+            // ImGui rebases a small batch when VtxOffset is available. Without
+            // it, there is no valid way to continue this trace in a 16-bit list.
+            if (!split_allowed) break;
+            active_capacity = 2;
+        }
+        const auto batch_limit = static_cast<std::size_t>(std::min(maximum_points, active_capacity));
+        const auto end = std::min(points.size(), begin + batch_limit);
         draw.AddPolyline(points.data() + begin, static_cast<int>(end - begin), color,
             ImDrawFlags_None, stroke);
         if (end == points.size()) break;
