@@ -1,0 +1,174 @@
+#include "scenario_editor_test_helpers.hpp"
+
+#include <string_view>
+
+#include "divergencesplitter/scenario/limits.hpp"
+
+using namespace divergencesplitter::test::scenario_editor_helpers;
+
+namespace {
+
+std::string indent(std::size_t depth) {
+    return std::string(depth * 2, ' ');
+}
+
+std::string deep_mapping_scenario(std::size_t nesting) {
+    std::string source =
+        "schema_version: 2\n"
+        "start_condition: {type: elapsed, duration: 1s}\n"
+        "splits: []\n"
+        "extra:\n";
+    for (std::size_t depth = 0; depth < nesting; ++depth) {
+        source += indent(depth + 1) + "level" + std::to_string(depth) + ":\n";
+    }
+    source += indent(nesting + 1) + "value: leaf\n";
+    return source;
+}
+
+std::string deep_condition_scenario(std::size_t nesting) {
+    std::string source = "schema_version: 2\nstart_condition:\n";
+    for (std::size_t depth = 0; depth < nesting; ++depth) {
+        source += indent(depth + 1) + "type: not\n";
+        source += indent(depth + 1) + "condition:\n";
+    }
+    source += indent(nesting + 1) + "type: elapsed\n";
+    source += indent(nesting + 1) + "duration: 1s\n";
+    source += "splits: []\n";
+    return source;
+}
+
+std::string deep_definition_chain_scenario(std::size_t definitions) {
+    std::string source = "schema_version: 2\ndefinitions:\n  conditions:\n";
+    source += "    c0:\n      condition: {type: elapsed, duration: 1s}\n";
+    for (std::size_t index = 1; index < definitions; ++index) {
+        source += "    c" + std::to_string(index) + ":\n";
+        source += "      condition: {use: c" + std::to_string(index - 1) + "}\n";
+    }
+    source += "start_condition: {use: c" + std::to_string(definitions - 1) + "}\n";
+    source += "splits: []\n";
+    return source;
+}
+
+std::string deep_parameter_reference_scenario(std::size_t parameters) {
+    std::string source =
+        "schema_version: 2\n"
+        "definitions:\n"
+        "  conditions:\n"
+        "    chained:\n"
+        "      parameters:\n"
+        "        p0: 1s\n";
+    for (std::size_t index = 1; index < parameters; ++index) {
+        source += "        p" + std::to_string(index) + ": {param: p"
+            + std::to_string(index - 1) + "}\n";
+    }
+    source += "      condition:\n";
+    source += "        type: elapsed\n";
+    source += "        duration: {param: p" + std::to_string(parameters - 1) + "}\n";
+    source += "start_condition: {use: chained}\n";
+    source += "splits: []\n";
+    return source;
+}
+
+ScenarioDocument expect_import_error(std::string_view source, std::string_view expected) {
+    try {
+        (void)import_scenario_yaml(source);
+    } catch (const ScenarioEditorError& error) {
+        EXPECT_NE(std::string_view{error.what()}.find(expected), std::string_view::npos)
+            << error.what();
+        throw;
+    }
+    ADD_FAILURE() << "expected ScenarioEditorError";
+    return {};
+}
+
+Value deeply_nested_value(std::size_t nesting) {
+    Value value = Value::make_scalar("leaf");
+    for (std::size_t depth = 0; depth < nesting; ++depth) {
+        value = Value::make_mapping({
+            {"level" + std::to_string(depth), std::move(value)},
+        });
+    }
+    return value;
+}
+
+nlohmann::json deeply_nested_json(std::size_t nesting) {
+    nlohmann::json value = "leaf";
+    for (std::size_t depth = 0; depth < nesting; ++depth) {
+        value = nlohmann::json::object({
+            {"level" + std::to_string(depth), std::move(value)},
+        });
+    }
+    return value;
+}
+
+}  // namespace
+
+TEST(ScenarioEditorLimits, ImportRejectsDeeplyNestedMappings) {
+    EXPECT_THROW(
+        expect_import_error(
+            deep_mapping_scenario(scenario::max_nesting_depth + 5),
+            "maximum nesting depth"
+        ),
+        ScenarioEditorError
+    );
+}
+
+TEST(ScenarioEditorLimits, ImportRejectsDeepConditionsAndParameterExpansion) {
+    EXPECT_THROW(
+        expect_import_error(
+            deep_condition_scenario(scenario::max_nesting_depth + 5),
+            "maximum nesting depth"
+        ),
+        ScenarioEditorError
+    );
+    EXPECT_THROW(
+        expect_import_error(
+            deep_definition_chain_scenario(scenario::max_nesting_depth + 5),
+            "maximum nesting depth"
+        ),
+        ScenarioEditorError
+    );
+    EXPECT_THROW(
+        expect_import_error(
+            deep_parameter_reference_scenario(scenario::max_nesting_depth + 5),
+            "maximum nesting depth"
+        ),
+        ScenarioEditorError
+    );
+}
+
+TEST(ScenarioEditorLimits, SchemaValidationRejectsDeepConditions) {
+    Value condition = Value::make_mapping({
+        {"type", Value::make_scalar("elapsed")},
+        {"duration", Value::make_scalar("1s")},
+    });
+    for (std::size_t depth = 0; depth < scenario::max_nesting_depth + 5; ++depth) {
+        condition = Value::make_mapping({
+            {"type", Value::make_scalar("not")},
+            {"condition", std::move(condition)},
+        });
+    }
+
+    EXPECT_THROW(validate_condition_schema(condition), ScenarioEditorError);
+}
+
+TEST(ScenarioEditorLimits, JsonConversionRejectsExcessiveDepthAndNodeBudget) {
+    EXPECT_THROW(
+        value_to_json(deeply_nested_value(scenario::max_nesting_depth + 5)),
+        ScenarioEditorError
+    );
+    EXPECT_THROW(
+        value_from_json(deeply_nested_json(scenario::max_nesting_depth + 5)),
+        ScenarioEditorError
+    );
+
+    Value wide = Value::make_mapping();
+    wide.mapping.reserve(scenario::max_traversal_nodes + 1);
+    for (std::size_t index = 0; index <= scenario::max_traversal_nodes; ++index) {
+        wide.mapping.emplace_back(
+            "field" + std::to_string(index),
+            Value::make_scalar("0")
+        );
+    }
+    EXPECT_THROW(value_to_json(wide), ScenarioEditorError);
+}

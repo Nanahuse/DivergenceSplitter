@@ -46,6 +46,7 @@ add_executable(divergencesplitter_scenario_editor_tests
     scenario-editor/scenario_editor_definition_lifecycle_tests.cpp
     scenario-editor/scenario_editor_definition_usage_tests.cpp
     scenario-editor/scenario_editor_import_export_tests.cpp
+    scenario-editor/scenario_editor_limits_tests.cpp
     scenario-editor/scenario_editor_parameter_tests.cpp
     scenario-editor/scenario_editor_rules_tests.cpp
     scenario-editor/scenario_editor_state_tests.cpp

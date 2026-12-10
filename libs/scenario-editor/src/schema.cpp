@@ -8,8 +8,33 @@
 #include <string>
 #include <string_view>
 
+#include "divergencesplitter/scenario/limits.hpp"
+
 namespace divergencesplitter::scenario_editor {
 namespace {
+
+void check_budget(
+    scenario::TraversalBudget& budget,
+    std::size_t depth,
+    std::string_view subject
+) {
+    const auto status = budget.consume(depth);
+    if (status != scenario::TraversalBudget::Status::within_limits) {
+        throw ScenarioEditorError(scenario::limit_message(status, subject));
+    }
+}
+
+void validate_condition_schema_impl(
+    const Value& value,
+    scenario::TraversalBudget& budget,
+    std::size_t depth
+);
+
+void validate_detector_schema_impl(
+    const Value& value,
+    scenario::TraversalBudget& budget,
+    std::size_t depth
+);
 
 Value scalar(std::string value) {
     return Value::make_scalar(std::move(value));
@@ -227,7 +252,13 @@ void validate_number_list(const Value& value, const std::string& field_name) {
     }
 }
 
-void validate_field_value(const FieldSchema& field_schema, const Value& value) {
+void validate_field_value(
+    const FieldSchema& field_schema,
+    const Value& value,
+    scenario::TraversalBudget& budget,
+    std::size_t depth
+) {
+    check_budget(budget, depth, "scenario editor schema");
     if (value.is_null()) {
         throw ScenarioEditorError(field_schema.name + " must not be null");
     }
@@ -256,18 +287,18 @@ void validate_field_value(const FieldSchema& field_schema, const Value& value) {
         validate_duration(value.scalar, field_schema.name);
         break;
     case FieldKind::condition:
-        validate_condition_schema(value);
+        validate_condition_schema_impl(value, budget, depth + 1);
         break;
     case FieldKind::condition_list:
         if (!value.is_sequence()) {
             throw ScenarioEditorError(field_schema.name + " must be a list");
         }
         for (const auto& item : value.sequence) {
-            validate_condition_schema(item);
+            validate_condition_schema_impl(item, budget, depth + 1);
         }
         break;
     case FieldKind::detector:
-        validate_detector_schema(value);
+        validate_detector_schema_impl(value, budget, depth + 1);
         break;
     case FieldKind::roi:
         validate_roi(value, field_schema.name);
@@ -281,8 +312,11 @@ void validate_field_value(const FieldSchema& field_schema, const Value& value) {
 void validate_typed_mapping(
     const Value& value,
     const std::map<std::string, std::vector<FieldSchema>>& fields,
-    std::string_view kind
+    std::string_view kind,
+    scenario::TraversalBudget& budget,
+    std::size_t depth
 ) {
+    check_budget(budget, depth, "scenario editor schema");
     if (!value.is_mapping()) {
         throw ScenarioEditorError(std::string(kind) + " must be a mapping");
     }
@@ -322,8 +356,36 @@ void validate_typed_mapping(
             }
             continue;
         }
-        validate_field_value(field_schema, *item);
+        validate_field_value(field_schema, *item, budget, depth + 1);
     }
+}
+
+void validate_condition_schema_impl(
+    const Value& value,
+    scenario::TraversalBudget& budget,
+    std::size_t depth
+) {
+    validate_typed_mapping(
+        value,
+        editor_schema().condition_fields,
+        "condition",
+        budget,
+        depth
+    );
+}
+
+void validate_detector_schema_impl(
+    const Value& value,
+    scenario::TraversalBudget& budget,
+    std::size_t depth
+) {
+    validate_typed_mapping(
+        value,
+        editor_schema().detector_fields,
+        "detector",
+        budget,
+        depth
+    );
 }
 
 }  // namespace
@@ -334,11 +396,13 @@ const EditorSchema& editor_schema() {
 }
 
 void validate_condition_schema(const Value& value) {
-    validate_typed_mapping(value, editor_schema().condition_fields, "condition");
+    scenario::TraversalBudget budget;
+    validate_condition_schema_impl(value, budget, 0);
 }
 
 void validate_detector_schema(const Value& value) {
-    validate_typed_mapping(value, editor_schema().detector_fields, "detector");
+    scenario::TraversalBudget budget;
+    validate_detector_schema_impl(value, budget, 0);
 }
 
 }  // namespace divergencesplitter::scenario_editor

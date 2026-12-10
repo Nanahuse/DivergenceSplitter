@@ -12,6 +12,7 @@
 #include <utility>
 #include <vector>
 
+#include "divergencesplitter/scenario/limits.hpp"
 #include "divergencesplitter/scenario/yaml_value.hpp"
 
 namespace divergencesplitter::scenario_editor {
@@ -46,6 +47,7 @@ ryml::Callbacks yaml_callbacks() {
 
 void validate_and_resolve_yaml(ryml::Tree& tree, ConstNodeRef root) {
     std::map<std::string, ConstNodeRef> anchors;
+    scenario::TraversalBudget budget;
     const auto target_for = [&](ConstNodeRef node, ryml::csubstr name) {
         const auto found = anchors.find(copy_scalar(name));
         if (found == anchors.end()) {
@@ -60,7 +62,11 @@ void validate_and_resolve_yaml(ryml::Tree& tree, ConstNodeRef root) {
         return value;
     };
 
-    const auto visit = [&](auto&& self, ConstNodeRef node) -> void {
+    const auto visit = [&](auto&& self, ConstNodeRef node, std::size_t depth) -> void {
+        const auto status = budget.consume(depth);
+        if (status != scenario::TraversalBudget::Status::within_limits) {
+            throw ScenarioEditorError(scenario::limit_message(status, "scenario YAML"));
+        }
         if (node.is_key_ref()) {
             const auto value = target_for(node, node.key_ref());
             if (!value.invalid() && value.is_container()) {
@@ -105,10 +111,10 @@ void validate_and_resolve_yaml(ryml::Tree& tree, ConstNodeRef root) {
                     yaml_error("duplicate scenario field: " + key);
                 }
             }
-            self(self, item);
+            self(self, item, depth + 1);
         }
     };
-    visit(visit, root);
+    visit(visit, root, 0);
     tree.resolve();
 }
 
@@ -256,15 +262,21 @@ ScenarioDocument import_scenario_yaml(std::string_view source, std::string sourc
     }
     validate_and_resolve_yaml(tree, root);
 
-    const Value value = scenario::value_from_yaml(root);
-    if (value.find("schema_version") == nullptr) {
-        throw ScenarioEditorError(
-            "Scenario Builder requires YAML v2 (schema_version: 2). "
-            "Legacy YAML remains supported by DivergenceSplitter, but legacy import "
-            "into the builder is not implemented yet."
-        );
+    try {
+        const Value value = scenario::value_from_yaml(root);
+        if (value.find("schema_version") == nullptr) {
+            throw ScenarioEditorError(
+                "Scenario Builder requires YAML v2 (schema_version: 2). "
+                "Legacy YAML remains supported by DivergenceSplitter, but legacy import "
+                "into the builder is not implemented yet."
+            );
+        }
+        return document_from_v2(scenario::v2::parse_document(value));
+    } catch (const ScenarioEditorError&) {
+        throw;
+    } catch (const std::exception& error) {
+        throw ScenarioEditorError(error.what());
     }
-    return document_from_v2(scenario::v2::parse_document(value));
 }
 
 ScenarioDocument load_scenario_document(const std::filesystem::path& path) {
