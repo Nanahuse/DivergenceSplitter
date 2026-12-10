@@ -3,6 +3,7 @@
 #include <opencv2/imgproc.hpp>
 
 #include <cstdint>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -13,10 +14,16 @@
 namespace divergencesplitter {
 namespace {
 
-cv::Mat dhash_bits(const cv::Mat& gray, int hash_size) {
-    if (hash_size <= 0) {
-        throw std::invalid_argument("hash_size must be positive");
+constexpr int kMaximumHashSize = std::numeric_limits<int>::max() - 1;
+
+void validate_hash_size(int hash_size) {
+    if (hash_size <= 0 || hash_size > kMaximumHashSize) {
+        throw std::invalid_argument("hash_size must be a positive integer below INT_MAX");
     }
+}
+
+cv::Mat dhash_bits(const cv::Mat& gray, int hash_size) {
+    validate_hash_size(hash_size);
     cv::Mat resized;
     cv::resize(
         gray,
@@ -57,9 +64,7 @@ DifferenceHashSimilarityDetector::DifferenceHashSimilarityDetector(
     std::optional<Region> roi
 )
     : reference_(reference.clone()), hash_size_(hash_size), roi_(roi) {
-    if (hash_size_ <= 0) {
-        throw std::invalid_argument("hash_size must be a positive integer");
-    }
+    validate_hash_size(hash_size_);
     auto prepared = detail::prepare_reference_alpha(reference_);
     reference_hash_ = dhash_bits(detail::to_gray(prepared.image), hash_size_);
     key_ = detail::make_detector_key(
