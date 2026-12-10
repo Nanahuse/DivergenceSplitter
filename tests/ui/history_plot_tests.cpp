@@ -153,6 +153,20 @@ std::size_t count_vertices_with_color(const ImDrawData& data, ImU32 rgb) {
             count += ((vertex.col ^ rgb) & ~IM_COL32_A_MASK) == 0;
     return count;
 }
+
+// Add exactly `count` vertices to a draw list. Rectangles contribute four
+// vertices and triangles three, which together cover every remainder.
+void add_seed_vertices(ImDrawList& draw, std::size_t count) {
+    const auto triangles = static_cast<std::size_t>((count * 3) % 4);
+    const auto rectangles = (count - triangles * 3) / 4;
+    for (std::size_t i = 0; i < rectangles; ++i)
+        draw.AddRectFilled(ImVec2(0, 0), ImVec2(1, 1), IM_COL32_WHITE);
+    const auto flags = draw.Flags;
+    draw.Flags &= ~ImDrawListFlags_AntiAliasedFill;
+    for (std::size_t i = 0; i < triangles; ++i)
+        draw.AddTriangleFilled(ImVec2(0, 0), ImVec2(1, 0), ImVec2(0, 1), IM_COL32_WHITE);
+    draw.Flags = flags;
+}
 }
 
 TEST(HistoryPlot, SmallConditionAndComparisonPlotsOpenOnClick) {
@@ -751,4 +765,70 @@ TEST(HistoryPlot, SharedGraphClickSelectsAVisibleHistoricalTrace) {
     const auto clicked = draw();
     EXPECT_TRUE(clicked.clicked);
     EXPECT_EQ(clicked.path, "past");
+}
+
+TEST(HistoryPlot, NoOffsetDrawListNeverReachesSixteenBitLimit) {
+    PlotFixture fixture;
+    ImGui::GetIO().BackendFlags &= ~ImGuiBackendFlags_RendererHasVtxOffset;
+    SharedHistoryChart chart;
+    chart.seconds = 30;
+    auto& line = chart.series.emplace_back();
+    line.path = "dense";
+    line.current = true;
+    line.last_observation = 60;
+    auto& points = line.segments.emplace_back();
+    points.push_back({{30'000'000'000LL}, 0.2f});
+    points.push_back({{30'000'400'000LL}, 0.8f});
+    const auto palette = theme::chart_colors(theme::Mode::dark);
+    const auto trace_ink = ImGui::ColorConvertFloat4ToU32(shared_series_color("dense", palette, true));
+    const auto trace_rgb = trace_ink & ~IM_COL32_A_MASK;
+    constexpr std::size_t boundary = 65'528;
+    constexpr ImVec2 chart_size{300, 120};
+
+    // Keep the axis labels below the window so only chart geometry and the
+    // trace itself contribute vertices at the boundary.
+    const auto begin = [&] {
+        fixture.begin();
+        auto* list = ImGui::GetWindowDrawList();
+        list->Flags &= ~ImDrawListFlags_AntiAliasedLinesUseTex;
+        ImGui::SetCursorPos(ImVec2(0, 690));
+        return list;
+    };
+
+    // Warm up the window so Begin() decorations stay stable while measuring the
+    // chart's own prefix relative to the draw list size after Begin().
+    begin();
+    draw_shared_chart("shared", chart, 60, 30, chart_size, palette, 1);
+    fixture.end();
+
+    auto* list = begin();
+    const auto calibration_start = static_cast<std::size_t>(list->VtxBuffer.Size);
+    draw_shared_chart("shared", chart, 60, 30, chart_size, palette, 1);
+    fixture.end();
+    const auto* calibration = ImGui::GetDrawData();
+    ASSERT_NE(calibration, nullptr);
+    const auto trace_start = first_trace_vertex(*calibration, trace_rgb);
+    ASSERT_NE(trace_start, std::numeric_limits<std::size_t>::max());
+    ASSERT_GE(trace_start, calibration_start);
+    const auto chart_prefix = trace_start - calibration_start;
+
+    for (const bool cached : {false, true}) {
+        SharedPlotRenderCache cache;
+        if (cached) {
+            begin();
+            draw_shared_chart("shared", chart, 60, 30, chart_size, palette, 1, &cache);
+            fixture.end();
+        }
+        list = begin();
+        const auto before_chart = static_cast<std::size_t>(list->VtxBuffer.Size);
+        ASSERT_LE(before_chart + chart_prefix, boundary);
+        add_seed_vertices(*list, boundary - before_chart - chart_prefix);
+        ASSERT_EQ(static_cast<std::size_t>(list->VtxBuffer.Size), boundary - chart_prefix);
+        draw_shared_chart("shared", chart, 60, 30, chart_size, palette, 1, &cache);
+        fixture.end();
+        const auto* data = ImGui::GetDrawData();
+        ASSERT_NE(data, nullptr);
+        for (int i = 0; i < data->CmdListsCount; ++i)
+            EXPECT_LT(static_cast<unsigned>(data->CmdLists[i]->_VtxCurrentIdx), 65'536u);
+    }
 }

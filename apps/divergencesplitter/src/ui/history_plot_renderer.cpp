@@ -216,7 +216,9 @@ bool append_trace_mesh(ImDrawList& draw, const SharedTraceMesh& mesh, float x, f
             if (static_cast<std::uint64_t>(indices[j]) >= static_cast<std::uint64_t>(count)) return false;
 
         if (static_cast<std::uint64_t>(count) >= index_limit + 1) return false;
-        if (!split_allowed && base + static_cast<std::uint64_t>(count) > index_limit + 1) return false;
+        // Without vertex offsets the draw list must end below the 16-bit index
+        // limit, so equality has to be rejected rather than accepted.
+        if (!split_allowed && base + static_cast<std::uint64_t>(count) >= index_limit + 1) return false;
         if (split_allowed && base + static_cast<std::uint64_t>(count) >= index_limit + 1) base = 0;
         if (base + static_cast<std::uint64_t>(count - 1) > index_limit) return false;
         base += static_cast<std::uint64_t>(count);
@@ -268,8 +270,10 @@ void add_trace_polyline(ImDrawList& draw, const std::vector<ImVec2>& points, ImU
         (draw.Flags & ImDrawListFlags_AllowVtxOffset) != 0;
 
     for (auto begin = std::size_t{}; begin + 1 < points.size();) {
-        const auto current = std::min(static_cast<std::uint64_t>(draw._VtxCurrentIdx), vertex_capacity);
-        const auto remaining = vertex_capacity - current;
+        const auto current = std::min(static_cast<std::uint64_t>(draw._VtxCurrentIdx), vertex_capacity - 1);
+        // ImGui requires _VtxCurrentIdx to stay below 65,536 at Render(), so
+        // the active span must exclude the final slot.
+        const auto remaining = vertex_capacity - 1 - current;
         auto active_capacity = remaining / maximum_vertices_per_point;
         if (active_capacity < 2) {
             // ImGui rebases a small batch when VtxOffset is available. Without
