@@ -126,6 +126,15 @@ ScenarioDocument expect_import_error(std::string_view source, std::string_view e
     return {};
 }
 
+const Value* find_extra_root(const ScenarioDocument& document, std::string_view key) {
+    for (const auto& [name, value] : document.extra_root) {
+        if (name == key) {
+            return &value;
+        }
+    }
+    return nullptr;
+}
+
 Value deeply_nested_value(std::size_t nesting) {
     Value value = Value::make_scalar("leaf");
     for (std::size_t depth = 0; depth < nesting; ++depth) {
@@ -191,6 +200,50 @@ TEST(ScenarioEditorLimits, ImportRejectsAliasAndMergeExpansionBeyondDepthLimit) 
         ),
         ScenarioEditorError
     );
+}
+
+TEST(ScenarioEditorLimits, ImportPreservesAliasBindingsAcrossAnchorRedefinition) {
+    const auto document = import_scenario_yaml(R"(
+schema_version: 2
+first: &base
+  value: 1
+shared: &shared
+  reference: *base
+second: &base
+  reference: *shared
+selected: *shared
+start_condition: {type: elapsed, duration: 1s}
+splits: []
+)");
+    const Value* selected = find_extra_root(document, "selected");
+    ASSERT_NE(selected, nullptr);
+    ASSERT_TRUE(selected->is_mapping());
+    const Value* reference = selected->find("reference");
+    ASSERT_NE(reference, nullptr);
+    ASSERT_TRUE(reference->is_mapping());
+    const Value* value = reference->find("value");
+    ASSERT_NE(value, nullptr);
+    ASSERT_TRUE(value->is_scalar());
+    EXPECT_EQ(value->scalar, "1");
+}
+
+TEST(ScenarioEditorLimits, ImportAcceptsAliasToScalarKeyAnchor) {
+    const auto document = import_scenario_yaml(R"(
+schema_version: 2
+metadata:
+  ? &key label
+  : value
+  alias: *key
+start_condition: {type: elapsed, duration: 1s}
+splits: []
+)");
+    const Value* metadata = find_extra_root(document, "metadata");
+    ASSERT_NE(metadata, nullptr);
+    ASSERT_TRUE(metadata->is_mapping());
+    const Value* alias = metadata->find("alias");
+    ASSERT_NE(alias, nullptr);
+    ASSERT_TRUE(alias->is_scalar());
+    EXPECT_EQ(alias->scalar, "label");
 }
 
 TEST(ScenarioEditorLimits, ImportRejectsDeepConditionsAndParameterExpansion) {

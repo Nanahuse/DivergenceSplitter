@@ -45,6 +45,11 @@ template <typename TargetFor>
     };
 
     account_target = [&](ryml::ConstNodeRef target, std::size_t depth) {
+        // Key anchors are recorded as invalid nodes because they denote scalar
+        // keys rather than the mapping value that owns the anchor.
+        if (target.invalid()) {
+            return YamlExpansionStatus::within_limits;
+        }
         if (!active_targets.insert(target.id()).second) {
             return YamlExpansionStatus::cyclic_alias;
         }

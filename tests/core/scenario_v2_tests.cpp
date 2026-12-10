@@ -608,6 +608,37 @@ TEST(ScenarioV2, RejectsAliasAndMergeExpansionBeyondDepthLimit) {
     );
 }
 
+TEST(ScenarioV2, PreservesAliasBindingsAcrossAnchorRedefinition) {
+    TemporaryDirectory directory;
+    const auto loaded = load_scenario(write_scenario(directory, R"(
+schema_version: 2
+first: &base
+  value: 1
+shared: &shared
+  reference: *base
+second: &base
+  reference: *shared
+selected: *shared
+start_condition: {type: elapsed, duration: 1s}
+splits: []
+)"));
+    ASSERT_TRUE(loaded.scenario.start_condition);
+}
+
+TEST(ScenarioV2, AcceptsAliasToScalarKeyAnchor) {
+    TemporaryDirectory directory;
+    const auto loaded = load_scenario(write_scenario(directory, R"(
+schema_version: 2
+metadata:
+  ? &key label
+  : value
+  alias: *key
+start_condition: {type: elapsed, duration: 1s}
+splits: []
+)"));
+    ASSERT_TRUE(loaded.scenario.start_condition);
+}
+
 TEST(ScenarioV2, AcceptsNestedConditionsBelowTheDepthLimit) {
     TemporaryDirectory directory;
     const auto loaded = load_scenario(

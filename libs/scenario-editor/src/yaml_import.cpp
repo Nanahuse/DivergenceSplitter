@@ -48,8 +48,13 @@ ryml::Callbacks yaml_callbacks() {
 
 void validate_and_resolve_yaml(ryml::Tree& tree, ConstNodeRef root) {
     std::map<std::string, ConstNodeRef> anchors;
+    std::map<ryml::id_type, ConstNodeRef> alias_targets;
     scenario::TraversalBudget budget;
     const auto target_for = [&](ConstNodeRef alias, ryml::csubstr name) {
+        const auto bound = alias_targets.find(alias.id());
+        if (bound != alias_targets.end()) {
+            return bound->second;
+        }
         const auto found = anchors.find(copy_scalar(name));
         if (found == anchors.end()) {
             yaml_error("anchor not found: " + copy_scalar(name));
@@ -60,6 +65,7 @@ void validate_and_resolve_yaml(ryml::Tree& tree, ConstNodeRef root) {
                 || alias.tree()->is_ancestor(alias.id(), value.id()))) {
             yaml_error("cyclic alias: " + copy_scalar(name));
         }
+        alias_targets.emplace(alias.id(), value);
         return value;
     };
 
