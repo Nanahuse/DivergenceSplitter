@@ -130,6 +130,40 @@ std::string wide_mapping_scenario(std::size_t fields) {
     return source;
 }
 
+std::string wide_aliased_scenario(std::size_t fields, bool merge) {
+    std::string source = "schema_version: 2\nbase: &base\n";
+    for (std::size_t index = 0; index < fields; ++index) {
+        source += "  field" + std::to_string(index) + ": 0\n";
+    }
+    if (merge) {
+        source += "aliased:\n  <<: *base\n";
+    } else {
+        source += "aliased: *base\n";
+    }
+    source += "start_condition: {type: elapsed, duration: 1s}\nsplits: []\n";
+    return source;
+}
+
+std::string deep_aliased_scenario(bool merge) {
+    std::string source = "schema_version: 2\nbase: &base\n";
+    for (std::size_t depth = 0; depth < 60; ++depth) {
+        source += indent(depth + 1) + "level" + std::to_string(depth) + ":\n";
+    }
+    source += indent(61) + "leaf: 0\n";
+    source += "deep:\n";
+    for (std::size_t depth = 0; depth < 45; ++depth) {
+        source += indent(depth + 1) + "level" + std::to_string(depth) + ":\n";
+    }
+    source += indent(46) + "aliased:";
+    if (merge) {
+        source += "\n" + indent(47) + "<<: *base\n";
+    } else {
+        source += " *base\n";
+    }
+    source += "start_condition: {type: elapsed, duration: 1s}\nsplits: []\n";
+    return source;
+}
+
 }  // namespace
 
 TEST(ScenarioV2, ResolvesDefaultsWithAndNestedDefinitions) {
@@ -547,4 +581,37 @@ TEST(ScenarioV2, RejectsDocumentsThatExceedTheTraversalNodeBudget) {
         ),
         "maximum traversal node budget"
     );
+}
+
+TEST(ScenarioV2, RejectsAliasAndMergeExpansionBeyondNodeBudget) {
+    TemporaryDirectory directory;
+    const std::size_t fields = scenario::max_traversal_nodes / 2 + 10;
+    expect_load_error(
+        write_scenario(directory, wide_aliased_scenario(fields, false)),
+        "maximum traversal node budget"
+    );
+    expect_load_error(
+        write_scenario(directory, wide_aliased_scenario(fields, true)),
+        "maximum traversal node budget"
+    );
+}
+
+TEST(ScenarioV2, RejectsAliasAndMergeExpansionBeyondDepthLimit) {
+    TemporaryDirectory directory;
+    expect_load_error(
+        write_scenario(directory, deep_aliased_scenario(false)),
+        "maximum nesting depth"
+    );
+    expect_load_error(
+        write_scenario(directory, deep_aliased_scenario(true)),
+        "maximum nesting depth"
+    );
+}
+
+TEST(ScenarioV2, AcceptsNestedConditionsBelowTheDepthLimit) {
+    TemporaryDirectory directory;
+    const auto loaded = load_scenario(
+        write_scenario(directory, deep_condition_scenario(60))
+    );
+    ASSERT_TRUE(loaded.scenario.start_condition);
 }

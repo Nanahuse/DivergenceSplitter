@@ -37,6 +37,51 @@ std::string deep_condition_scenario(std::size_t nesting) {
     return source;
 }
 
+std::string wide_aliased_scenario(std::size_t fields, bool merge) {
+    std::string source = "schema_version: 2\nbase: &base\n";
+    for (std::size_t index = 0; index < fields; ++index) {
+        source += "  field" + std::to_string(index) + ": 0\n";
+    }
+    if (merge) {
+        source += "aliased:\n  <<: *base\n";
+    } else {
+        source += "aliased: *base\n";
+    }
+    source += "start_condition: {type: elapsed, duration: 1s}\nsplits: []\n";
+    return source;
+}
+
+std::string deep_aliased_scenario(bool merge) {
+    std::string source = "schema_version: 2\nbase: &base\n";
+    for (std::size_t depth = 0; depth < 60; ++depth) {
+        source += indent(depth + 1) + "level" + std::to_string(depth) + ":\n";
+    }
+    source += indent(61) + "leaf: 0\n";
+    source += "deep:\n";
+    for (std::size_t depth = 0; depth < 45; ++depth) {
+        source += indent(depth + 1) + "level" + std::to_string(depth) + ":\n";
+    }
+    source += indent(46) + "aliased:";
+    if (merge) {
+        source += "\n" + indent(47) + "<<: *base\n";
+    } else {
+        source += " *base\n";
+    }
+    source += "start_condition: {type: elapsed, duration: 1s}\nsplits: []\n";
+    return source;
+}
+
+std::string wide_metadata_scenario(std::size_t fields) {
+    std::string source =
+        "schema_version: 2\n"
+        "metadata:\n";
+    for (std::size_t index = 0; index < fields; ++index) {
+        source += "  field" + std::to_string(index) + ": 0\n";
+    }
+    source += "start_condition: {type: elapsed, duration: 1s}\nsplits: []\n";
+    return source;
+}
+
 std::string deep_definition_chain_scenario(std::size_t definitions) {
     std::string source = "schema_version: 2\ndefinitions:\n  conditions:\n";
     source += "    c0:\n      condition: {type: elapsed, duration: 1s}\n";
@@ -113,6 +158,41 @@ TEST(ScenarioEditorLimits, ImportRejectsDeeplyNestedMappings) {
     );
 }
 
+TEST(ScenarioEditorLimits, ImportRejectsAliasAndMergeExpansionBeyondNodeBudget) {
+    const std::size_t fields = scenario::max_traversal_nodes / 2 + 10;
+    EXPECT_THROW(
+        expect_import_error(
+            wide_aliased_scenario(fields, false),
+            "maximum traversal node budget"
+        ),
+        ScenarioEditorError
+    );
+    EXPECT_THROW(
+        expect_import_error(
+            wide_aliased_scenario(fields, true),
+            "maximum traversal node budget"
+        ),
+        ScenarioEditorError
+    );
+}
+
+TEST(ScenarioEditorLimits, ImportRejectsAliasAndMergeExpansionBeyondDepthLimit) {
+    EXPECT_THROW(
+        expect_import_error(
+            deep_aliased_scenario(false),
+            "maximum nesting depth"
+        ),
+        ScenarioEditorError
+    );
+    EXPECT_THROW(
+        expect_import_error(
+            deep_aliased_scenario(true),
+            "maximum nesting depth"
+        ),
+        ScenarioEditorError
+    );
+}
+
 TEST(ScenarioEditorLimits, ImportRejectsDeepConditionsAndParameterExpansion) {
     EXPECT_THROW(
         expect_import_error(
@@ -135,6 +215,17 @@ TEST(ScenarioEditorLimits, ImportRejectsDeepConditionsAndParameterExpansion) {
         ),
         ScenarioEditorError
     );
+}
+
+TEST(ScenarioEditorLimits, ImportAcceptsNestedConditionsBelowTheDepthLimit) {
+    EXPECT_NO_THROW((void)import_scenario_yaml(deep_condition_scenario(60)));
+}
+
+TEST(ScenarioEditorLimits, EditorStateSerializesAcceptedWideMetadataMapping) {
+    EditorSession session = new_editor_session();
+    session.document = import_scenario_yaml(wide_metadata_scenario(5'000));
+    const auto state = editor_state_json(session);
+    EXPECT_EQ(state["document"]["extra_root"]["metadata"].size(), 5'000U);
 }
 
 TEST(ScenarioEditorLimits, SchemaValidationRejectsDeepConditions) {

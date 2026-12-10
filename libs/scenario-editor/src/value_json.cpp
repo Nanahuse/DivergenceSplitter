@@ -73,7 +73,6 @@ nlohmann::json value_to_json_impl(
     case ValueKind::mapping: {
         nlohmann::json result = nlohmann::json::object();
         for (const auto& [key, item] : value.mapping) {
-            check_budget(budget, depth, "scenario editor JSON value");
             result[key] = value_to_json_impl(item, budget, depth + 1);
         }
         return result;
@@ -119,7 +118,6 @@ Value value_from_json_impl(
         }
         Value result = Value::make_mapping();
         for (const auto& [key, item] : value.items()) {
-            check_budget(budget, depth, "scenario editor JSON value");
             result.mapping.emplace_back(key, value_from_json_impl(item, budget, depth + 1));
         }
         return result;

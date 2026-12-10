@@ -23,6 +23,7 @@
 #include "divergencesplitter/detector/detectors.hpp"
 #include "divergencesplitter/scenario/limits.hpp"
 #include "divergencesplitter/scenario/v2.hpp"
+#include "divergencesplitter/scenario/yaml_limits.hpp"
 #include "divergencesplitter/scenario/yaml_value.hpp"
 #include "divergencesplitter/text.hpp"
 #include "scenario_inheritance.hpp"
@@ -176,31 +177,49 @@ void validate_yaml(ryml::Tree& tree, ryml::ConstNodeRef root) {
     scenario::TraversalBudget budget;
     const auto visit = [&](auto&& self, ryml::ConstNodeRef node, std::size_t depth) -> void {
         check_traversal_budget(budget, depth, "scenario YAML");
-        const auto target = [&](ryml::csubstr name) {
+        const auto target_for = [&](ryml::ConstNodeRef alias, ryml::csubstr name) {
             const auto found = anchors.find(copy_scalar(name));
             if (found == anchors.end()) {
                 yaml_error("anchor not found: " + copy_scalar(name));
             }
             const auto value = found->second;
-            if (!value.invalid() && (value.id() == node.id()
-                || node.tree()->is_ancestor(node.id(), value.id()))) {
+            if (!value.invalid() && (value.id() == alias.id()
+                || alias.tree()->is_ancestor(alias.id(), value.id()))) {
                 yaml_error("cyclic alias: " + copy_scalar(name));
             }
             return value;
         };
         if (node.is_key_ref()) {
-            const auto value = target(node.key_ref());
+            const auto value = target_for(node, node.key_ref());
             if (!value.invalid() && value.is_container()) {
                 schema_error("mapping keys must be strings");
             }
         }
         if (node.is_val_ref()) {
-            const auto value = target(node.val_ref());
+            const auto value = target_for(node, node.val_ref());
             const auto parent = node.parent();
             const bool merge = (node.has_key() && node.key() == "<<")
                 || (!parent.invalid() && parent.is_seq() && parent.has_key() && parent.key() == "<<");
             if (merge && (value.invalid() || !value.is_map())) {
                 yaml_error("merge aliases must refer to mappings");
+            }
+            const auto expansion_status = scenario::account_yaml_alias_expansion(
+                node,
+                depth,
+                budget,
+                target_for
+            );
+            if (expansion_status == scenario::YamlExpansionStatus::cyclic_alias) {
+                yaml_error("cyclic alias: " + copy_scalar(node.val_ref()));
+            }
+            if (expansion_status != scenario::YamlExpansionStatus::within_limits) {
+                const auto status = expansion_status == scenario::YamlExpansionStatus::depth_exceeded
+                    ? scenario::TraversalBudget::Status::depth_exceeded
+                    : scenario::TraversalBudget::Status::node_budget_exceeded;
+                schema_error(scenario::limit_message(
+                    status,
+                    "scenario YAML after alias expansion"
+                ));
             }
             scenario_yaml::mark_extends_alias(tree, node);
         }
@@ -237,6 +256,17 @@ void validate_yaml(ryml::Tree& tree, ryml::ConstNodeRef root) {
                 }
             }
             self(self, item, depth + 1);
+        }
+    };
+    visit(visit, root, 0);
+}
+
+void validate_resolved_yaml(ryml::ConstNodeRef root) {
+    scenario::TraversalBudget budget;
+    const auto visit = [&](auto&& self, ryml::ConstNodeRef node, std::size_t depth) -> void {
+        check_traversal_budget(budget, depth, "resolved scenario YAML");
+        for (const auto child : node.children()) {
+            self(self, child, depth + 1);
         }
     };
     visit(visit, root, 0);
@@ -779,6 +809,7 @@ LoadedScenario load_scenario(
     }
     validate_yaml(tree, root);
     tree.resolve();
+    validate_resolved_yaml(root);
 
     try {
         RmsDetectors rms_detectors;

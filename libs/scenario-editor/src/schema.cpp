@@ -258,9 +258,12 @@ void validate_field_value(
     scenario::TraversalBudget& budget,
     std::size_t depth
 ) {
-    check_budget(budget, depth, "scenario editor schema");
     if (value.is_null()) {
         throw ScenarioEditorError(field_schema.name + " must not be null");
+    }
+    if (field_schema.kind != FieldKind::condition
+        && field_schema.kind != FieldKind::detector) {
+        check_budget(budget, depth, "scenario editor schema");
     }
     switch (field_schema.kind) {
     case FieldKind::text:
@@ -287,7 +290,7 @@ void validate_field_value(
         validate_duration(value.scalar, field_schema.name);
         break;
     case FieldKind::condition:
-        validate_condition_schema_impl(value, budget, depth + 1);
+        validate_condition_schema_impl(value, budget, depth);
         break;
     case FieldKind::condition_list:
         if (!value.is_sequence()) {
@@ -298,7 +301,7 @@ void validate_field_value(
         }
         break;
     case FieldKind::detector:
-        validate_detector_schema_impl(value, budget, depth + 1);
+        validate_detector_schema_impl(value, budget, depth);
         break;
     case FieldKind::roi:
         validate_roi(value, field_schema.name);
