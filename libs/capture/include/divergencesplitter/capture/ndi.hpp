@@ -21,8 +21,9 @@ struct NdiVideoView {
     const std::uint8_t* data{};
 };
 
-// The lease frees the SDK buffer even if conversion throws. BGR output never
-// aliases this buffer. Audio and metadata leases are released without decoding.
+// The lease frees the SDK buffer and retains its receiver even if conversion
+// throws or the frame source closes first. BGR output never aliases this
+// buffer. Audio and metadata leases are released without decoding.
 struct NdiCapturedFrame {
     NdiFrameType type{NdiFrameType::none};
     NdiVideoView video;
@@ -33,6 +34,9 @@ struct NdiCapturedFrame {
 class NdiApi {
 public:
     using Handle = void*;
+    // A frame lease can outlive the source that created it, so receivers use
+    // shared ownership instead of a raw SDK handle.
+    using Receiver = std::shared_ptr<void>;
     virtual ~NdiApi() = default;
     virtual bool initialize() = 0;
     virtual void destroy() noexcept = 0;
@@ -41,9 +45,8 @@ public:
     virtual void destroy_finder(Handle finder) noexcept = 0;
     virtual void wait_for_sources(Handle finder, std::uint32_t timeout_ms) = 0;
     virtual std::vector<std::string> sources(Handle finder) = 0;
-    virtual Handle create_receiver(const std::string& name) = 0;
-    virtual void destroy_receiver(Handle receiver) noexcept = 0;
-    virtual NdiCapturedFrame capture(Handle receiver, std::uint32_t timeout_ms) = 0;
+    virtual Receiver create_receiver(const std::string& name) = 0;
+    virtual NdiCapturedFrame capture(Receiver receiver, std::uint32_t timeout_ms) = 0;
 };
 
 class NdiRuntime final {

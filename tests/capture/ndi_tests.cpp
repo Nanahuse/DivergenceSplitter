@@ -3,17 +3,81 @@
 #include <atomic>
 #include <condition_variable>
 #include <future>
+#include <string>
 #include <mutex>
+#include <new>
 #include <thread>
+#include <vector>
 
 #include "divergencesplitter/capture/ndi.hpp"
 #include "divergencesplitter/capture/frame_source.hpp"
 #include "divergencesplitter/capture/capture_pipeline.hpp"
+#include "ndi_sdk_testing.hpp"
 
 using namespace divergencesplitter;
 using namespace std::chrono_literals;
 
 namespace {
+struct SdkAdapterState;
+SdkAdapterState* sdk_adapter_state{};
+
+struct SdkAdapterState {
+    std::vector<std::string> events;
+    bool receiver_created{true};
+    void* receiver_handle{};
+    NDIlib_v5 functions{};
+
+    SdkAdapterState() {
+        receiver_handle = &functions;
+        functions.initialize = [] {
+            sdk_adapter_state->events.emplace_back("initialize");
+            return true;
+        };
+        functions.destroy = [] { sdk_adapter_state->events.emplace_back("destroy"); };
+        functions.version = [] { return "instrumented"; };
+        functions.recv_create_v3 = [](const NDIlib_recv_create_v3_t*) {
+            sdk_adapter_state->events.emplace_back("create");
+            return sdk_adapter_state->receiver_created
+                ? static_cast<NDIlib_recv_instance_t>(sdk_adapter_state->receiver_handle)
+                : nullptr;
+        };
+        functions.recv_destroy = [](NDIlib_recv_instance_t instance) {
+            EXPECT_EQ(instance, sdk_adapter_state->receiver_handle);
+            sdk_adapter_state->events.emplace_back("destroy_receiver");
+        };
+        functions.recv_capture_v2 = [](NDIlib_recv_instance_t, NDIlib_video_frame_v2_t* video,
+                                       NDIlib_audio_frame_v2_t*, NDIlib_metadata_frame_t*,
+                                       std::uint32_t) {
+            sdk_adapter_state->events.emplace_back("capture");
+            video->xres = 1;
+            video->yres = 1;
+            video->line_stride_in_bytes = 4;
+            video->FourCC = NDIlib_FourCC_video_type_BGRA;
+            return NDIlib_frame_type_video;
+        };
+        functions.recv_free_video_v2 = [](NDIlib_recv_instance_t,
+                                          const NDIlib_video_frame_v2_t*) {
+            sdk_adapter_state->events.emplace_back("free_video");
+        };
+    }
+};
+
+std::shared_ptr<NdiApi> make_instrumented_api(
+    SdkAdapterState& state,
+    bool fail_receiver_owner_allocation = false
+) {
+    sdk_adapter_state = &state;
+    auto library = std::shared_ptr<void>(
+        &state,
+        [&state](void*) { state.events.emplace_back("unload"); }
+    );
+    return detail::make_ndi_sdk_api_for_testing(
+        &state.functions,
+        std::move(library),
+        fail_receiver_owner_allocation
+    );
+}
+
 struct FakeApi final : NdiApi {
     int initialized{}, destroyed{}, finders{}, freed_finders{}, receivers{}, freed_receivers{}, freed_frames{};
     bool init_ok{true}, finder_ok{true}, receiver_ok{true}, fail_sources{};
@@ -33,19 +97,82 @@ struct FakeApi final : NdiApi {
         if (fail_sources) throw std::runtime_error("discovery failed");
         return names;
     }
-    Handle create_receiver(const std::string& name) override {
-        ++receivers; selected = name; return receiver_ok ? this : nullptr;
+    Receiver create_receiver(const std::string& name) override {
+        ++receivers;
+        selected = name;
+        if (!receiver_ok) return {};
+        return Receiver{this, [this](void*) { ++freed_receivers; }};
     }
-    void destroy_receiver(Handle) noexcept override { ++freed_receivers; }
-    NdiCapturedFrame capture(Handle, std::uint32_t timeout) override {
+    NdiCapturedFrame capture(Receiver receiver, std::uint32_t timeout) override {
         last_timeout = timeout;
+        struct Lease {
+            std::shared_ptr<void> receiver;
+        };
+        auto lease = std::shared_ptr<void>(new Lease{std::move(receiver)}, [this](void* value) {
+            ++freed_frames;
+            delete static_cast<Lease*>(value);
+        });
         return {next_type, {2, 1, 8, next_format, pixels.data()},
-            std::shared_ptr<void>(this, [this](void*) { ++freed_frames; })};
+            std::move(lease)};
     }
 };
 }
 
 
+
+TEST(NdiSdkAdapter, FailedReceiverCreationDoesNotDestroyANullInstance) {
+    SdkAdapterState state;
+    auto api = make_instrumented_api(state);
+    auto runtime = std::make_shared<NdiRuntime>(api);
+    state.receiver_created = false;
+
+    EXPECT_FALSE(api->create_receiver("offline source"));
+    runtime.reset();
+    api.reset();
+
+    EXPECT_EQ(state.events, (std::vector<std::string>{
+        "initialize", "create", "destroy", "unload"
+    }));
+    sdk_adapter_state = nullptr;
+}
+
+TEST(NdiSdkAdapter, ReceiverOwnerAllocationFailureDestroysReceiver) {
+    SdkAdapterState state;
+    auto api = make_instrumented_api(state, true);
+    auto runtime = std::make_shared<NdiRuntime>(api);
+
+    EXPECT_THROW((void)api->create_receiver("offline source"), std::bad_alloc);
+    runtime.reset();
+    api.reset();
+
+    EXPECT_EQ(state.events, (std::vector<std::string>{
+        "initialize", "create", "destroy_receiver", "destroy", "unload"
+    }));
+    sdk_adapter_state = nullptr;
+}
+
+TEST(NdiSdkAdapter, FrameLeaseOwnsSdkAndLibraryThroughShutdown) {
+    SdkAdapterState state;
+    auto api = make_instrumented_api(state);
+    auto runtime = std::make_shared<NdiRuntime>(api);
+    auto receiver = api->create_receiver("sender");
+    ASSERT_TRUE(receiver);
+    auto frame = api->capture(receiver, 0);
+    ASSERT_EQ(frame.type, NdiFrameType::video);
+    ASSERT_TRUE(frame.lease);
+    receiver.reset();
+
+    runtime.reset();
+    api.reset();
+    EXPECT_EQ(state.events, (std::vector<std::string>{"initialize", "create", "capture"}));
+
+    frame.lease.reset();
+    EXPECT_EQ(state.events, (std::vector<std::string>{
+        "initialize", "create", "capture", "free_video", "destroy_receiver",
+        "destroy", "unload"
+    }));
+    sdk_adapter_state = nullptr;
+}
 
 TEST(NdiRuntime, AvailabilityIsConsistent) {
     const auto& status = ndi_runtime_status();
@@ -108,6 +235,18 @@ TEST(Ndi, ReceiverCreationFailureAndIdempotentClose) {
     source.close();
     source.close();
     EXPECT_EQ(api->receivers, 2);
+    EXPECT_EQ(api->freed_receivers, 1);
+}
+
+TEST(Ndi, FrameLeaseKeepsReceiverAliveAfterHandleIsReleased) {
+    auto api = std::make_shared<FakeApi>();
+    api->next_type = NdiFrameType::video;
+    auto receiver = api->create_receiver("sender");
+    auto frame = api->capture(receiver, 50);
+    receiver.reset();
+    EXPECT_EQ(api->freed_receivers, 0);
+    frame.lease.reset();
+    EXPECT_EQ(api->freed_frames, 1);
     EXPECT_EQ(api->freed_receivers, 1);
 }
 
