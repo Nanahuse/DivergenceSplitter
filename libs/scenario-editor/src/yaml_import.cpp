@@ -300,7 +300,7 @@ ScenarioDocument import_scenario_yaml(std::string_view source, std::string sourc
         }
         root = root.first_child();
         while (!root.next_sibling().invalid()) {
-            tree.remove(root.next_sibling().id());
+            scenario::remove_yaml_subtree_iteratively(tree, root.next_sibling().id());
         }
     }
     if (root.invalid() || !root.is_map()) {

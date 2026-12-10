@@ -3,12 +3,37 @@
 #include <cstddef>
 #include <functional>
 #include <set>
+#include <vector>
 
 #include <ryml/ryml.hpp>
 
 #include "divergencesplitter/scenario/limits.hpp"
 
 namespace divergencesplitter::scenario {
+
+// RapidYAML 0.16.0 implements Tree::remove() by recursively releasing the
+// node's children. A later YAML document is discarded before traversal limits
+// apply, so bound that work with an explicit work list instead of recursing
+// into an arbitrarily deep subtree.
+inline void remove_yaml_subtree_iteratively(ryml::Tree& tree, ryml::id_type root) {
+    std::vector<ryml::id_type> pending{root};
+    std::vector<ryml::id_type> nodes;
+    while (!pending.empty()) {
+        const auto node = pending.back();
+        pending.pop_back();
+        nodes.push_back(node);
+        for (auto child = tree.first_child(node);
+             child != ryml::NONE;
+             child = tree.next_sibling(child)) {
+            pending.push_back(child);
+        }
+    }
+    // Reverse pre-order releases every descendant before its ancestor, so each
+    // Tree::remove() call only sees a leaf and cannot recurse.
+    for (auto it = nodes.rbegin(); it != nodes.rend(); ++it) {
+        tree.remove(*it);
+    }
+}
 
 enum class YamlExpansionStatus {
     within_limits,

@@ -186,6 +186,21 @@ std::string deep_keyed_aliased_scenario() {
     return source;
 }
 
+std::string deeply_nested_later_document() {
+    // Flow style keeps the fixture compact while making the discarded document
+    // deep enough that recursive removal would exhaust the stack.
+    constexpr std::size_t depth = 100'000;
+    std::string source =
+        "schema_version: 2\n"
+        "start_condition: {type: elapsed, duration: 1s}\n"
+        "splits: []\n"
+        "---\n";
+    source.append(depth, '[');
+    source.append(depth, ']');
+    source.push_back('\n');
+    return source;
+}
+
 }  // namespace
 
 TEST(ScenarioV2, ResolvesDefaultsWithAndNestedDefinitions) {
@@ -673,6 +688,14 @@ TEST(ScenarioV2, AcceptsNestedConditionsBelowTheDepthLimit) {
     TemporaryDirectory directory;
     const auto loaded = load_scenario(
         write_scenario(directory, deep_condition_scenario(60))
+    );
+    ASSERT_TRUE(loaded.scenario.start_condition);
+}
+
+TEST(ScenarioV2, IgnoresDeeplyNestedLaterDocuments) {
+    TemporaryDirectory directory;
+    const auto loaded = load_scenario(
+        write_scenario(directory, deeply_nested_later_document())
     );
     ASSERT_TRUE(loaded.scenario.start_condition);
 }

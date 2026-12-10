@@ -819,7 +819,7 @@ LoadedScenario load_scenario(
         }
         root = root.first_child();
         while (!root.next_sibling().invalid()) {
-            tree.remove(root.next_sibling().id());
+            scenario::remove_yaml_subtree_iteratively(tree, root.next_sibling().id());
         }
     }
     validate_yaml(tree, root);
