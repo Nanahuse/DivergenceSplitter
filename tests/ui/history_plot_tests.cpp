@@ -1,3 +1,6 @@
+#include <algorithm>
+#include <limits>
+
 #include <gtest/gtest.h>
 #include <imgui.h>
 #include <implot.h>
@@ -561,6 +564,7 @@ TEST(HistoryPlot, CachedSharedChartSplitsPastSixteenBitIndexRange) {
     SharedHistoryChart chart;
     SharedPlotRenderCache cache;
     chart.seconds = 30;
+    const auto palette = theme::chart_colors(theme::Mode::dark);
     auto& line = chart.series.emplace_back();
     line.path = "dense";
     line.current = true;
@@ -571,17 +575,26 @@ TEST(HistoryPlot, CachedSharedChartSplitsPastSixteenBitIndexRange) {
     for (int i = 0; i < sample_count; ++i)
         points.push_back({{30'000'000'000LL + static_cast<long long>(i) * 400'000LL},
             i % 2 == 0 ? 0.2f : 0.8f});
+    constexpr double now = 60;
+    constexpr ImVec2 plot_size{300, 120};
+    const auto trace_ink = ImGui::ColorConvertFloat4ToU32(shared_series_color("dense", palette, true));
+    const auto trace_rgb = trace_ink & ~IM_COL32_A_MASK;
 
     for (int frame = 0; frame < 2; ++frame) {
         fixture.begin();
+        const auto origin = ImGui::GetCursorScreenPos();
         draw_shared_chart("shared", chart, 60, 30, {300, 120},
-            theme::chart_colors(theme::Mode::dark), 1, &cache);
+            palette, 1, &cache);
         fixture.end();
         const auto* data = ImGui::GetDrawData();
         ASSERT_NE(data, nullptr);
         ASSERT_GT(data->TotalVtxCount, 65'535);
         ASSERT_GT(data->TotalIdxCount, 65'535);
         int nonempty_commands = 0;
+        int trace_triangles = 0;
+        int long_trace_triangles = 0;
+        float trace_left = std::numeric_limits<float>::max();
+        float trace_right = std::numeric_limits<float>::lowest();
         for (int i = 0; i < data->CmdListsCount; ++i) {
             const auto& draw = *data->CmdLists[i];
             for (const auto& command : draw.CmdBuffer) {
@@ -591,14 +604,46 @@ TEST(HistoryPlot, CachedSharedChartSplitsPastSixteenBitIndexRange) {
                 ASSERT_LE(command.IdxOffset, index_count);
                 ASSERT_LE(command.ElemCount, index_count - command.IdxOffset);
                 const auto vertex_count = static_cast<unsigned int>(draw.VtxBuffer.Size);
+                std::uint64_t minimum_vertex = std::numeric_limits<std::uint64_t>::max();
+                std::uint64_t maximum_vertex = 0;
                 for (unsigned int index = 0; index < command.ElemCount; ++index) {
                     const auto vertex = static_cast<std::uint64_t>(command.VtxOffset) +
                         draw.IdxBuffer[command.IdxOffset + index];
                     ASSERT_LT(vertex, static_cast<std::uint64_t>(vertex_count));
+                    minimum_vertex = std::min(minimum_vertex, vertex);
+                    maximum_vertex = std::max(maximum_vertex, vertex);
+                }
+                EXPECT_LE(maximum_vertex - minimum_vertex + 1, 65'536);
+
+                ASSERT_EQ(command.ElemCount % 3, 0);
+                for (unsigned int index = 0; index + 2 < command.ElemCount; index += 3) {
+                    const auto& a = draw.VtxBuffer[command.VtxOffset + draw.IdxBuffer[command.IdxOffset + index]];
+                    const auto& b = draw.VtxBuffer[command.VtxOffset + draw.IdxBuffer[command.IdxOffset + index + 1]];
+                    const auto& c = draw.VtxBuffer[command.VtxOffset + draw.IdxBuffer[command.IdxOffset + index + 2]];
+                    if (((a.col ^ trace_rgb) & ~IM_COL32_A_MASK) != 0 ||
+                        ((b.col ^ trace_rgb) & ~IM_COL32_A_MASK) != 0 ||
+                        ((c.col ^ trace_rgb) & ~IM_COL32_A_MASK) != 0)
+                        continue;
+                    ++trace_triangles;
+                    const auto left = std::min({a.pos.x, b.pos.x, c.pos.x});
+                    const auto right = std::max({a.pos.x, b.pos.x, c.pos.x});
+                    trace_left = std::min(trace_left, left);
+                    trace_right = std::max(trace_right, right);
+                    if (right - left > 8)
+                        ++long_trace_triangles;
                 }
             }
         }
         EXPECT_GE(nonempty_commands, 2);
+        EXPECT_GT(trace_triangles, 0);
+        EXPECT_EQ(long_trace_triangles, 0);
+        const auto left = origin.x + 7.0f;
+        const auto right = origin.x + plot_size.x - 7.0f;
+        const auto pixels_per_second = (right - left) / chart.seconds;
+        const auto expected_left = right + (30.0 - now) * pixels_per_second;
+        const auto expected_right = right + ((30.0 + (sample_count - 1) * 0.0004) - now) * pixels_per_second;
+        EXPECT_NEAR(trace_left, expected_left, 3.0f);
+        EXPECT_NEAR(trace_right, expected_right, 3.0f);
     }
 }
 

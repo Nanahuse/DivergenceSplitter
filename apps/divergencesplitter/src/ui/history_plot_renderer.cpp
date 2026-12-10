@@ -256,6 +256,29 @@ bool append_trace_mesh(ImDrawList& draw, const SharedTraceMesh& mesh, float x, f
     return true;
 }
 
+void add_trace_polyline(ImDrawList& draw, const std::vector<ImVec2>& points, ImU32 color, float stroke) {
+    if (points.size() < 2) return;
+    // AddPolyline reserves its complete mesh in one call. Keep every submission
+    // inside one ImDrawIdx span, using the worst-case four vertices per point.
+    constexpr auto index_capacity =
+        static_cast<std::uint64_t>(std::numeric_limits<ImDrawIdx>::max()) + 1;
+    constexpr auto maximum_vertices_per_point = std::uint64_t{4};
+    constexpr auto maximum_points = static_cast<int>(index_capacity / maximum_vertices_per_point);
+    const auto current = std::min(static_cast<std::uint64_t>(draw._VtxCurrentIdx), index_capacity);
+    const auto remaining = index_capacity - current;
+    const auto active_capacity = std::max(2, static_cast<int>(remaining / maximum_vertices_per_point));
+    const auto batch_limit = std::min(maximum_points, active_capacity);
+
+    for (auto begin = std::size_t{}; begin + 1 < points.size();) {
+        const auto end = std::min(points.size(), begin + static_cast<std::size_t>(batch_limit));
+        draw.AddPolyline(points.data() + begin, static_cast<int>(end - begin), color,
+            ImDrawFlags_None, stroke);
+        if (end == points.size()) break;
+        // Repeat the boundary point so adjacent submissions stay connected.
+        begin = end - 1;
+    }
+}
+
 void draw_shared_traces(ImDrawList& draw, const SharedHistoryChart& chart, double now,
     double seconds, double pixels_per_second, float right, float bottom, float height,
     const theme::ChartColors& palette, float scale, SharedPlotRenderCache& cache) {
@@ -313,7 +336,7 @@ void draw_shared_traces(ImDrawList& draw, const SharedHistoryChart& chart, doubl
                         points.push_back(pixel);
                 }
                 if (points.size() == 1) draw.AddCircleFilled(points.front(), 1.8f * scale, ink);
-                else draw.AddPolyline(points.data(), static_cast<int>(points.size()), ink, ImDrawFlags_None, stroke);
+                else add_trace_polyline(draw, points, ink, stroke);
             }
         }
         mesh.valid = capture_trace_mesh(mesh, draw, first_vertex, first_index, first_command);
