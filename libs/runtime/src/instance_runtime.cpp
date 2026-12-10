@@ -109,12 +109,28 @@ void InstanceRuntime::start() {
     if (previous.joinable()) {
         previous.join();
     }
-    if (has_run_) {
-        client_->reopen();
+    try {
+        if (has_run_) {
+            client_->reopen();
+        }
+        has_run_ = true;
+        set_state(InstanceState::connecting);
+        thread_ = std::thread(&InstanceRuntime::run, this);
+    } catch (const std::exception& error) {
+        {
+            std::scoped_lock lock{frame_mutex_};
+            running_ = false;
+        }
+        set_state(InstanceState::failed, error.what());
+        throw;
+    } catch (...) {
+        {
+            std::scoped_lock lock{frame_mutex_};
+            running_ = false;
+        }
+        set_state(InstanceState::failed, "failed to start bridge");
+        throw;
     }
-    has_run_ = true;
-    set_state(InstanceState::connecting);
-    thread_ = std::thread(&InstanceRuntime::run, this);
 }
 
 void InstanceRuntime::stop() {
@@ -319,6 +335,7 @@ void InstanceRuntime::run() {
     {
         std::scoped_lock lock{frame_mutex_};
         running_ = false;
+        pending_frame_.reset();
     }
 
     scheduled_action_.reset();

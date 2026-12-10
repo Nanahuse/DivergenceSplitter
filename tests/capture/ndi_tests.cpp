@@ -455,3 +455,47 @@ TEST(CapturePipeline, StartFromFrameCallbackDoesNotBlockStop) {
     }
     EXPECT_EQ(state->opened, 1);
 }
+
+TEST(CapturePipeline, StartFromFatalErrorCallbackDoesNotBlockStop) {
+    auto state = std::make_shared<PipelineState>();
+    state->fatal = true;
+    std::mutex callback_mutex;
+    std::condition_variable callback_changed;
+    bool callback_entered{};
+    bool allow_start{};
+    bool start_returned{};
+    CapturePipeline* pipeline_ptr{};
+    CapturePipeline pipeline{std::make_unique<ControlledSource>(state), FrameNormalizer{},
+        [](auto) { ADD_FAILURE(); },
+        [&](auto) {
+            std::unique_lock lock{callback_mutex};
+            callback_entered = true;
+            callback_changed.notify_all();
+            callback_changed.wait(lock, [&] { return allow_start; });
+            pipeline_ptr->start();
+            start_returned = true;
+        }};
+    pipeline_ptr = &pipeline;
+
+    pipeline.start();
+    {
+        std::unique_lock lock{callback_mutex};
+        ASSERT_TRUE(callback_changed.wait_for(lock, 2s, [&] { return callback_entered; }));
+    }
+
+    std::thread stopper{[&] { pipeline.stop(); }};
+    std::this_thread::sleep_for(50ms);
+    {
+        std::scoped_lock lock{callback_mutex};
+        allow_start = true;
+    }
+    callback_changed.notify_all();
+    stopper.join();
+
+    {
+        std::scoped_lock lock{callback_mutex};
+        EXPECT_TRUE(start_returned);
+    }
+    EXPECT_FALSE(pipeline.stats().running);
+    EXPECT_GE(state->closed, 1);
+}

@@ -181,16 +181,16 @@ void CapturePipeline::run() {
         error = "unknown capture failure";
     }
 
+    source_->close();
+    if (!error.empty()) {
+        publish_error(error);
+    }
     {
         std::scoped_lock lock{mutex_};
         running_ = false;
         if (!error.empty()) {
             last_error_ = error;
         }
-    }
-    source_->close();
-    if (!error.empty()) {
-        publish_error(error);
     }
     cv_.notify_all();
 }

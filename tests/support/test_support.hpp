@@ -79,6 +79,9 @@ public:
         closed_ = true;
     }
     void reopen() override {
+        if (on_reopen) {
+            on_reopen();
+        }
         std::scoped_lock lock{mutex_};
         ready_ = true;
         closed_ = false;
@@ -123,6 +126,7 @@ public:
 
     std::function<BridgeControlResult(ActionOperation)> on_execute;
     std::function<BridgeSnapshot()> on_synchronize;
+    std::function<void()> on_reopen;
 
 private:
     mutable std::mutex mutex_;

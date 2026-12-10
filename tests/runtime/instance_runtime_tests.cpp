@@ -429,6 +429,63 @@ TEST(InstanceRuntime, RestartsAfterFatalBridgeError) {
     EXPECT_EQ(runtime.state(), InstanceState::stopped);
 }
 
+TEST(InstanceRuntime, RetriesRestartAfterTransientReopenFailure) {
+    auto fake = std::make_unique<test::FakeBridgeClient>(
+        test::make_snapshot(TimerPhase::not_running, -1, 2)
+    );
+    auto* bridge = fake.get();
+    InstanceRuntime runtime{0, split_scenario(), std::move(fake)};
+    runtime.start();
+    ASSERT_TRUE(test::wait_until([&]() { return runtime.state() == InstanceState::ready; }));
+    runtime.stop();
+
+    std::atomic_int reopen_attempts{};
+    bridge->on_reopen = [&reopen_attempts] {
+        if (reopen_attempts.fetch_add(1) == 0) {
+            throw BridgeError{BridgeErrorKind::connection_lost, "transient reopen failure"};
+        }
+    };
+
+    EXPECT_THROW(runtime.start(), BridgeError);
+    EXPECT_EQ(reopen_attempts.load(), 1);
+    EXPECT_EQ(runtime.state(), InstanceState::failed);
+    EXPECT_EQ(runtime.diagnostics().error, "transient reopen failure");
+
+    runtime.start();
+    ASSERT_TRUE(test::wait_until([&]() { return runtime.state() == InstanceState::ready; }));
+    EXPECT_EQ(reopen_attempts.load(), 2);
+    EXPECT_EQ(bridge->reopen_count(), 1U);
+    runtime.stop();
+}
+
+TEST(InstanceRuntime, RestartDiscardsFrameQueuedBeforeFatalAttachFailure) {
+    auto fake = std::make_unique<test::FakeBridgeClient>(
+        test::make_snapshot(TimerPhase::not_running, -1, 2)
+    );
+    auto* bridge = fake.get();
+    std::atomic_int synchronize_count{};
+    bridge->on_synchronize = [bridge, &synchronize_count] {
+        if (synchronize_count.fetch_add(1) == 0) {
+            throw BridgeError{BridgeErrorKind::protocol_error, "fatal attach failure"};
+        }
+        return bridge->snapshot();
+    };
+
+    Scenario scenario;
+    scenario.start_condition = visible();
+    InstanceRuntime runtime{0, std::move(scenario), std::move(fake)};
+    runtime.publish_frame(white_frame());
+    runtime.start();
+    ASSERT_TRUE(test::wait_until([&]() { return runtime.state() == InstanceState::failed; }));
+
+    runtime.start();
+    ASSERT_TRUE(test::wait_until([&]() { return runtime.state() == InstanceState::ready; }));
+    std::this_thread::sleep_for(100ms);
+    EXPECT_EQ(runtime.diagnostics().action_count, 0U);
+    EXPECT_TRUE(bridge->actions().empty());
+    runtime.stop();
+}
+
 TEST(InstanceRuntime, EmptyFatalErrorRetainsFailedState) {
     auto fake = std::make_unique<test::FakeBridgeClient>(
         test::make_snapshot(TimerPhase::not_running, -1, 2)
