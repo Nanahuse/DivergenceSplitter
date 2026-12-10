@@ -90,6 +90,7 @@ private:
     bool manual_reset_requested_{false};
     bool stop_requested_{false};
     bool running_{false};
+    bool has_run_{false};
     std::uint64_t last_dropped_count_{};
     struct ScheduledAction {
         Action action;

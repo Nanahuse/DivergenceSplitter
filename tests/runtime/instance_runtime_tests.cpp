@@ -417,16 +417,36 @@ TEST(InstanceRuntime, RestartsAfterFatalBridgeError) {
     }));
     EXPECT_EQ(runtime.diagnostics().error, "fatal protocol failure");
 
-    bridge->set_ready(true);
     runtime.start();
     ASSERT_TRUE(test::wait_until([&]() {
         return runtime.state() == InstanceState::ready;
     }));
     EXPECT_EQ(synchronize_count.load(), 2);
     EXPECT_EQ(runtime.diagnostics().generation, 1U);
+    EXPECT_EQ(bridge->reopen_count(), 1U);
 
     runtime.stop();
     EXPECT_EQ(runtime.state(), InstanceState::stopped);
+}
+
+TEST(InstanceRuntime, EmptyFatalErrorRetainsFailedState) {
+    auto fake = std::make_unique<test::FakeBridgeClient>(
+        test::make_snapshot(TimerPhase::not_running, -1, 2)
+    );
+    auto* bridge = fake.get();
+    bridge->on_synchronize = []() -> BridgeSnapshot {
+        throw BridgeError{BridgeErrorKind::protocol_error, ""};
+    };
+
+    InstanceRuntime runtime{0, split_scenario(), std::move(fake)};
+    runtime.start();
+    ASSERT_TRUE(test::wait_until([&]() {
+        return runtime.state() == InstanceState::failed;
+    }));
+    EXPECT_TRUE(runtime.diagnostics().error.empty());
+
+    runtime.stop();
+    EXPECT_EQ(runtime.state(), InstanceState::failed);
 }
 
 TEST(InstanceRuntime, AutomaticResetIsEvaluatedDuringReactionWait) {

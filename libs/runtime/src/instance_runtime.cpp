@@ -109,6 +109,10 @@ void InstanceRuntime::start() {
     if (previous.joinable()) {
         previous.join();
     }
+    if (has_run_) {
+        client_->reopen();
+    }
+    has_run_ = true;
     set_state(InstanceState::connecting);
     thread_ = std::thread(&InstanceRuntime::run, this);
 }
@@ -236,7 +240,7 @@ InstanceDiagnosticsSnapshot InstanceRuntime::diagnostics(bool include_history, c
 }
 
 void InstanceRuntime::run() {
-    std::string fatal_error;
+    std::optional<std::string> fatal_error;
     try {
         while (!stop_requested()) {
             if (!client_->is_ready()) {
@@ -245,6 +249,9 @@ void InstanceRuntime::run() {
                 } catch (const BridgeError& error) {
                     if (fatal_bridge_error(error.kind())) {
                         fatal_error = error.what();
+                        break;
+                    }
+                    if (error.kind() == BridgeErrorKind::closed) {
                         break;
                     }
                     std::this_thread::sleep_for(std::chrono::milliseconds{50});
@@ -322,8 +329,8 @@ void InstanceRuntime::run() {
         run_.reset();
     }
     client_->close();
-    if (!fatal_error.empty()) {
-        set_state(InstanceState::failed, fatal_error);
+    if (fatal_error.has_value()) {
+        set_state(InstanceState::failed, *fatal_error);
     } else {
         set_state(InstanceState::stopped);
     }

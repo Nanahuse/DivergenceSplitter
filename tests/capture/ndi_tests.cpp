@@ -408,3 +408,50 @@ TEST(CapturePipeline, RestartsAfterFatalError) {
     pipeline.stop();
     EXPECT_GE(state->closed, 2);
 }
+
+TEST(CapturePipeline, StartFromFrameCallbackDoesNotBlockStop) {
+    auto state = std::make_shared<PipelineState>();
+    state->resume = true;
+    std::mutex callback_mutex;
+    std::condition_variable callback_changed;
+    bool callback_entered{};
+    bool allow_start{};
+    bool start_returned{};
+    CapturePipeline* pipeline_ptr{};
+    CapturePipeline pipeline{std::make_unique<ControlledSource>(state), FrameNormalizer{},
+        [&](auto) {
+            std::unique_lock lock{callback_mutex};
+            callback_entered = true;
+            callback_changed.notify_all();
+            callback_changed.wait(lock, [&] { return allow_start; });
+            pipeline_ptr->start();
+            start_returned = true;
+        },
+        [](auto error) { ADD_FAILURE() << error; }};
+    pipeline_ptr = &pipeline;
+
+    pipeline.start();
+    {
+        std::unique_lock lock{callback_mutex};
+        ASSERT_TRUE(callback_changed.wait_for(lock, 2s, [&] { return callback_entered; }));
+    }
+
+    std::thread stopper{[&] { pipeline.stop(); }};
+    const auto deadline = std::chrono::steady_clock::now() + 2s;
+    while (pipeline.stats().running && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(5ms);
+    }
+    ASSERT_FALSE(pipeline.stats().running);
+    {
+        std::scoped_lock lock{callback_mutex};
+        allow_start = true;
+    }
+    callback_changed.notify_all();
+    stopper.join();
+
+    {
+        std::scoped_lock lock{callback_mutex};
+        EXPECT_TRUE(start_returned);
+    }
+    EXPECT_EQ(state->opened, 1);
+}
