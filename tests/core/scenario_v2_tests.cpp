@@ -164,6 +164,28 @@ std::string deep_aliased_scenario(bool merge) {
     return source;
 }
 
+std::string deep_keyed_aliased_scenario() {
+    std::string source =
+        "schema_version: 2\n"
+        "metadata:\n"
+        "  ? &key label\n"
+        "  : value\n"
+        "base: &base\n";
+    for (std::size_t depth = 0; depth < 60; ++depth) {
+        source += indent(depth + 1) + "level" + std::to_string(depth) + ":\n";
+    }
+    source += indent(61) + "leaf: 0\n";
+    source += "deep:\n";
+    for (std::size_t depth = 0; depth < 45; ++depth) {
+        source += indent(depth + 1) + "level" + std::to_string(depth) + ":\n";
+    }
+    source += indent(46) + "aliased:\n";
+    source += indent(47) + "? *key\n";
+    source += indent(47) + ": *base\n";
+    source += "start_condition: {type: elapsed, duration: 1s}\nsplits: []\n";
+    return source;
+}
+
 }  // namespace
 
 TEST(ScenarioV2, ResolvesDefaultsWithAndNestedDefinitions) {
@@ -605,6 +627,14 @@ TEST(ScenarioV2, RejectsAliasAndMergeExpansionBeyondDepthLimit) {
     expect_load_error(
         write_scenario(directory, deep_aliased_scenario(true)),
         "maximum nesting depth"
+    );
+}
+
+TEST(ScenarioV2, RejectsKeyAndValueAliasExpansionBeyondDepthLimit) {
+    TemporaryDirectory directory;
+    expect_load_error(
+        write_scenario(directory, deep_keyed_aliased_scenario()),
+        "scenario YAML after alias expansion exceeds the maximum nesting depth"
     );
 }
 

@@ -47,11 +47,17 @@ ryml::Callbacks yaml_callbacks() {
 }
 
 void validate_and_resolve_yaml(ryml::Tree& tree, ConstNodeRef root) {
+    enum class AliasBinding {
+        key,
+        value,
+    };
     std::map<std::string, ConstNodeRef> anchors;
-    std::map<ryml::id_type, ConstNodeRef> alias_targets;
+    std::map<std::pair<ryml::id_type, AliasBinding>, ConstNodeRef> alias_targets;
     scenario::TraversalBudget budget;
-    const auto target_for = [&](ConstNodeRef alias, ryml::csubstr name) {
-        const auto bound = alias_targets.find(alias.id());
+    const auto target_for = [&](ConstNodeRef alias, ryml::csubstr name,
+                                AliasBinding binding) {
+        const auto key = std::make_pair(alias.id(), binding);
+        const auto bound = alias_targets.find(key);
         if (bound != alias_targets.end()) {
             return bound->second;
         }
@@ -65,8 +71,11 @@ void validate_and_resolve_yaml(ryml::Tree& tree, ConstNodeRef root) {
                 || alias.tree()->is_ancestor(alias.id(), value.id()))) {
             yaml_error("cyclic alias: " + copy_scalar(name));
         }
-        alias_targets.emplace(alias.id(), value);
+        alias_targets.emplace(key, value);
         return value;
+    };
+    const auto value_target_for = [&](ConstNodeRef alias, ryml::csubstr name) {
+        return target_for(alias, name, AliasBinding::value);
     };
 
     const auto visit = [&](auto&& self, ConstNodeRef node, std::size_t depth) -> void {
@@ -75,13 +84,13 @@ void validate_and_resolve_yaml(ryml::Tree& tree, ConstNodeRef root) {
             throw ScenarioEditorError(scenario::limit_message(status, "scenario YAML"));
         }
         if (node.is_key_ref()) {
-            const auto value = target_for(node, node.key_ref());
+            const auto value = target_for(node, node.key_ref(), AliasBinding::key);
             if (!value.invalid() && value.is_container()) {
                 yaml_error("mapping keys must be strings");
             }
         }
         if (node.is_val_ref()) {
-            const auto value = target_for(node, node.val_ref());
+            const auto value = target_for(node, node.val_ref(), AliasBinding::value);
             const auto parent = node.parent();
             const bool merge = (node.has_key() && node.key() == "<<")
                 || (!parent.invalid() && parent.is_seq() && parent.has_key()
@@ -93,7 +102,7 @@ void validate_and_resolve_yaml(ryml::Tree& tree, ConstNodeRef root) {
                 node,
                 depth,
                 budget,
-                target_for
+                value_target_for
             );
             if (expansion_status == scenario::YamlExpansionStatus::cyclic_alias) {
                 yaml_error("cyclic alias: " + copy_scalar(node.val_ref()));
