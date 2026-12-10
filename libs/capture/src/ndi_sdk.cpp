@@ -7,6 +7,7 @@
 
 #include <filesystem>
 #include <memory>
+#include <new>
 #include <optional>
 #include <string>
 #include <utility>
@@ -164,15 +165,44 @@ struct ReceiverToken {
     std::shared_ptr<SdkLifetime> lifetime;
     NDIlib_recv_instance_t handle{};
 
+    ReceiverToken(std::shared_ptr<SdkLifetime> owner, NDIlib_recv_instance_t instance)
+        : lifetime(std::move(owner)), handle(instance) {}
     ~ReceiverToken() { lifetime->functions->recv_destroy(handle); }
+};
+
+// Lets tests fail the owner allocation without replacing global operator new.
+template <class T>
+struct ReceiverOwnerAllocator {
+    using value_type = T;
+    bool fail{};
+
+    ReceiverOwnerAllocator() = default;
+    explicit ReceiverOwnerAllocator(bool should_fail) : fail(should_fail) {}
+    template <class U>
+    ReceiverOwnerAllocator(const ReceiverOwnerAllocator<U>& other) : fail(other.fail) {}
+
+    [[nodiscard]] T* allocate(std::size_t count) {
+        if (fail) throw std::bad_alloc{};
+        return std::allocator<T>{}.allocate(count);
+    }
+    void deallocate(T* memory, std::size_t count) noexcept {
+        std::allocator<T>{}.deallocate(memory, count);
+    }
+
+    template <class U>
+    bool operator==(const ReceiverOwnerAllocator<U>& other) const noexcept {
+        return fail == other.fail;
+    }
 };
 
 class SdkApi final : public NdiApi {
 public:
-    SdkApi(const NDIlib_v5* functions, std::shared_ptr<void> library)
+    SdkApi(const NDIlib_v5* functions, std::shared_ptr<void> library,
+           bool fail_receiver_owner_allocation = false)
         : lifetime_(std::make_shared<SdkLifetime>(
               SdkLifetime{functions, std::move(library)}
-          )) {}
+          )),
+          fail_receiver_owner_allocation_(fail_receiver_owner_allocation) {}
     ~SdkApi() override { destroy(); }
     bool initialize() override {
         if (!lifetime_ || lifetime_->initialized || !lifetime_->functions->initialize()) {
@@ -225,7 +255,23 @@ public:
         settings.p_ndi_recv_name = "DivergenceSplitter";
         auto* handle = lifetime_->functions->recv_create_v3(&settings);
         if (handle == nullptr) return {};
-        return Receiver{new ReceiverToken{lifetime_, handle}};
+        // The raw handle has no owner until the shared token is allocated. Keep
+        // it on a stack guard so an allocation failure still destroys it.
+        struct HandleGuard {
+            const NDIlib_v5* functions;
+            NDIlib_recv_instance_t handle;
+
+            ~HandleGuard() {
+                if (handle != nullptr) functions->recv_destroy(handle);
+            }
+        } guard{lifetime_->functions, handle};
+        auto token = std::allocate_shared<ReceiverToken>(
+            ReceiverOwnerAllocator<ReceiverToken>{fail_receiver_owner_allocation_},
+            lifetime_,
+            handle
+        );
+        guard.handle = nullptr;
+        return token;
     }
     NdiCapturedFrame capture(Receiver receiver, std::uint32_t timeout_ms) override {
         if (!receiver) return {};
@@ -286,15 +332,21 @@ public:
 
 private:
     std::shared_ptr<SdkLifetime> lifetime_;
+    bool fail_receiver_owner_allocation_{};
 };
 
 }  // namespace
 
 std::shared_ptr<NdiApi> detail::make_ndi_sdk_api_for_testing(
     const NDIlib_v5* functions,
-    std::shared_ptr<void> library
+    std::shared_ptr<void> library,
+    bool fail_receiver_owner_allocation
 ) {
-    return std::make_shared<SdkApi>(functions, std::move(library));
+    return std::make_shared<SdkApi>(
+        functions,
+        std::move(library),
+        fail_receiver_owner_allocation
+    );
 }
 
 const NdiRuntimeStatus& ndi_runtime_status() noexcept {

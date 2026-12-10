@@ -5,6 +5,7 @@
 #include <future>
 #include <string>
 #include <mutex>
+#include <new>
 #include <thread>
 #include <vector>
 
@@ -61,13 +62,20 @@ struct SdkAdapterState {
     }
 };
 
-std::shared_ptr<NdiApi> make_instrumented_api(SdkAdapterState& state) {
+std::shared_ptr<NdiApi> make_instrumented_api(
+    SdkAdapterState& state,
+    bool fail_receiver_owner_allocation = false
+) {
     sdk_adapter_state = &state;
     auto library = std::shared_ptr<void>(
         &state,
         [&state](void*) { state.events.emplace_back("unload"); }
     );
-    return detail::make_ndi_sdk_api_for_testing(&state.functions, std::move(library));
+    return detail::make_ndi_sdk_api_for_testing(
+        &state.functions,
+        std::move(library),
+        fail_receiver_owner_allocation
+    );
 }
 
 struct FakeApi final : NdiApi {
@@ -124,6 +132,21 @@ TEST(NdiSdkAdapter, FailedReceiverCreationDoesNotDestroyANullInstance) {
 
     EXPECT_EQ(state.events, (std::vector<std::string>{
         "initialize", "create", "destroy", "unload"
+    }));
+    sdk_adapter_state = nullptr;
+}
+
+TEST(NdiSdkAdapter, ReceiverOwnerAllocationFailureDestroysReceiver) {
+    SdkAdapterState state;
+    auto api = make_instrumented_api(state, true);
+    auto runtime = std::make_shared<NdiRuntime>(api);
+
+    EXPECT_THROW((void)api->create_receiver("offline source"), std::bad_alloc);
+    runtime.reset();
+    api.reset();
+
+    EXPECT_EQ(state.events, (std::vector<std::string>{
+        "initialize", "create", "destroy_receiver", "destroy", "unload"
     }));
     sdk_adapter_state = nullptr;
 }
