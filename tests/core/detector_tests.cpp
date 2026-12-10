@@ -241,6 +241,27 @@ TEST(Detectors, DifferenceHash) {
     EXPECT_LT(detector.detect(inverted_context).score, 0.1);
 }
 
+TEST(Detectors, DifferenceHashRejectsHashSizesOutsideTheSafeRange) {
+    const cv::Mat image = gradient(16, 16);
+    constexpr int maximum = std::numeric_limits<int>::max();
+    constexpr int maximum_safe = maximum - 1;
+    const std::array<int, 5> hash_sizes = {
+        maximum,
+        maximum_safe + 1,
+        0,
+        -1,
+        std::numeric_limits<int>::min(),
+    };
+
+    for (const int hash_size : hash_sizes) {
+        SCOPED_TRACE(hash_size);
+        EXPECT_THROW(
+            (void)DifferenceHashSimilarityDetector(image.clone(), hash_size),
+            std::invalid_argument
+        );
+    }
+}
+
 TEST(Detectors, PhaseCorrelation) {
     test::ManualTimeProvider clock;
     cv::Mat image = gradient(32, 32);
