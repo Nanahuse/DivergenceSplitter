@@ -378,3 +378,33 @@ TEST(CapturePipeline, FatalErrorIsReportedAndStopsCapture) {
     EXPECT_FALSE(pipeline.stats().running);
     EXPECT_GE(state->closed, 1);
 }
+
+TEST(CapturePipeline, RestartsAfterFatalError) {
+    auto state = std::make_shared<PipelineState>();
+    state->fatal = true;
+    std::promise<std::string> reported;
+    auto error = reported.get_future();
+    std::promise<void> delivered;
+    auto received = delivered.get_future();
+    CapturePipeline pipeline{std::make_unique<ControlledSource>(state), FrameNormalizer{},
+        [&](auto) { delivered.set_value(); },
+        [&](auto message) { reported.set_value(message); }};
+
+    pipeline.start();
+    ASSERT_EQ(error.wait_for(2s), std::future_status::ready);
+    EXPECT_EQ(error.get(), "fatal receiver failure");
+    EXPECT_FALSE(pipeline.stats().running);
+
+    {
+        std::unique_lock lock{state->mutex};
+        state->fatal = false;
+        state->resume = true;
+    }
+    state->changed.notify_all();
+
+    pipeline.start();
+    EXPECT_EQ(received.wait_for(2s), std::future_status::ready);
+    EXPECT_EQ(state->opened, 2);
+    pipeline.stop();
+    EXPECT_GE(state->closed, 2);
+}

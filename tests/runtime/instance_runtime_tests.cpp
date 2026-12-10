@@ -395,6 +395,40 @@ TEST(InstanceRuntime, ManualResetCancelsUnsentSplitWithoutAnotherFrame) {
     EXPECT_EQ(bridge->actions(), std::vector{ActionOperation::reset});
 }
 
+TEST(InstanceRuntime, RestartsAfterFatalBridgeError) {
+    auto fake = std::make_unique<test::FakeBridgeClient>(
+        test::make_snapshot(TimerPhase::not_running, -1, 2)
+    );
+    auto* bridge = fake.get();
+    std::atomic_int synchronize_count{};
+    bridge->on_synchronize = [bridge, &synchronize_count] {
+        if (synchronize_count.fetch_add(1) == 0) {
+            throw BridgeError{BridgeErrorKind::protocol_error, "fatal protocol failure"};
+        }
+        return bridge->snapshot();
+    };
+
+    Scenario scenario;
+    scenario.start_condition = visible();
+    InstanceRuntime runtime{0, std::move(scenario), std::move(fake)};
+    runtime.start();
+    ASSERT_TRUE(test::wait_until([&]() {
+        return runtime.state() == InstanceState::failed;
+    }));
+    EXPECT_EQ(runtime.diagnostics().error, "fatal protocol failure");
+
+    bridge->set_ready(true);
+    runtime.start();
+    ASSERT_TRUE(test::wait_until([&]() {
+        return runtime.state() == InstanceState::ready;
+    }));
+    EXPECT_EQ(synchronize_count.load(), 2);
+    EXPECT_EQ(runtime.diagnostics().generation, 1U);
+
+    runtime.stop();
+    EXPECT_EQ(runtime.state(), InstanceState::stopped);
+}
+
 TEST(InstanceRuntime, AutomaticResetIsEvaluatedDuringReactionWait) {
     auto fake = std::make_unique<test::FakeBridgeClient>(
         test::make_snapshot(TimerPhase::running, 0, 2)

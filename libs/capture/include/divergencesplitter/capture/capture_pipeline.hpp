@@ -61,6 +61,7 @@ private:
     std::shared_ptr<TimeProvider> time_provider_;
 
     mutable std::mutex mutex_;
+    std::mutex lifecycle_mutex_;
     std::condition_variable cv_;
     bool stop_requested_{false};
     bool running_{false};

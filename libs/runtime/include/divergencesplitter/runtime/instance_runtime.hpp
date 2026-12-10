@@ -84,6 +84,7 @@ private:
     std::shared_ptr<ScenarioRuntime> runtime_;
 
     mutable std::mutex frame_mutex_;
+    std::mutex lifecycle_mutex_;
     std::condition_variable frame_cv_;
     std::shared_ptr<SharedFrameEvaluation> pending_frame_;
     bool manual_reset_requested_{false};

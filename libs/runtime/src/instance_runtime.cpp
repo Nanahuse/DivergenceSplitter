@@ -95,6 +95,8 @@ InstanceRuntime::~InstanceRuntime() {
 }
 
 void InstanceRuntime::start() {
+    std::scoped_lock lifecycle{lifecycle_mutex_};
+    std::thread previous;
     {
         std::scoped_lock lock{frame_mutex_};
         if (running_) {
@@ -102,12 +104,17 @@ void InstanceRuntime::start() {
         }
         running_ = true;
         stop_requested_ = false;
+        previous = std::move(thread_);
+    }
+    if (previous.joinable()) {
+        previous.join();
     }
     set_state(InstanceState::connecting);
     thread_ = std::thread(&InstanceRuntime::run, this);
 }
 
 void InstanceRuntime::stop() {
+    std::scoped_lock lifecycle{lifecycle_mutex_};
     request_stop();
     if (thread_.joinable()) {
         thread_.join();
@@ -229,6 +236,7 @@ InstanceDiagnosticsSnapshot InstanceRuntime::diagnostics(bool include_history, c
 }
 
 void InstanceRuntime::run() {
+    std::string fatal_error;
     try {
         while (!stop_requested()) {
             if (!client_->is_ready()) {
@@ -236,7 +244,7 @@ void InstanceRuntime::run() {
                     client_->wait_until_ready(std::chrono::milliseconds{100});
                 } catch (const BridgeError& error) {
                     if (fatal_bridge_error(error.kind())) {
-                        set_state(InstanceState::failed, error.what());
+                        fatal_error = error.what();
                         break;
                     }
                     std::this_thread::sleep_for(std::chrono::milliseconds{50});
@@ -274,7 +282,7 @@ void InstanceRuntime::run() {
                 set_runtime(nullptr);
                 adapter_.reset();
                 if (fatal_bridge_error(error.kind())) {
-                    set_state(InstanceState::failed, error.what());
+                    fatal_error = error.what();
                     break;
                 }
                 if (error.kind() == BridgeErrorKind::closed) {
@@ -283,13 +291,13 @@ void InstanceRuntime::run() {
                 if (transient_bridge_error(error.kind())) {
                     set_state(InstanceState::connecting, error.what());
                 } else {
-                    set_state(InstanceState::failed, error.what());
+                    fatal_error = error.what();
                     break;
                 }
             } catch (const std::exception& error) {
                 set_runtime(nullptr);
                 adapter_.reset();
-                set_state(InstanceState::failed, error.what());
+                fatal_error = error.what();
                 break;
             }
 
@@ -298,7 +306,12 @@ void InstanceRuntime::run() {
             }
         }
     } catch (const std::exception& error) {
-        set_state(InstanceState::failed, error.what());
+        fatal_error = error.what();
+    }
+
+    {
+        std::scoped_lock lock{frame_mutex_};
+        running_ = false;
     }
 
     scheduled_action_.reset();
@@ -309,7 +322,9 @@ void InstanceRuntime::run() {
         run_.reset();
     }
     client_->close();
-    if (state() != InstanceState::failed) {
+    if (!fatal_error.empty()) {
+        set_state(InstanceState::failed, fatal_error);
+    } else {
         set_state(InstanceState::stopped);
     }
 }

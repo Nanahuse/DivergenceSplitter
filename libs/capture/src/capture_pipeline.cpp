@@ -30,16 +30,25 @@ CapturePipeline::~CapturePipeline() {
 }
 
 void CapturePipeline::start() {
-    std::scoped_lock lock{mutex_};
-    if (running_) {
-        return;
+    std::scoped_lock lifecycle{lifecycle_mutex_};
+    std::thread previous;
+    {
+        std::scoped_lock lock{mutex_};
+        if (running_) {
+            return;
+        }
+        stop_requested_ = false;
+        running_ = true;
+        previous = std::move(thread_);
     }
-    stop_requested_ = false;
-    running_ = true;
+    if (previous.joinable()) {
+        previous.join();
+    }
     thread_ = std::thread(&CapturePipeline::run, this);
 }
 
 void CapturePipeline::stop() {
+    std::scoped_lock lifecycle{lifecycle_mutex_};
     {
         std::scoped_lock lock{mutex_};
         stop_requested_ = true;
