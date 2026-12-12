@@ -515,10 +515,12 @@ TEST(InstanceRuntime, StartFromBridgeCallbackDuringStopDoesNotBlock) {
         return runtime->diagnostics().stopping;
     });
     if (!stopping_observed) {
+        cleanup.disarm();
         stopper.detach();
         FAIL() << "stop() did not publish its request while the bridge callback was blocked";
     }
     if (!test::wait_until([&] { return stop_completed->load(); }, 2s)) {
+        cleanup.disarm();
         stopper.detach();
         FAIL() << "stop() deadlocked while the bridge callback restarted the runtime";
     }
@@ -1072,10 +1074,12 @@ TEST(InstanceRuntime, StopDuringExternalRestartJoinCancelsRestart) {
         return runtime->diagnostics().running;
     });
     if (!reserved) {
+        cleanup.disarm();
         starter.detach();
         FAIL() << "external start() did not reserve the restart before joining the worker";
     }
     if (!test::wait_until([&] { return start_completed->load(); }, 2s)) {
+        cleanup.disarm();
         starter.detach();
         FAIL() << "external start() deadlocked while joining the stopped worker";
     }

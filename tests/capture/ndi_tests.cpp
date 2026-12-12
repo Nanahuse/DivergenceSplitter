@@ -699,10 +699,12 @@ TEST(CapturePipeline, StartFromFrameCallbackDoesNotBlockStop) {
         return !pipeline->stats().running;
     });
     if (!stop_observed) {
+        cleanup.disarm();
         stopper.detach();
         FAIL() << "stop() did not publish its request while the frame callback was blocked";
     }
     if (!test::wait_until([&] { return stop_completed->load(); }, 2s)) {
+        cleanup.disarm();
         stopper.detach();
         FAIL() << "stop() deadlocked while the frame callback restarted the pipeline";
     }

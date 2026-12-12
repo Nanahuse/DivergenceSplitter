@@ -214,15 +214,23 @@ public:
         : target_(std::move(target)), gate_(std::move(gate)) {}
     ~StopOnExit() {
         gate_->release();
-        target_->stop();
+        if (!disarmed_) {
+            target_->stop();
+        }
     }
 
     StopOnExit(const StopOnExit&) = delete;
     StopOnExit& operator=(const StopOnExit&) = delete;
 
+    // A helper thread that owns its own reference to the target has taken over
+    // cleanup. Skip the destructor stop() call so a watchdog failure can report
+    // and unwind without making another potentially blocking lifecycle call.
+    void disarm() noexcept { disarmed_ = true; }
+
 private:
     std::shared_ptr<Target> target_;
     std::shared_ptr<CallbackGate> gate_;
+    bool disarmed_{};
 };
 
 // Runs a possibly blocking observation on a separate thread. If the target
