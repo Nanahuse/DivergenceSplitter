@@ -98,13 +98,20 @@ void InstanceRuntime::start() {
     std::uint64_t observed_stop_generation{};
     {
         std::scoped_lock lock{frame_mutex_};
-        if (worker_thread_id_ == std::this_thread::get_id()) {
+        const auto self = std::this_thread::get_id();
+        if (worker_thread_id_ == self) {
             if (!running_ && !stopping_ && !stop_requested_) {
                 // A bridge callback runs on the worker. Defer the restart until
                 // cleanup has published its terminal state; taking lifecycle_mutex_
                 // here can deadlock with a caller joining this thread.
                 restart_requested_ = true;
             }
+            return;
+        }
+        if (lifecycle_owner_ == self) {
+            // close() can run bridge callbacks on the thread that owns the
+            // lifecycle. A callback must not reenter start() while this call
+            // is still publishing its terminal state.
             return;
         }
         if (running_ || stopping_) {
@@ -158,7 +165,10 @@ void InstanceRuntime::start() {
         frame_intake_open_ = true;
     }
     try {
-        if (has_run_) {
+        // A stop before the first start closes the initially open bridge
+        // without setting has_run_. Reopen whenever a previous lifecycle left
+        // the bridge closed so the next start can become ready.
+        if (has_run_ || !client_->is_ready()) {
             client_->reopen();
         }
         has_run_ = true;
@@ -168,17 +178,19 @@ void InstanceRuntime::start() {
             // a stop request, do not launch a worker for the canceled start.
             std::scoped_lock lock{frame_mutex_};
             canceled = stop_generation_ != observed_stop_generation || stopping_ || stop_requested_;
-            if (canceled) {
-                running_ = false;
-                frame_intake_open_ = false;
-                pending_frame_.reset();
-                stopping_ = false;
-            }
         }
         if (canceled) {
             // reopen() returned an open bridge. Roll it back so a canceled
             // start cannot leave an orphaned connection and I/O thread alive.
             client_->close();
+            // Finalize after close(): a bridge callback may have requested
+            // stop() while cleanup was in progress, and those flags must not
+            // survive into the next start().
+            std::scoped_lock lock{frame_mutex_};
+            running_ = false;
+            stopping_ = false;
+            frame_intake_open_ = false;
+            pending_frame_.reset();
             return;
         }
         set_state(InstanceState::connecting);
@@ -186,19 +198,9 @@ void InstanceRuntime::start() {
         thread_ = launch_worker([this] { run(); });
         worker_thread_id_ = thread_.get_id();
     } catch (const std::exception& error) {
-        {
-            std::scoped_lock lock{frame_mutex_};
-            running_ = false;
-            stopping_ = false;
-            frame_intake_open_ = false;
-            pending_frame_.reset();
-        }
         // The bridge may already have been reopened before the worker launch
         // failed. Close it before propagating so a retry starts cleanly.
         client_->close();
-        set_state(InstanceState::failed, error.what());
-        throw;
-    } catch (...) {
         {
             std::scoped_lock lock{frame_mutex_};
             running_ = false;
@@ -206,7 +208,17 @@ void InstanceRuntime::start() {
             frame_intake_open_ = false;
             pending_frame_.reset();
         }
+        set_state(InstanceState::failed, error.what());
+        throw;
+    } catch (...) {
         client_->close();
+        {
+            std::scoped_lock lock{frame_mutex_};
+            running_ = false;
+            stopping_ = false;
+            frame_intake_open_ = false;
+            pending_frame_.reset();
+        }
         set_state(InstanceState::failed, "failed to start bridge");
         throw;
     }
@@ -240,6 +252,21 @@ void InstanceRuntime::stop() {
     }
 
     std::scoped_lock lifecycle{lifecycle_mutex_};
+    {
+        std::scoped_lock lock{frame_mutex_};
+        lifecycle_owner_ = std::this_thread::get_id();
+    }
+    // close() runs bridge callbacks on this thread. Mark ownership for the
+    // same reason start() does, so callback stop()/start() calls defer instead
+    // of trying to reacquire lifecycle_mutex_.
+    struct LifecycleOwnerReset {
+        InstanceRuntime& self;
+        ~LifecycleOwnerReset() {
+            std::scoped_lock lock{self.frame_mutex_};
+            self.lifecycle_owner_ = {};
+        }
+    };
+    [[maybe_unused]] LifecycleOwnerReset lifecycle_owner_reset{*this};
     std::thread previous;
     {
         std::scoped_lock lock{frame_mutex_};
