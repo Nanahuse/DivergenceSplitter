@@ -4,9 +4,11 @@
 #include <opencv2/imgproc.hpp>
 
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -168,5 +170,51 @@ bool wait_until(Predicate predicate, std::chrono::milliseconds timeout = std::ch
     }
     return predicate();
 }
+
+// A gate for lifecycle callbacks. The gate owns its synchronization state and
+// is shared with the callback, so a fixture can release it even when a
+// timed-out helper thread has to be detached and outlives the test body.
+class CallbackGate {
+public:
+    void enter_and_wait() {
+        std::unique_lock lock{mutex_};
+        entered_ = true;
+        changed_.notify_all();
+        changed_.wait(lock, [this] { return released_; });
+    }
+
+    [[nodiscard]] bool wait_entered(std::chrono::milliseconds timeout) {
+        std::unique_lock lock{mutex_};
+        return changed_.wait_for(lock, timeout, [this] { return entered_; });
+    }
+
+    void release() {
+        {
+            std::scoped_lock lock{mutex_};
+            released_ = true;
+        }
+        changed_.notify_all();
+    }
+
+private:
+    std::mutex mutex_;
+    std::condition_variable changed_;
+    bool entered_{};
+    bool released_{};
+};
+
+// Releases a shared callback gate on every exit path so a worker blocked in a
+// callback can never outlive the test body that owns it.
+class GateRelease {
+public:
+    explicit GateRelease(std::shared_ptr<CallbackGate> gate) : gate_(std::move(gate)) {}
+    ~GateRelease() { gate_->release(); }
+
+    GateRelease(const GateRelease&) = delete;
+    GateRelease& operator=(const GateRelease&) = delete;
+
+private:
+    std::shared_ptr<CallbackGate> gate_;
+};
 
 }  // namespace divergencesplitter::test

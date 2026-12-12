@@ -3,6 +3,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <future>
+#include <memory>
 #include <string>
 #include <mutex>
 #include <new>
@@ -15,6 +16,7 @@
 #include "divergencesplitter/capture/frame_source.hpp"
 #include "divergencesplitter/capture/capture_pipeline.hpp"
 #include "ndi_sdk_testing.hpp"
+#include "test_support.hpp"
 
 using namespace divergencesplitter;
 using namespace std::chrono_literals;
@@ -666,48 +668,49 @@ TEST(CapturePipeline, StartFromFatalErrorCallbackRestarts) {
 TEST(CapturePipeline, StartFromFrameCallbackDoesNotBlockStop) {
     auto state = std::make_shared<PipelineState>();
     state->resume = true;
-    std::mutex callback_mutex;
-    std::condition_variable callback_changed;
-    bool callback_entered{};
-    bool allow_start{};
-    bool start_returned{};
-    CapturePipeline* pipeline_ptr{};
-    CapturePipeline pipeline{std::make_unique<ControlledSource>(state), FrameNormalizer{},
-        [&](auto) {
-            std::unique_lock lock{callback_mutex};
-            callback_entered = true;
-            callback_changed.notify_all();
-            callback_changed.wait(lock, [&] { return allow_start; });
-            pipeline_ptr->start();
-            start_returned = true;
+    auto gate = std::make_shared<test::CallbackGate>();
+    auto start_returned = std::make_shared<std::atomic_bool>(false);
+    auto pipeline_weak = std::make_shared<std::weak_ptr<CapturePipeline>>();
+    auto pipeline = std::make_shared<CapturePipeline>(
+        std::make_unique<ControlledSource>(state), FrameNormalizer{},
+        [gate, start_returned, pipeline_weak](auto) {
+            gate->enter_and_wait();
+            if (auto current = pipeline_weak->lock()) {
+                current->start();
+            }
+            start_returned->store(true);
         },
-        [](auto error) { ADD_FAILURE() << error; }};
-    pipeline_ptr = &pipeline;
+        [](auto error) { ADD_FAILURE() << error; });
+    *pipeline_weak = pipeline;
 
-    pipeline.start();
-    {
-        std::unique_lock lock{callback_mutex};
-        ASSERT_TRUE(callback_changed.wait_for(lock, 2s, [&] { return callback_entered; }));
-    }
+    // Release the gate on every exit; otherwise a failed assertion would run
+    // the pipeline destructor while the worker still waits inside the callback.
+    [[maybe_unused]] test::GateRelease release{gate};
+    pipeline->start();
+    ASSERT_TRUE(gate->wait_entered(2s));
 
-    std::thread stopper{[&] { pipeline.stop(); }};
-    const auto deadline = std::chrono::steady_clock::now() + 2s;
-    while (pipeline.stats().running && std::chrono::steady_clock::now() < deadline) {
-        std::this_thread::sleep_for(5ms);
+    auto stop_completed = std::make_shared<std::atomic_bool>(false);
+    std::thread stopper{[pipeline, stop_completed] {
+        pipeline->stop();
+        stop_completed->store(true);
+    }};
+
+    const bool stop_observed = test::wait_until([&] {
+        return !pipeline->stats().running;
+    }, 2s);
+    gate->release();
+    if (!stop_observed) {
+        stopper.detach();
+        FAIL() << "stop() did not publish its request while the frame callback was blocked";
     }
-    ASSERT_FALSE(pipeline.stats().running);
-    {
-        std::scoped_lock lock{callback_mutex};
-        allow_start = true;
+    if (!test::wait_until([&] { return stop_completed->load(); }, 2s)) {
+        stopper.detach();
+        FAIL() << "stop() deadlocked while the frame callback restarted the pipeline";
     }
-    callback_changed.notify_all();
     stopper.join();
 
-    {
-        std::scoped_lock lock{callback_mutex};
-        EXPECT_TRUE(start_returned);
-    }
-    EXPECT_EQ(state->opened, 1);
+    EXPECT_TRUE(start_returned->load());
+    EXPECT_EQ(state->opened.load(), 1);
 }
 
 TEST(CapturePipeline, StartFromFatalErrorCallbackDoesNotBlockStop) {
