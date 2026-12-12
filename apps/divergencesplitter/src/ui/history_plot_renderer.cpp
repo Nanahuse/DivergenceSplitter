@@ -1,5 +1,6 @@
 #include "history_plot_renderer.hpp"
 
+#include <imgui_internal.h>
 #include <implot.h>
 
 #include <algorithm>
@@ -308,18 +309,45 @@ constexpr int trace_point_segments = 6;
 constexpr auto trace_point_vertex_count = static_cast<std::uint64_t>(trace_point_segments * 2);
 // A two-point antialiased stroke uses up to four vertices per point.
 constexpr auto line_vertex_count = std::uint64_t{8};
-// Rounded rects use four arc points per corner; leave headroom for both fill
-// and stroke variants.
-constexpr auto chart_rect_vertex_count = std::uint64_t{64};
+
+// ImGui's rounded rectangles are tessellated adaptively through PathArcToFast,
+// so a fixed vertex budget can undercount at high DPI. Mirror that sampling to
+// reserve exactly what AddRect/AddRectFilled will emit.
+std::uint64_t rounded_rect_path_points(ImDrawList& draw, ImVec2 from, ImVec2 to, float rounding) {
+    if (rounding < 0.5f) return 4;
+    // PathRect first clamps the radius to half of the shorter side.
+    const auto limit = std::min(std::fabs(to.x - from.x), std::fabs(to.y - from.y)) * 0.5f - 1.0f;
+    rounding = std::min(rounding, limit);
+    if (rounding < 0.5f) return 4;
+    const auto segments = draw._CalcCircleAutoSegmentCount(rounding);
+    const auto step = std::clamp(IM_DRAWLIST_ARCFAST_SAMPLE_MAX / segments, 1,
+        IM_DRAWLIST_ARCFAST_TABLE_SIZE / 4);
+    const auto range = IM_DRAWLIST_ARCFAST_SAMPLE_MAX / 4;
+    const auto samples = range / step + 1 + (range % step == 0 ? 0 : 1);
+    return 4 * static_cast<std::uint64_t>(samples);
+}
 
 bool add_chart_rect_filled(ImDrawList& draw, ImVec2 from, ImVec2 to, ImU32 color, float rounding) {
-    if (!can_submit_vertices(draw, chart_rect_vertex_count)) return false;
+    std::uint64_t vertices = 4;
+    if (rounding >= 0.5f) {
+        const auto points = rounded_rect_path_points(draw, from, to, rounding);
+        vertices = (draw.Flags & ImDrawListFlags_AntiAliasedFill) != 0 ? points * 2 : points;
+    }
+    if (!can_submit_vertices(draw, vertices)) return false;
     draw.AddRectFilled(from, to, color, rounding);
     return true;
 }
 
 bool add_chart_rect(ImDrawList& draw, ImVec2 from, ImVec2 to, ImU32 color, float rounding) {
-    if (!can_submit_vertices(draw, chart_rect_vertex_count)) return false;
+    const bool antialiased = (draw.Flags & ImDrawListFlags_AntiAliasedLines) != 0;
+    const ImVec2 inner_from{from.x + 0.5f, from.y + 0.5f};
+    const ImVec2 inner_to = antialiased ? ImVec2{to.x - 0.5f, to.y - 0.5f}
+                                        : ImVec2{to.x - 0.49f, to.y - 0.49f};
+    const auto points = rounded_rect_path_points(draw, inner_from, inner_to, rounding);
+    // AddRect uses a one-pixel stroke: three vertices per point when the AA
+    // fringe is texture-free, four when it is thick or non-antialiased.
+    const auto vertices = points * ((antialiased && 1.0f <= draw._FringeScale) ? 3 : 4);
+    if (!can_submit_vertices(draw, vertices)) return false;
     draw.AddRect(from, to, color, rounding);
     return true;
 }
@@ -345,6 +373,41 @@ bool add_chart_text(ImDrawList& draw, ImVec2 position, ImU32 color, const char* 
     if (!can_submit_vertices(draw, vertices)) return false;
     draw.AddText(position, color, text);
     return true;
+}
+
+void draw_live_traces(ImDrawList& draw, const SharedHistoryChart& chart, double now,
+    double seconds, double pixels_per_second, float right, float bottom, float height,
+    const theme::ChartColors& palette, float scale, SharedTraceMesh& mesh) {
+    const int first_vertex = draw.VtxBuffer.Size;
+    const int first_index = draw.IdxBuffer.Size;
+    const int first_command = draw.CmdBuffer.Size - 1;
+
+    std::vector<ImVec2> points;
+    bool complete = true;
+    for (const auto& line : chart.series) {
+        const auto ink = ImGui::GetColorU32(shared_series_color(line.path, palette, line.current));
+        if (line.last_observation < now - seconds || line.segments.empty()) continue;
+        // Whole-pixel strokes use ImGui's baked antialiasing texture.
+        const auto stroke = std::max(1.0f, std::round((line.current ? 1.6f : 1.0f) * scale));
+        for (const auto& segment : line.segments) {
+            if (segment.back().time.nanoseconds / 1e9 < now - seconds) continue;
+            points.clear();
+            for (const auto point : segment) {
+                const ImVec2 pixel{right + static_cast<float>((point.time.nanoseconds / 1e9 - now) * pixels_per_second),
+                    bottom - point.value * height / progress_limit};
+                // Collapse horizontal edges only in the drawing mesh.
+                if (points.size() >= 2 && pixel.y == points.back().y && pixel.y == points[points.size() - 2].y &&
+                    pixel.x >= points.back().x && points.back().x >= points[points.size() - 2].x)
+                    points.back() = pixel;
+                else
+                    points.push_back(pixel);
+            }
+            if (points.size() == 1) complete &= add_trace_point(draw, points.front(), ink, scale);
+            else complete &= add_trace_polyline(draw, points, ink, stroke);
+        }
+    }
+    const auto captured = capture_trace_mesh(mesh, draw, first_vertex, first_index, first_command);
+    mesh.valid = complete && captured;
 }
 
 void draw_shared_traces(ImDrawList& draw, const SharedHistoryChart& chart, double now,
@@ -380,43 +443,24 @@ void draw_shared_traces(ImDrawList& draw, const SharedHistoryChart& chart, doubl
         mesh.flags = draw.Flags;
         mesh.texture = texture;
         mesh.fringe = draw._FringeScale;
-        const int first_vertex = draw.VtxBuffer.Size;
-        const int first_index = draw.IdxBuffer.Size;
-        const int first_command = draw.CmdBuffer.Size - 1;
-
-        std::vector<ImVec2> points;
-        bool complete = true;
-        for (const auto& line : chart.series) {
-            const auto ink = ImGui::GetColorU32(shared_series_color(line.path, palette, line.current));
-            if (line.last_observation < now - seconds || line.segments.empty()) continue;
-            // Whole-pixel strokes use ImGui's baked antialiasing texture.
-            const auto stroke = std::max(1.0f, std::round((line.current ? 1.6f : 1.0f) * scale));
-            for (const auto& segment : line.segments) {
-                if (segment.back().time.nanoseconds / 1e9 < now - seconds) continue;
-                points.clear();
-                for (const auto point : segment) {
-                    const ImVec2 pixel{right + static_cast<float>((point.time.nanoseconds / 1e9 - now) * pixels_per_second),
-                        bottom - point.value * height / progress_limit};
-                    // Collapse horizontal edges only in the drawing mesh.
-                    if (points.size() >= 2 && pixel.y == points.back().y && pixel.y == points[points.size() - 2].y &&
-                        pixel.x >= points.back().x && points.back().x >= points[points.size() - 2].x)
-                        points.back() = pixel;
-                    else
-                        points.push_back(pixel);
-                }
-                if (points.size() == 1) complete &= add_trace_point(draw, points.front(), ink, scale);
-                else complete &= add_trace_polyline(draw, points, ink, stroke);
-            }
-        }
-        const auto captured = capture_trace_mesh(mesh, draw, first_vertex, first_index, first_command);
-        mesh.valid = complete && captured;
+        draw_live_traces(draw, chart, now, seconds, pixels_per_second, right, bottom, height,
+            palette, scale, mesh);
         return;
     }
-    const auto& mesh = *cached_mesh;
+    auto& mesh = *cached_mesh;
     if (!append_trace_mesh(draw, mesh,
             right - mesh.right + static_cast<float>((mesh.anchor - now) * pixels_per_second),
-            bottom - mesh.bottom))
-        cached_mesh->valid = false;
+            bottom - mesh.bottom)) {
+        // The warmed mesh no longer fits the remaining draw-list capacity. Draw
+        // it live under the same guards so this frame still shows the trace,
+        // and leave a truncated capture invalid so the next frame warms again.
+        mesh.valid = false;
+        mesh.anchor = now;
+        mesh.right = right;
+        mesh.bottom = bottom;
+        draw_live_traces(draw, chart, now, seconds, pixels_per_second, right, bottom, height,
+            palette, scale, mesh);
+    }
 }
 } // namespace
 

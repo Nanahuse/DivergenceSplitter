@@ -932,3 +932,127 @@ TEST(HistoryPlot, CapacityLimitedFreshTraceIsNotReplayedFromEmptyCache) {
     ASSERT_NE(recovered, nullptr);
     EXPECT_EQ(count_vertices_with_color(*recovered, trace_rgb), full_trace_vertices);
 }
+
+TEST(HistoryPlot, CapacityLimitedWarmTraceFallsBackToLiveDrawing) {
+    PlotFixture fixture;
+    ImGui::GetIO().BackendFlags &= ~ImGuiBackendFlags_RendererHasVtxOffset;
+    SharedHistoryChart chart;
+    chart.seconds = 30;
+    auto& line = chart.series.emplace_back();
+    line.path = "dense";
+    line.current = true;
+    line.last_observation = 60;
+    auto& points = line.segments.emplace_back();
+    for (int i = 0; i < 8; ++i)
+        points.push_back({{30'000'000'000LL + static_cast<long long>(i) * 400'000LL},
+            i % 2 == 0 ? 0.2f : 0.8f});
+    const auto palette = theme::chart_colors(theme::Mode::dark);
+    const auto trace_ink = ImGui::ColorConvertFloat4ToU32(shared_series_color("dense", palette, true));
+    const auto trace_rgb = trace_ink & ~IM_COL32_A_MASK;
+    constexpr ImVec2 chart_size{300, 120};
+
+    const auto begin = [&] {
+        fixture.begin();
+        auto* list = ImGui::GetWindowDrawList();
+        list->Flags &= ~ImDrawListFlags_AntiAliasedLinesUseTex;
+        ImGui::SetCursorPos(ImVec2(0, 690));
+        return list;
+    };
+
+    begin();
+    draw_shared_chart("shared", chart, 60, 30, chart_size, palette, 1);
+    fixture.end();
+
+    auto* list = begin();
+    const auto calibration_start = static_cast<std::size_t>(list->VtxBuffer.Size);
+    draw_shared_chart("shared", chart, 60, 30, chart_size, palette, 1);
+    fixture.end();
+    const auto* calibration = ImGui::GetDrawData();
+    ASSERT_NE(calibration, nullptr);
+    const auto trace_start = first_trace_vertex(*calibration, trace_rgb);
+    ASSERT_NE(trace_start, std::numeric_limits<std::size_t>::max());
+    ASSERT_GE(trace_start, calibration_start);
+    const auto chart_prefix = trace_start - calibration_start;
+    const auto full_trace_vertices = count_vertices_with_color(*calibration, trace_rgb);
+    ASSERT_EQ(full_trace_vertices, std::size_t{32});
+
+    // Warm and replay the mesh once at full capacity.
+    SharedPlotRenderCache cache;
+    for (int frame = 0; frame < 2; ++frame) {
+        begin();
+        draw_shared_chart("shared", chart, 60, 30, chart_size, palette, 1, &cache);
+        fixture.end();
+        const auto* data = ImGui::GetDrawData();
+        ASSERT_NE(data, nullptr);
+        EXPECT_EQ(count_vertices_with_color(*data, trace_rgb), full_trace_vertices);
+    }
+
+    // Leave room for only 16 trace vertices. The warm mesh cannot be replayed,
+    // so the frame must fall back to guarded live drawing instead of vanishing.
+    constexpr std::size_t trace_limit = 16;
+    constexpr std::size_t boundary = 65'535 - trace_limit;
+    list = begin();
+    const auto before_chart = static_cast<std::size_t>(list->VtxBuffer.Size);
+    ASSERT_LE(before_chart + chart_prefix, boundary);
+    add_seed_vertices(*list, boundary - before_chart - chart_prefix);
+    draw_shared_chart("shared", chart, 60, 30, chart_size, palette, 1, &cache);
+    fixture.end();
+    const auto* constrained = ImGui::GetDrawData();
+    ASSERT_NE(constrained, nullptr);
+    EXPECT_EQ(count_vertices_with_color(*constrained, trace_rgb), trace_limit);
+    for (int i = 0; i < constrained->CmdListsCount; ++i)
+        EXPECT_LT(static_cast<unsigned>(constrained->CmdLists[i]->_VtxCurrentIdx), 65'536u);
+
+    // The truncated capture stays invalid, so the next frame warms a complete
+    // mesh at full capacity and recovers the full trace.
+    begin();
+    draw_shared_chart("shared", chart, 60, 30, chart_size, palette, 1, &cache);
+    fixture.end();
+    const auto* recovered = ImGui::GetDrawData();
+    ASSERT_NE(recovered, nullptr);
+    EXPECT_EQ(count_vertices_with_color(*recovered, trace_rgb), full_trace_vertices);
+}
+
+TEST(HistoryPlot, NoOffsetHighDpiRoundedBorderFitsSixteenBitIndexLimit) {
+    PlotFixture fixture;
+    ImGui::GetIO().BackendFlags &= ~ImGuiBackendFlags_RendererHasVtxOffset;
+    SharedHistoryChart chart;
+    chart.seconds = 30;
+    auto& line = chart.series.emplace_back();
+    line.path = "dense";
+    line.current = true;
+    line.last_observation = 60;
+    auto& points = line.segments.emplace_back();
+    points.push_back({{30'000'000'000LL}, 0.2f});
+    points.push_back({{30'400'000'000LL}, 0.8f});
+    const auto palette = theme::chart_colors(theme::Mode::dark);
+    constexpr ImVec2 chart_size{400, 200};
+    constexpr float scale = 4.0f;
+
+    const auto begin = [&] {
+        fixture.begin();
+        auto* list = ImGui::GetWindowDrawList();
+        list->Flags &= ~ImDrawListFlags_AntiAliasedLinesUseTex;
+        ImGui::SetCursorPos(ImVec2(0, 560));
+        return list;
+    };
+
+    // Sweep the chart start across the range where its background fill leaves
+    // the rounded border within 64..83 vertices of the 16-bit limit. The old
+    // fixed 64-vertex budget admitted the stroke and overflowed the index range.
+    for (std::size_t chart_start = 65'360; chart_start <= 65'460; ++chart_start) {
+        auto* list = begin();
+        EXPECT_NE(list->Flags & ImDrawListFlags_AntiAliasedLines, 0);
+        EXPECT_EQ(list->Flags & ImDrawListFlags_AntiAliasedLinesUseTex, 0);
+        const auto before_chart = static_cast<std::size_t>(list->VtxBuffer.Size);
+        ASSERT_LE(before_chart, chart_start);
+        add_seed_vertices(*list, chart_start - before_chart);
+        ASSERT_EQ(static_cast<std::size_t>(list->VtxBuffer.Size), chart_start);
+        draw_shared_chart("shared", chart, 60, 30, chart_size, palette, scale);
+        fixture.end();
+        const auto* data = ImGui::GetDrawData();
+        ASSERT_NE(data, nullptr);
+        for (int i = 0; i < data->CmdListsCount; ++i)
+            EXPECT_LT(static_cast<unsigned>(data->CmdLists[i]->_VtxCurrentIdx), 65'536u);
+    }
+}
