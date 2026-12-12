@@ -491,6 +491,75 @@ TEST(InstanceRuntime, StartFromBridgeCallbackDuringStopDoesNotBlock) {
     EXPECT_EQ(runtime.state(), InstanceState::stopped);
 }
 
+TEST(InstanceRuntime, StopFromBridgeCallbackStopsWithoutJoiningWorker) {
+    auto fake = std::make_unique<test::FakeBridgeClient>(
+        test::make_snapshot(TimerPhase::not_running, -1, 2)
+    );
+    auto* bridge = fake.get();
+    std::atomic_bool stop_called{};
+    InstanceRuntime* runtime_ptr{};
+    bridge->on_synchronize = [&] {
+        if (!stop_called.exchange(true)) {
+            runtime_ptr->stop();
+        }
+        return bridge->snapshot();
+    };
+
+    InstanceRuntime runtime{0, split_scenario(), std::move(fake)};
+    runtime_ptr = &runtime;
+    runtime.start();
+
+    ASSERT_TRUE(test::wait_until([&]() {
+        return runtime.state() == InstanceState::stopped;
+    }));
+
+    // The callback must leave the join handle in place for an external stop.
+    runtime.stop();
+    EXPECT_EQ(runtime.state(), InstanceState::stopped);
+}
+
+TEST(InstanceRuntime, StopFromBridgeCallbackDuringExternalStopDoesNotBlock) {
+    auto fake = std::make_unique<test::FakeBridgeClient>(
+        test::make_snapshot(TimerPhase::not_running, -1, 2)
+    );
+    auto* bridge = fake.get();
+    std::mutex callback_mutex;
+    std::condition_variable callback_changed;
+    bool callback_entered{};
+    bool allow_callback{};
+    std::atomic_bool callback_stop_returned{};
+    InstanceRuntime* runtime_ptr{};
+    bridge->on_synchronize = [&] {
+        std::unique_lock lock{callback_mutex};
+        callback_entered = true;
+        callback_changed.notify_all();
+        callback_changed.wait(lock, [&] { return allow_callback; });
+        runtime_ptr->stop();
+        callback_stop_returned = true;
+        return bridge->snapshot();
+    };
+
+    InstanceRuntime runtime{0, split_scenario(), std::move(fake)};
+    runtime_ptr = &runtime;
+    runtime.start();
+    {
+        std::unique_lock lock{callback_mutex};
+        ASSERT_TRUE(callback_changed.wait_for(lock, 2s, [&] { return callback_entered; }));
+    }
+
+    std::thread stopper{[&] { runtime.stop(); }};
+    std::this_thread::sleep_for(50ms);
+    {
+        std::scoped_lock lock{callback_mutex};
+        allow_callback = true;
+    }
+    callback_changed.notify_all();
+    stopper.join();
+
+    EXPECT_TRUE(callback_stop_returned.load());
+    EXPECT_EQ(runtime.state(), InstanceState::stopped);
+}
+
 TEST(InstanceRuntime, StartFromCloseDuringFatalExitRestartsAfterTerminalState) {
     auto fake = std::make_unique<test::FakeBridgeClient>(
         test::make_snapshot(TimerPhase::not_running, -1, 2)

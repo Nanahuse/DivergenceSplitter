@@ -84,6 +84,27 @@ void CapturePipeline::start() {
 }
 
 void CapturePipeline::stop() {
+    bool on_worker = false;
+    {
+        std::scoped_lock lock{mutex_};
+        // A callback may call stop() from the worker thread. Taking
+        // lifecycle_mutex_ there can deadlock with an external stop() that
+        // holds it while joining this worker, and moving thread_ into a local
+        // would self-join (terminating the process during unwinding). Publish
+        // the stop request here and leave the handle for an external join.
+        on_worker = worker_thread_id_ == std::this_thread::get_id();
+        if (on_worker) {
+            stopping_ = true;
+            ++stop_generation_;
+            stop_requested_ = true;
+            restart_requested_ = false;
+        }
+    }
+    if (on_worker) {
+        cv_.notify_all();
+        return;
+    }
+
     std::scoped_lock lifecycle{lifecycle_mutex_};
     std::thread previous;
     {
@@ -272,6 +293,10 @@ void CapturePipeline::run() {
                 restart_requested_ = false;
                 if (worker_thread_id_ == std::this_thread::get_id()) {
                     worker_thread_id_ = {};
+                    // A worker-side stop returns without joining; leave the
+                    // handle in thread_ for an external join but converge to
+                    // the same stopped state an external stop produces.
+                    stopping_ = false;
                 }
             }
         }

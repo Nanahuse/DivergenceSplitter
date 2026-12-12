@@ -164,6 +164,27 @@ void InstanceRuntime::start() {
 }
 
 void InstanceRuntime::stop() {
+    bool on_worker = false;
+    {
+        std::scoped_lock lock{frame_mutex_};
+        // A bridge callback runs on the worker thread. Taking lifecycle_mutex_
+        // here can deadlock with an external stop() that holds it while
+        // joining this worker, and moving thread_ into a local would
+        // self-join (terminating the process during unwinding). Publish the
+        // stop request here and leave the handle for an external join.
+        on_worker = worker_thread_id_ == std::this_thread::get_id();
+        if (on_worker) {
+            stopping_ = true;
+            ++stop_generation_;
+            restart_requested_ = false;
+            stop_requested_ = true;
+        }
+    }
+    if (on_worker) {
+        frame_cv_.notify_all();
+        return;
+    }
+
     std::scoped_lock lifecycle{lifecycle_mutex_};
     std::thread previous;
     {
@@ -430,6 +451,10 @@ void InstanceRuntime::run() {
             restart_requested_ = false;
             if (worker_thread_id_ == std::this_thread::get_id()) {
                 worker_thread_id_ = {};
+                // A worker-side stop returns without joining; leave the
+                // handle in thread_ for an external join but converge to the
+                // same stopped state an external stop produces.
+                stopping_ = false;
             }
         }
     }
@@ -461,6 +486,7 @@ void InstanceRuntime::restart_run() {
             pending_frame_.reset();
             if (worker_thread_id_ == std::this_thread::get_id()) {
                 worker_thread_id_ = {};
+                stopping_ = false;
             }
         }
         set_state(InstanceState::failed, error.what());
@@ -472,6 +498,7 @@ void InstanceRuntime::restart_run() {
             pending_frame_.reset();
             if (worker_thread_id_ == std::this_thread::get_id()) {
                 worker_thread_id_ = {};
+                stopping_ = false;
             }
         }
         set_state(InstanceState::failed, "failed to restart bridge");
