@@ -551,9 +551,9 @@ TEST(InstanceRuntime, StopFromBridgeCallbackDuringExternalStopDoesNotBlock) {
     }
 
     std::thread stopper{[&] { runtime.stop(); }};
-    ASSERT_TRUE(test::wait_until([&]() {
+    const bool stopping_observed = test::wait_until([&]() {
         return runtime.diagnostics().stopping;
-    }, 2s));
+    }, 2s);
     {
         std::scoped_lock lock{callback_mutex};
         allow_callback = true;
@@ -561,6 +561,9 @@ TEST(InstanceRuntime, StopFromBridgeCallbackDuringExternalStopDoesNotBlock) {
     callback_changed.notify_all();
     stopper.join();
 
+    // Release and join before asserting so a timeout never leaves a joinable
+    // local thread behind to terminate the test process.
+    ASSERT_TRUE(stopping_observed);
     EXPECT_TRUE(callback_stop_returned.load());
     EXPECT_EQ(runtime.state(), InstanceState::stopped);
 }
@@ -605,10 +608,69 @@ TEST(InstanceRuntime, StopFromReopenCallbackDoesNotDeadlock) {
 
     EXPECT_TRUE(stop_requested.load());
     EXPECT_EQ(bridge->reopen_count(), 1U);
+    EXPECT_FALSE(bridge->is_ready());
     EXPECT_FALSE(runtime->diagnostics().running);
     EXPECT_FALSE(runtime->diagnostics().stopping);
     EXPECT_EQ(runtime->state(), InstanceState::stopped);
+
+    // A canceled start must roll back the reopened bridge so a retry can
+    // reconnect cleanly instead of reusing an orphaned connection.
+    runtime->start();
+    ASSERT_TRUE(test::wait_until([&]() {
+        return runtime->state() == InstanceState::ready;
+    }));
+    EXPECT_EQ(bridge->reopen_count(), 2U);
+    EXPECT_TRUE(bridge->is_ready());
+
     runtime->stop();
+    EXPECT_EQ(runtime->state(), InstanceState::stopped);
+}
+
+TEST(InstanceRuntime, StartLaunchFailureAfterReopenClosesBridgeForRetry) {
+    auto fake = std::make_unique<test::FakeBridgeClient>(
+        test::make_snapshot(TimerPhase::not_running, -1, 2)
+    );
+    auto* bridge = fake.get();
+    ControlledThreadLauncher launcher;
+    launcher.fail_on_call = 2;
+
+    InstanceRuntimeOptions options;
+    options.thread_launcher = launcher.launcher();
+    InstanceRuntime runtime{0, split_scenario(), std::move(fake), options};
+    runtime.start();
+    ASSERT_TRUE(test::wait_until([&]() { return runtime.state() == InstanceState::ready; }));
+    runtime.stop();
+    ASSERT_EQ(runtime.state(), InstanceState::stopped);
+
+    // reopen() succeeds before the worker launch throws. The bridge must be
+    // closed before the exception escapes so no connection is left running.
+    EXPECT_THROW(runtime.start(), std::runtime_error);
+    EXPECT_TRUE(launcher.failed.load());
+    EXPECT_EQ(runtime.state(), InstanceState::failed);
+    EXPECT_EQ(runtime.diagnostics().error, "thread launch failure");
+    EXPECT_FALSE(bridge->is_ready());
+    EXPECT_EQ(bridge->reopen_count(), 1U);
+
+    runtime.start();
+    ASSERT_TRUE(test::wait_until([&]() { return runtime.state() == InstanceState::ready; }));
+    EXPECT_EQ(bridge->reopen_count(), 2U);
+    EXPECT_TRUE(bridge->is_ready());
+
+    runtime.stop();
+    EXPECT_EQ(runtime.state(), InstanceState::stopped);
+}
+
+TEST(InstanceRuntime, StopWithoutWorkerClosesBridge) {
+    auto fake = std::make_unique<test::FakeBridgeClient>(
+        test::make_snapshot(TimerPhase::not_running, -1, 2)
+    );
+    auto* bridge = fake.get();
+    InstanceRuntime runtime{0, split_scenario(), std::move(fake)};
+    ASSERT_TRUE(bridge->is_ready());
+
+    // There is no worker to close the bridge, so stop() must release it.
+    runtime.stop();
+    EXPECT_FALSE(bridge->is_ready());
 }
 
 TEST(InstanceRuntime, RestartAfterWorkerStopPublishesStopped) {

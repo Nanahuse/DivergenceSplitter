@@ -162,17 +162,24 @@ void InstanceRuntime::start() {
             client_->reopen();
         }
         has_run_ = true;
+        bool canceled = false;
         {
             // reopen() runs bridge callbacks on this thread. If one published
             // a stop request, do not launch a worker for the canceled start.
             std::scoped_lock lock{frame_mutex_};
-            if (stop_generation_ != observed_stop_generation || stopping_ || stop_requested_) {
+            canceled = stop_generation_ != observed_stop_generation || stopping_ || stop_requested_;
+            if (canceled) {
                 running_ = false;
                 frame_intake_open_ = false;
                 pending_frame_.reset();
                 stopping_ = false;
-                return;
             }
+        }
+        if (canceled) {
+            // reopen() returned an open bridge. Roll it back so a canceled
+            // start cannot leave an orphaned connection and I/O thread alive.
+            client_->close();
+            return;
         }
         set_state(InstanceState::connecting);
         std::scoped_lock lock{frame_mutex_};
@@ -186,6 +193,9 @@ void InstanceRuntime::start() {
             frame_intake_open_ = false;
             pending_frame_.reset();
         }
+        // The bridge may already have been reopened before the worker launch
+        // failed. Close it before propagating so a retry starts cleanly.
+        client_->close();
         set_state(InstanceState::failed, error.what());
         throw;
     } catch (...) {
@@ -196,6 +206,7 @@ void InstanceRuntime::start() {
             frame_intake_open_ = false;
             pending_frame_.reset();
         }
+        client_->close();
         set_state(InstanceState::failed, "failed to start bridge");
         throw;
     }
@@ -241,6 +252,9 @@ void InstanceRuntime::stop() {
     if (previous.joinable()) {
         previous.join();
     }
+    // An external stop can race a canceled start that never launched a worker.
+    // Close the bridge here as well so it cannot survive without an owner.
+    client_->close();
     {
         std::scoped_lock lock{frame_mutex_};
         running_ = false;
