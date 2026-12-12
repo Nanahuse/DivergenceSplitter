@@ -683,9 +683,9 @@ TEST(CapturePipeline, StartFromFrameCallbackDoesNotBlockStop) {
         [](auto error) { ADD_FAILURE() << error; });
     *pipeline_weak = pipeline;
 
-    // Release the gate on every exit; otherwise a failed assertion would run
-    // the pipeline destructor while the worker still waits inside the callback.
-    [[maybe_unused]] test::GateRelease release{gate};
+    // Keep ownership on this thread and join the blocked worker on every exit,
+    // including an assertion that returns before the stopper is created.
+    [[maybe_unused]] test::StopOnExit cleanup{pipeline, gate};
     pipeline->start();
     ASSERT_TRUE(gate->wait_entered(2s));
 
@@ -695,10 +695,9 @@ TEST(CapturePipeline, StartFromFrameCallbackDoesNotBlockStop) {
         stop_completed->store(true);
     }};
 
-    const bool stop_observed = test::wait_until([&] {
+    const bool stop_observed = test::observe_before_gate_release(*gate, [pipeline] {
         return !pipeline->stats().running;
-    }, 2s);
-    gate->release();
+    });
     if (!stop_observed) {
         stopper.detach();
         FAIL() << "stop() did not publish its request while the frame callback was blocked";
@@ -711,6 +710,39 @@ TEST(CapturePipeline, StartFromFrameCallbackDoesNotBlockStop) {
 
     EXPECT_TRUE(start_returned->load());
     EXPECT_EQ(state->opened.load(), 1);
+}
+
+TEST(CapturePipeline, EarlyExitWhileCallbackBlockedJoinsWorker) {
+    auto state = std::make_shared<PipelineState>();
+    state->resume = true;
+    auto gate = std::make_shared<test::CallbackGate>();
+    auto start_returned = std::make_shared<std::atomic_bool>(false);
+    auto pipeline_weak = std::make_shared<std::weak_ptr<CapturePipeline>>();
+    auto pipeline = std::make_shared<CapturePipeline>(
+        std::make_unique<ControlledSource>(state), FrameNormalizer{},
+        [gate, start_returned, pipeline_weak](auto) {
+            gate->enter_and_wait();
+            if (auto current = pipeline_weak->lock()) {
+                current->start();
+            }
+            start_returned->store(true);
+        },
+        [](auto error) { ADD_FAILURE() << error; });
+    *pipeline_weak = pipeline;
+
+    bool callback_blocked = false;
+    {
+        [[maybe_unused]] test::StopOnExit cleanup{pipeline, gate};
+        pipeline->start();
+        callback_blocked = gate->wait_entered(2s);
+        // Return from the guarded scope before creating a stopper, matching an
+        // early assertion failure while the callback still owns a weak_ptr.
+    }
+
+    EXPECT_TRUE(callback_blocked);
+    EXPECT_TRUE(start_returned->load());
+    EXPECT_EQ(state->opened.load(), 1);
+    EXPECT_EQ(state->closed.load(), 1);
 }
 
 TEST(CapturePipeline, StartFromFatalErrorCallbackDoesNotBlockStop) {

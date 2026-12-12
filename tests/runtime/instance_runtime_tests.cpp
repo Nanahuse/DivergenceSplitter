@@ -499,9 +499,9 @@ TEST(InstanceRuntime, StartFromBridgeCallbackDuringStopDoesNotBlock) {
         return bridge->snapshot();
     };
 
-    // Release the gate on every exit; otherwise a failed assertion would run
-    // the runtime destructor while the worker still waits inside the callback.
-    [[maybe_unused]] test::GateRelease release{gate};
+    // Keep ownership on this thread and join the blocked worker on every exit,
+    // including an assertion that returns before the stopper is created.
+    [[maybe_unused]] test::StopOnExit cleanup{runtime, gate};
     runtime->start();
     ASSERT_TRUE(gate->wait_entered(2s));
 
@@ -511,10 +511,9 @@ TEST(InstanceRuntime, StartFromBridgeCallbackDuringStopDoesNotBlock) {
         stop_completed->store(true);
     }};
 
-    const bool stopping_observed = test::wait_until([&]() {
+    const bool stopping_observed = test::observe_before_gate_release(*gate, [runtime]() {
         return runtime->diagnostics().stopping;
-    }, 2s);
-    gate->release();
+    });
     if (!stopping_observed) {
         stopper.detach();
         FAIL() << "stop() did not publish its request while the bridge callback was blocked";
@@ -525,6 +524,38 @@ TEST(InstanceRuntime, StartFromBridgeCallbackDuringStopDoesNotBlock) {
     }
     stopper.join();
 
+    EXPECT_TRUE(start_returned->load());
+    EXPECT_EQ(runtime->state(), InstanceState::stopped);
+}
+
+TEST(InstanceRuntime, EarlyExitWhileCallbackBlockedJoinsWorker) {
+    auto fake = std::make_unique<test::FakeBridgeClient>(
+        test::make_snapshot(TimerPhase::not_running, -1, 2)
+    );
+    auto* bridge = fake.get();
+    auto gate = std::make_shared<test::CallbackGate>();
+    auto start_returned = std::make_shared<std::atomic_bool>(false);
+    auto runtime = std::make_shared<InstanceRuntime>(0, split_scenario(), std::move(fake));
+    bridge->on_synchronize = [bridge, gate, start_returned,
+                              weak = std::weak_ptr<InstanceRuntime>{runtime}]() {
+        gate->enter_and_wait();
+        if (auto current = weak.lock()) {
+            current->start();
+        }
+        start_returned->store(true);
+        return bridge->snapshot();
+    };
+
+    bool callback_blocked = false;
+    {
+        [[maybe_unused]] test::StopOnExit cleanup{runtime, gate};
+        runtime->start();
+        callback_blocked = gate->wait_entered(2s);
+        // Return from the guarded scope before creating a stopper, matching an
+        // early assertion failure while the callback still owns a weak_ptr.
+    }
+
+    EXPECT_TRUE(callback_blocked);
     EXPECT_TRUE(start_returned->load());
     EXPECT_EQ(runtime->state(), InstanceState::stopped);
 }
@@ -1024,9 +1055,9 @@ TEST(InstanceRuntime, StopDuringExternalRestartJoinCancelsRestart) {
         }
     };
 
-    // Release the gate on every exit so the close callback cannot outlive the
-    // runtime while waiting for the test to let it continue.
-    [[maybe_unused]] test::GateRelease release{gate};
+    // Keep ownership on this thread and join the blocked worker on every exit,
+    // including an assertion that returns before the starter is created.
+    [[maybe_unused]] test::StopOnExit cleanup{runtime, gate};
     runtime->start();
     ASSERT_TRUE(gate->wait_entered(2s));
     ASSERT_FALSE(runtime->diagnostics().running);
@@ -1037,8 +1068,9 @@ TEST(InstanceRuntime, StopDuringExternalRestartJoinCancelsRestart) {
         start_completed->store(true);
     }};
 
-    const bool reserved = test::wait_until([&] { return runtime->diagnostics().running; }, 2s);
-    gate->release();
+    const bool reserved = test::observe_before_gate_release(*gate, [runtime] {
+        return runtime->diagnostics().running;
+    });
     if (!reserved) {
         starter.detach();
         FAIL() << "external start() did not reserve the restart before joining the worker";

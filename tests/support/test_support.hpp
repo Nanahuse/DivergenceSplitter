@@ -3,6 +3,7 @@
 #include <opencv2/core.hpp>
 #include <opencv2/imgproc.hpp>
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -203,18 +204,64 @@ private:
     bool released_{};
 };
 
-// Releases a shared callback gate on every exit path so a worker blocked in a
-// callback can never outlive the test body that owns it.
-class GateRelease {
+// Keeps a callback target alive while an early test exit releases its blocked
+// callback and joins the worker from the owning test thread. This matters for
+// targets whose destructors skip a self-join when they run on their worker.
+template <typename Target>
+class StopOnExit {
 public:
-    explicit GateRelease(std::shared_ptr<CallbackGate> gate) : gate_(std::move(gate)) {}
-    ~GateRelease() { gate_->release(); }
+    StopOnExit(std::shared_ptr<Target> target, std::shared_ptr<CallbackGate> gate)
+        : target_(std::move(target)), gate_(std::move(gate)) {}
+    ~StopOnExit() {
+        gate_->release();
+        target_->stop();
+    }
 
-    GateRelease(const GateRelease&) = delete;
-    GateRelease& operator=(const GateRelease&) = delete;
+    StopOnExit(const StopOnExit&) = delete;
+    StopOnExit& operator=(const StopOnExit&) = delete;
 
 private:
+    std::shared_ptr<Target> target_;
     std::shared_ptr<CallbackGate> gate_;
 };
+
+// Runs a possibly blocking observation on a separate thread. If the target
+// holds a state mutex across join(), this watchdog releases the callback gate
+// without taking that mutex, allowing cleanup and the observer to finish.
+template <typename Predicate>
+bool observe_before_gate_release(
+    CallbackGate& gate,
+    Predicate predicate,
+    std::chrono::milliseconds timeout = std::chrono::seconds{2}
+) {
+    auto completed = std::make_shared<std::atomic_bool>(false);
+    auto observed = std::make_shared<std::atomic_bool>(false);
+    auto closed = std::make_shared<std::atomic_bool>(false);
+    std::thread observer{
+        [predicate = std::move(predicate), completed, observed, closed, timeout]() mutable {
+            try {
+                observed->store(wait_until([&] {
+                    if (closed->load()) {
+                        return false;
+                    }
+                    return predicate() && !closed->load();
+                }, timeout));
+            } catch (...) {
+                observed->store(false);
+            }
+            completed->store(true);
+        }
+    };
+
+    if (!wait_until([&] { return completed->load(); }, timeout + std::chrono::seconds{1})) {
+        closed->store(true);
+        gate.release();
+        observer.detach();
+        return false;
+    }
+    gate.release();
+    observer.join();
+    return observed->load();
+}
 
 }  // namespace divergencesplitter::test
