@@ -431,6 +431,48 @@ TEST(InstanceRuntime, RestartsAfterFatalBridgeError) {
     EXPECT_EQ(runtime.state(), InstanceState::stopped);
 }
 
+TEST(InstanceRuntime, StartFromBridgeCallbackDuringStopDoesNotBlock) {
+    auto fake = std::make_unique<test::FakeBridgeClient>(
+        test::make_snapshot(TimerPhase::not_running, -1, 2)
+    );
+    auto* bridge = fake.get();
+    std::mutex callback_mutex;
+    std::condition_variable callback_changed;
+    bool synchronize_entered{};
+    bool allow_synchronize{};
+    std::atomic_bool start_returned{};
+    InstanceRuntime* runtime_ptr{};
+    bridge->on_synchronize = [&]() {
+        std::unique_lock lock{callback_mutex};
+        synchronize_entered = true;
+        callback_changed.notify_all();
+        callback_changed.wait(lock, [&] { return allow_synchronize; });
+        runtime_ptr->start();
+        start_returned = true;
+        return bridge->snapshot();
+    };
+
+    InstanceRuntime runtime{0, split_scenario(), std::move(fake)};
+    runtime_ptr = &runtime;
+    runtime.start();
+    {
+        std::unique_lock lock{callback_mutex};
+        ASSERT_TRUE(callback_changed.wait_for(lock, 2s, [&] { return synchronize_entered; }));
+    }
+
+    std::thread stopper{[&] { runtime.stop(); }};
+    std::this_thread::sleep_for(50ms);
+    {
+        std::scoped_lock lock{callback_mutex};
+        allow_synchronize = true;
+    }
+    callback_changed.notify_all();
+    stopper.join();
+
+    EXPECT_TRUE(start_returned.load());
+    EXPECT_EQ(runtime.state(), InstanceState::stopped);
+}
+
 TEST(InstanceRuntime, RetriesRestartAfterTransientReopenFailure) {
     auto fake = std::make_unique<test::FakeBridgeClient>(
         test::make_snapshot(TimerPhase::not_running, -1, 2)

@@ -87,8 +87,10 @@ private:
     std::mutex lifecycle_mutex_;
     std::condition_variable frame_cv_;
     std::shared_ptr<SharedFrameEvaluation> pending_frame_;
+    std::uint64_t stop_generation_{};
     bool frame_intake_open_{true};
     bool manual_reset_requested_{false};
+    bool stopping_{false};
     bool stop_requested_{false};
     bool running_{false};
     bool has_run_{false};

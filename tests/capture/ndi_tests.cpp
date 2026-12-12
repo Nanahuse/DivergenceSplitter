@@ -393,13 +393,9 @@ TEST(CapturePipeline, RestartsAfterFatalError) {
     pipeline.start();
     ASSERT_EQ(error.wait_for(2s), std::future_status::ready);
     EXPECT_EQ(error.get(), "fatal receiver failure");
-    // The error callback runs before the worker clears running_. Wait for the
-    // worker's stopped state so this restart actually opens the source.
-    const auto stopped_deadline = std::chrono::steady_clock::now() + 2s;
-    while (pipeline.stats().running && std::chrono::steady_clock::now() < stopped_deadline) {
-        std::this_thread::sleep_for(5ms);
-    }
-    ASSERT_FALSE(pipeline.stats().running);
+    const auto stopped = pipeline.stats();
+    EXPECT_FALSE(stopped.running);
+    EXPECT_EQ(stopped.last_error, "fatal receiver failure");
 
     {
         std::unique_lock lock{state->mutex};
@@ -409,6 +405,43 @@ TEST(CapturePipeline, RestartsAfterFatalError) {
     state->changed.notify_all();
 
     pipeline.start();
+    EXPECT_EQ(received.wait_for(2s), std::future_status::ready);
+    EXPECT_EQ(state->opened, 2);
+    pipeline.stop();
+    EXPECT_GE(state->closed, 2);
+}
+
+TEST(CapturePipeline, StartFromFatalErrorCallbackRestarts) {
+    auto state = std::make_shared<PipelineState>();
+    state->fatal = true;
+    std::promise<void> reported;
+    auto error_done = reported.get_future();
+    std::promise<void> delivered;
+    auto received = delivered.get_future();
+    std::atomic_bool start_returned{};
+    CapturePipeline* pipeline_ptr{};
+    CapturePipeline pipeline{std::make_unique<ControlledSource>(state), FrameNormalizer{},
+        [&](auto) { delivered.set_value(); },
+        [&](auto message) {
+            EXPECT_EQ(message, "fatal receiver failure");
+            const auto stats = pipeline_ptr->stats();
+            EXPECT_FALSE(stats.running);
+            EXPECT_EQ(stats.last_error, "fatal receiver failure");
+            {
+                std::scoped_lock lock{state->mutex};
+                state->fatal = false;
+                state->resume = true;
+            }
+            state->changed.notify_all();
+            pipeline_ptr->start();
+            start_returned = true;
+            reported.set_value();
+        }};
+    pipeline_ptr = &pipeline;
+
+    pipeline.start();
+    ASSERT_EQ(error_done.wait_for(2s), std::future_status::ready);
+    EXPECT_TRUE(start_returned.load());
     EXPECT_EQ(received.wait_for(2s), std::future_status::ready);
     EXPECT_EQ(state->opened, 2);
     pipeline.stop();

@@ -95,11 +95,19 @@ InstanceRuntime::~InstanceRuntime() {
 }
 
 void InstanceRuntime::start() {
+    std::uint64_t observed_stop_generation{};
+    {
+        std::scoped_lock lock{frame_mutex_};
+        if (running_ || stopping_) {
+            return;
+        }
+        observed_stop_generation = stop_generation_;
+    }
     std::scoped_lock lifecycle{lifecycle_mutex_};
     std::thread previous;
     {
         std::scoped_lock lock{frame_mutex_};
-        if (running_) {
+        if (running_ || stopping_ || stop_generation_ != observed_stop_generation) {
             return;
         }
         previous = std::move(thread_);
@@ -143,6 +151,11 @@ void InstanceRuntime::start() {
 
 void InstanceRuntime::stop() {
     std::scoped_lock lifecycle{lifecycle_mutex_};
+    {
+        std::scoped_lock lock{frame_mutex_};
+        stopping_ = true;
+        ++stop_generation_;
+    }
     request_stop();
     if (thread_.joinable()) {
         thread_.join();
@@ -150,6 +163,7 @@ void InstanceRuntime::stop() {
     {
         std::scoped_lock lock{frame_mutex_};
         running_ = false;
+        stopping_ = false;
         frame_intake_open_ = false;
         pending_frame_.reset();
     }

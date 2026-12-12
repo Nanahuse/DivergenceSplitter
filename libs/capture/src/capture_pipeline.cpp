@@ -30,20 +30,29 @@ CapturePipeline::~CapturePipeline() {
 }
 
 void CapturePipeline::start() {
+    std::uint64_t observed_stop_generation{};
     {
         std::scoped_lock lock{mutex_};
-        if (running_) {
+        if (running_ || stopping_) {
             return;
         }
+        observed_stop_generation = stop_generation_;
     }
     std::scoped_lock lifecycle{lifecycle_mutex_};
     std::thread previous;
     {
         std::scoped_lock lock{mutex_};
-        if (running_) {
+        if (running_ || stopping_ || stop_generation_ != observed_stop_generation) {
+            return;
+        }
+        if (thread_.joinable() && thread_.get_id() == std::this_thread::get_id()) {
+            // The fatal error sink runs on the worker. Defer the restart until
+            // this thread has finished unwinding so it can never join itself.
+            restart_requested_ = true;
             return;
         }
         stop_requested_ = false;
+        restart_requested_ = false;
         running_ = true;
         previous = std::move(thread_);
     }
@@ -57,11 +66,19 @@ void CapturePipeline::stop() {
     std::scoped_lock lifecycle{lifecycle_mutex_};
     {
         std::scoped_lock lock{mutex_};
+        stopping_ = true;
+        ++stop_generation_;
         stop_requested_ = true;
+        restart_requested_ = false;
     }
     cv_.notify_all();
     if (thread_.joinable()) {
         thread_.join();
+    }
+    {
+        std::scoped_lock lock{mutex_};
+        stopping_ = false;
+        running_ = false;
     }
 }
 
@@ -182,9 +199,6 @@ void CapturePipeline::run() {
     }
 
     source_->close();
-    if (!error.empty()) {
-        publish_error(error);
-    }
     {
         std::scoped_lock lock{mutex_};
         running_ = false;
@@ -193,6 +207,26 @@ void CapturePipeline::run() {
         }
     }
     cv_.notify_all();
+    if (!error.empty()) {
+        publish_error(error);
+    }
+
+    std::thread finished;
+    {
+        std::scoped_lock lock{mutex_};
+        if (restart_requested_ && !stopping_ && !stop_requested_ &&
+            thread_.joinable() && thread_.get_id() == std::this_thread::get_id()) {
+            restart_requested_ = false;
+            running_ = true;
+            finished = std::move(thread_);
+            thread_ = std::thread(&CapturePipeline::run, this);
+        } else {
+            restart_requested_ = false;
+        }
+    }
+    if (finished.joinable()) {
+        finished.detach();
+    }
 }
 
 }  // namespace divergencesplitter

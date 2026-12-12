@@ -63,6 +63,9 @@ private:
     mutable std::mutex mutex_;
     std::mutex lifecycle_mutex_;
     std::condition_variable cv_;
+    std::uint64_t stop_generation_{};
+    bool restart_requested_{false};
+    bool stopping_{false};
     bool stop_requested_{false};
     bool running_{false};
     std::shared_ptr<const cv::Mat> latest_preview_;
