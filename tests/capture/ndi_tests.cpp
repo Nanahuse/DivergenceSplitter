@@ -503,7 +503,9 @@ TEST(CapturePipeline, ExternalStartLaunchFailureRestoresStateForRetry) {
     auto received = delivered.get_future();
     CapturePipeline pipeline{std::make_unique<ControlledSource>(state), FrameNormalizer{},
         [&](auto) { delivered.set_value(); },
-        [&](auto message) { reported.set_value(message); }};
+        [&](auto message) { reported.set_value(message); },
+        nullptr,
+        launcher};
 
     pipeline.start();
     ASSERT_EQ(error.wait_for(2s), std::future_status::ready);
