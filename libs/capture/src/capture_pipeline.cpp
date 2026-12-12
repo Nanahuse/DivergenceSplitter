@@ -239,14 +239,35 @@ void CapturePipeline::run() {
     while (true) {
         std::string restart_launch_error;
         bool restart_attempted = false;
+        bool launched_restart = false;
         {
             std::scoped_lock lock{mutex_};
             if (restart_requested_ && !stopping_ && !stop_requested_ &&
                 thread_.joinable() && thread_.get_id() == std::this_thread::get_id()) {
                 restart_requested_ = false;
-                running_ = true;
                 replaced = std::move(thread_);
                 restart_attempted = true;
+                try {
+                    // Launch while holding the lock so stop() cannot observe the
+                    // transferred handle gap and return before this worker is
+                    // either replaced or restored.
+                    thread_ = launch_worker([this] { run(); });
+                    worker_thread_id_ = thread_.get_id();
+                    running_ = true;
+                    launched_restart = true;
+                } catch (const std::exception& error) {
+                    // Restore this worker's handle so stop()/the destructor still
+                    // joins it, and restore the stopped capture state.
+                    thread_ = std::move(replaced);
+                    running_ = false;
+                    restart_launch_error = error.what();
+                    last_error_ = restart_launch_error;
+                } catch (...) {
+                    thread_ = std::move(replaced);
+                    running_ = false;
+                    restart_launch_error = "failed to restart capture";
+                    last_error_ = restart_launch_error;
+                }
             } else {
                 restart_requested_ = false;
                 if (worker_thread_id_ == std::this_thread::get_id()) {
@@ -256,28 +277,6 @@ void CapturePipeline::run() {
         }
         if (!restart_attempted) {
             break;
-        }
-
-        bool launched_restart = false;
-        try {
-            std::scoped_lock lock{mutex_};
-            thread_ = launch_worker([this] { run(); });
-            worker_thread_id_ = thread_.get_id();
-            launched_restart = true;
-        } catch (const std::exception& error) {
-            // Restore this worker's handle so stop()/the destructor still
-            // joins it, and restore the stopped capture state.
-            std::scoped_lock lock{mutex_};
-            thread_ = std::move(replaced);
-            running_ = false;
-            restart_launch_error = error.what();
-            last_error_ = restart_launch_error;
-        } catch (...) {
-            std::scoped_lock lock{mutex_};
-            thread_ = std::move(replaced);
-            running_ = false;
-            restart_launch_error = "failed to restart capture";
-            last_error_ = restart_launch_error;
         }
 
         if (launched_restart) {

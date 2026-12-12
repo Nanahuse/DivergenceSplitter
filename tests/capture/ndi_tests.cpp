@@ -764,3 +764,185 @@ TEST(CapturePipeline, StartFromFatalErrorCallbackRacesWithStopWithoutDeadlock) {
         EXPECT_FALSE(pipeline.stats().running);
     }
 }
+
+TEST(CapturePipeline, StopWaitsForRestartHandleTransfer) {
+    auto state = std::make_shared<PipelineState>();
+    state->fatal = true;
+    std::atomic_int launch_calls{};
+    std::atomic_bool restart_launch_entered{};
+    std::atomic_bool allow_restart_launch{};
+    std::atomic_bool stop_started{};
+    std::atomic_bool stop_returned{};
+    std::atomic_bool replacement_finished{};
+    std::mutex restart_launch_mutex;
+    std::condition_variable restart_launch_changed;
+    CapturePipeline::ThreadLauncher launcher =
+        [&](std::function<void()> entry) -> std::thread {
+            const int call = launch_calls.fetch_add(1) + 1;
+            if (call == 2) {
+                restart_launch_entered = true;
+                {
+                    std::unique_lock lock{restart_launch_mutex};
+                    restart_launch_changed.notify_all();
+                    restart_launch_changed.wait(lock, [&] {
+                        return allow_restart_launch.load();
+                    });
+                }
+                return std::thread(
+                    [entry = std::move(entry), &replacement_finished]() mutable {
+                        entry();
+                        replacement_finished = true;
+                    }
+                );
+            }
+            return std::thread(std::move(entry));
+        };
+
+    std::atomic_bool retry_requested{};
+    CapturePipeline* pipeline_ptr{};
+    CapturePipeline pipeline{std::make_unique<ControlledSource>(state), FrameNormalizer{},
+        [](auto) { ADD_FAILURE(); },
+        [&](const std::string& message) {
+            EXPECT_EQ(message, "fatal receiver failure");
+            if (!retry_requested.exchange(true)) {
+                pipeline_ptr->start();
+            }
+        },
+        nullptr,
+        launcher};
+    pipeline_ptr = &pipeline;
+
+    pipeline.start();
+    {
+        std::unique_lock lock{restart_launch_mutex};
+        ASSERT_TRUE(restart_launch_changed.wait_for(lock, 2s, [&] {
+            return restart_launch_entered.load();
+        }));
+    }
+    ASSERT_EQ(launch_calls.load(), 2);
+
+    std::thread stopper{[&] {
+        stop_started = true;
+        pipeline.stop();
+        stop_returned = true;
+    }};
+    while (!stop_started.load()) {
+        std::this_thread::yield();
+    }
+
+    // stop() must not return while the worker has moved its join handle out
+    // but has not yet installed the replacement.
+    std::this_thread::sleep_for(100ms);
+    ASSERT_FALSE(stop_returned.load());
+
+    allow_restart_launch = true;
+    restart_launch_changed.notify_all();
+    stopper.join();
+
+    EXPECT_TRUE(stop_returned.load());
+    EXPECT_TRUE(replacement_finished.load());
+    EXPECT_EQ(launch_calls.load(), 2);
+    EXPECT_FALSE(pipeline.stats().running);
+    EXPECT_LE(state->opened.load(), 2);
+}
+
+TEST(CapturePipeline, StopDoesNotReturnAcrossRestartHandleTransfer) {
+    using Clock = std::chrono::steady_clock;
+    constexpr int max_attempts = 100;
+    auto now_ns = [] {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(
+            Clock::now().time_since_epoch()
+        ).count();
+    };
+
+    bool saw_restart_launch{};
+    bool launch_after_stop{};
+    for (int attempt = 0; attempt < max_attempts && !launch_after_stop; ++attempt) {
+        auto state = std::make_shared<PipelineState>();
+        state->fatal = true;
+        std::atomic_int launch_calls{};
+        std::atomic_int workers_finished{};
+        std::atomic<long long> stop_returned_ns{};
+        std::atomic<long long> restart_launch_ns{};
+        CapturePipeline::ThreadLauncher launcher =
+            [&](std::function<void()> entry) -> std::thread {
+                const int call = launch_calls.fetch_add(1) + 1;
+                if (call == 2) {
+                    // Let stop() finish publishing its return timestamp if it
+                    // won the gap between the handle transfer and this launch.
+                    std::this_thread::sleep_for(1ms);
+                    restart_launch_ns = now_ns();
+                }
+                return std::thread(
+                    [entry = std::move(entry), &workers_finished]() mutable {
+                        entry();
+                        ++workers_finished;
+                    }
+                );
+            };
+
+        std::atomic_bool retry_requested{};
+        std::atomic_bool stop_requested{};
+        CapturePipeline* pipeline_ptr{};
+        CapturePipeline pipeline{std::make_unique<ControlledSource>(state), FrameNormalizer{},
+            [](auto) { ADD_FAILURE(); },
+            [&](const std::string& message) {
+                EXPECT_EQ(message, "fatal receiver failure");
+                if (retry_requested.exchange(true)) {
+                    return;
+                }
+                pipeline_ptr->start();
+                stop_requested = true;
+            },
+            nullptr,
+            launcher};
+        pipeline_ptr = &pipeline;
+
+        const auto stopper_delay = attempt < 50 ? 0ms : 1ms;
+        std::thread stopper{[&, stopper_delay] {
+            while (!stop_requested.load()) {
+                std::this_thread::yield();
+            }
+            std::this_thread::sleep_for(stopper_delay);
+            pipeline_ptr->stop();
+            stop_returned_ns = now_ns();
+        }};
+        std::atomic_bool contenders_done{};
+        std::vector<std::thread> contenders;
+        for (int index = 0; index < 3; ++index) {
+            contenders.emplace_back([&] {
+                while (!contenders_done.load()) {
+                    (void)pipeline_ptr->stats();
+                    std::this_thread::yield();
+                }
+            });
+        }
+
+        pipeline.start();
+        const auto deadline = Clock::now() + 2s;
+        stopper.join();
+
+        const auto stopped_ns = stop_returned_ns.load();
+        const auto launched_ns = restart_launch_ns.load();
+        if (launched_ns != 0) {
+            saw_restart_launch = true;
+        }
+        if (stopped_ns != 0 && launched_ns > stopped_ns) {
+            launch_after_stop = true;
+        }
+
+        // Wait for any worker that stop() failed to join to exit before the
+        // pipeline is destroyed.
+        while (workers_finished.load() < launch_calls.load() && Clock::now() < deadline) {
+            std::this_thread::sleep_for(1ms);
+        }
+        contenders_done = true;
+        for (auto& contender : contenders) {
+            contender.join();
+        }
+        pipeline.stop();
+    }
+
+    EXPECT_TRUE(saw_restart_launch);
+    EXPECT_FALSE(launch_after_stop);
+}
