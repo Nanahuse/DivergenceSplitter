@@ -6,6 +6,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <thread>
 
 #include "divergencesplitter/condition/conditions.hpp"
@@ -84,6 +85,23 @@ BridgeEvent timer_event(TimerPhase phase, int index) {
     event.split_index = index;
     return event;
 }
+
+struct ControlledThreadLauncher {
+    std::atomic_int calls{};
+    std::atomic_int fail_on_call{0};
+    std::atomic_bool failed{};
+
+    std::function<std::thread(std::function<void()>)> launcher() {
+        return [this](std::function<void()> entry) -> std::thread {
+            const int call = calls.fetch_add(1) + 1;
+            if (call == fail_on_call.load()) {
+                failed = true;
+                throw std::runtime_error("thread launch failure");
+            }
+            return std::thread(std::move(entry));
+        };
+    }
+};
 
 }  // namespace
 
@@ -626,6 +644,115 @@ TEST(InstanceRuntime, FramePublishedDuringFatalCleanupIsDiscardedOnRestart) {
     EXPECT_EQ(runtime.diagnostics().action_count, 0U);
     EXPECT_TRUE(bridge->actions().empty());
     runtime.stop();
+}
+
+TEST(InstanceRuntime, ExternalStartDuringFatalCleanupDoesNotQueueFrames) {
+    auto fake = std::make_unique<test::FakeBridgeClient>(
+        test::make_snapshot(TimerPhase::not_running, -1, 2)
+    );
+    auto* bridge = fake.get();
+    std::atomic_int synchronize_count{};
+    bridge->on_synchronize = [bridge, &synchronize_count] {
+        if (synchronize_count.fetch_add(1) == 0) {
+            throw BridgeError{BridgeErrorKind::protocol_error, "fatal attach failure"};
+        }
+        return bridge->snapshot();
+    };
+
+    std::mutex close_mutex;
+    std::condition_variable close_changed;
+    bool close_entered{};
+    bool allow_close{};
+    std::atomic_bool block_first_close{true};
+    bridge->on_close = [&] {
+        if (!block_first_close.exchange(false)) {
+            return;
+        }
+        std::unique_lock lock{close_mutex};
+        close_entered = true;
+        close_changed.notify_all();
+        close_changed.wait(lock, [&] { return allow_close; });
+    };
+
+    Scenario scenario;
+    scenario.start_condition = visible();
+    InstanceRuntime runtime{0, std::move(scenario), std::move(fake)};
+    runtime.start();
+    {
+        std::unique_lock lock{close_mutex};
+        ASSERT_TRUE(close_changed.wait_for(lock, 2s, [&] { return close_entered; }));
+    }
+
+    // An external start() must wait for the failed worker to finish close()
+    // before reopening frame intake. Publish throughout that window.
+    std::thread starter{[&] { runtime.start(); }};
+    for (int attempt = 0; attempt < 100; ++attempt) {
+        runtime.publish_frame(white_frame());
+        std::this_thread::sleep_for(1ms);
+    }
+    {
+        std::scoped_lock lock{close_mutex};
+        allow_close = true;
+    }
+    close_changed.notify_all();
+    starter.join();
+
+    ASSERT_TRUE(test::wait_until([&]() { return runtime.state() == InstanceState::ready; }));
+    std::this_thread::sleep_for(100ms);
+    EXPECT_EQ(runtime.diagnostics().action_count, 0U);
+    EXPECT_TRUE(bridge->actions().empty());
+
+    runtime.publish_frame(white_frame());
+    ASSERT_TRUE(test::wait_until([&]() { return !bridge->actions().empty(); }));
+    EXPECT_EQ(bridge->actions().front(), ActionOperation::start);
+    runtime.stop();
+}
+
+TEST(InstanceRuntime, RestartLaunchFailureKeepsWorkerJoinableForRetry) {
+    auto fake = std::make_unique<test::FakeBridgeClient>(
+        test::make_snapshot(TimerPhase::not_running, -1, 2)
+    );
+    auto* bridge = fake.get();
+    ControlledThreadLauncher launcher;
+    launcher.fail_on_call = 2;
+
+    std::atomic_int synchronize_count{};
+    bridge->on_synchronize = [bridge, &synchronize_count] {
+        if (synchronize_count.fetch_add(1) == 0) {
+            throw BridgeError{BridgeErrorKind::protocol_error, "fatal attach failure"};
+        }
+        return bridge->snapshot();
+    };
+
+    std::atomic_bool restart_requested{};
+    InstanceRuntime* runtime_ptr{};
+    bridge->on_close = [&] {
+        if (restart_requested.exchange(true)) {
+            return;
+        }
+        runtime_ptr->start();
+    };
+
+    InstanceRuntimeOptions options;
+    options.thread_launcher = launcher.launcher();
+    InstanceRuntime runtime{0, split_scenario(), std::move(fake), options};
+    runtime_ptr = &runtime;
+    runtime.start();
+
+    ASSERT_TRUE(test::wait_until([&]() { return launcher.failed.load(); }));
+    ASSERT_TRUE(test::wait_until([&]() {
+        return runtime.state() == InstanceState::failed &&
+            runtime.diagnostics().error == "thread launch failure";
+    }));
+
+    // The failed worker handle must stay joinable so this retry joins it before
+    // publishing the new run's state.
+    runtime.start();
+    ASSERT_TRUE(test::wait_until([&]() { return runtime.state() == InstanceState::ready; }));
+    EXPECT_EQ(bridge->reopen_count(), 1U);
+
+    runtime.stop();
+    EXPECT_EQ(runtime.state(), InstanceState::stopped);
 }
 
 TEST(InstanceRuntime, FramePublishedAfterFatalFailureIsDiscardedOnRestart) {

@@ -3,6 +3,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -20,10 +21,13 @@
 namespace divergencesplitter {
 
 struct InstanceRuntimeOptions {
+    using ThreadLauncher = std::function<std::thread(std::function<void()>)>;
+
     std::chrono::milliseconds reaction_time{0};
     std::chrono::milliseconds idle_wait{5};
     std::shared_ptr<Logger> logger;
     std::shared_ptr<TimeProvider> time_provider;
+    ThreadLauncher thread_launcher;
 };
 
 class InstanceRuntime {
@@ -52,6 +56,7 @@ public:
 private:
     void run();
     void restart_run();
+    std::thread launch_worker(std::function<void()> entry);
     void run_connected();
     void set_state(InstanceState state, std::string error = {});
     void apply_update(const LiveSplitUpdate& update);

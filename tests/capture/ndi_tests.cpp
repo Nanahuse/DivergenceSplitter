@@ -6,6 +6,7 @@
 #include <string>
 #include <mutex>
 #include <new>
+#include <stdexcept>
 #include <thread>
 #include <vector>
 
@@ -409,6 +410,74 @@ TEST(CapturePipeline, RestartsAfterFatalError) {
     EXPECT_EQ(state->opened, 2);
     pipeline.stop();
     EXPECT_GE(state->closed, 2);
+}
+
+TEST(CapturePipeline, RestartLaunchFailureRestoresStateAndJoinsWorker) {
+    auto state = std::make_shared<PipelineState>();
+    state->fatal = true;
+    std::atomic_int launch_calls{};
+    std::atomic_int fail_on_call{2};
+    CapturePipeline::ThreadLauncher launcher =
+        [&](std::function<void()> entry) -> std::thread {
+            const int call = launch_calls.fetch_add(1) + 1;
+            if (call == fail_on_call.load()) {
+                throw std::runtime_error("capture thread launch failure");
+            }
+            return std::thread(std::move(entry));
+        };
+
+    std::mutex error_mutex;
+    std::condition_variable error_changed;
+    std::atomic_bool launch_failure_reported{};
+    std::atomic_bool start_requested{};
+    std::atomic_bool frame_delivered{};
+    std::promise<void> delivered;
+    auto received = delivered.get_future();
+    CapturePipeline* pipeline_ptr{};
+    CapturePipeline pipeline{std::make_unique<ControlledSource>(state), FrameNormalizer{},
+        [&](auto) {
+            if (!frame_delivered.exchange(true)) {
+                delivered.set_value();
+            }
+        },
+        [&](std::string message) {
+            if (message == "capture thread launch failure") {
+                launch_failure_reported = true;
+            }
+            error_changed.notify_all();
+            if (!start_requested.exchange(true)) {
+                {
+                    std::scoped_lock lock{state->mutex};
+                    state->fatal = false;
+                    state->resume = true;
+                }
+                state->changed.notify_all();
+                pipeline_ptr->start();
+            }
+        },
+        nullptr,
+        launcher};
+    pipeline_ptr = &pipeline;
+
+    pipeline.start();
+    {
+        std::unique_lock lock{error_mutex};
+        ASSERT_TRUE(error_changed.wait_for(lock, 2s, [&] {
+            return launch_failure_reported.load();
+        }));
+    }
+    const auto failed = pipeline.stats();
+    EXPECT_FALSE(failed.running);
+    EXPECT_EQ(failed.last_error, "capture thread launch failure");
+
+    // stop() must join the retained worker handle rather than leave it detached.
+    pipeline.stop();
+    EXPECT_FALSE(pipeline.stats().running);
+
+    fail_on_call = 0;
+    pipeline.start();
+    ASSERT_EQ(received.wait_for(2s), std::future_status::ready);
+    pipeline.stop();
 }
 
 TEST(CapturePipeline, StartFromFatalErrorCallbackRestarts) {

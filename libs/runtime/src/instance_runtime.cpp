@@ -121,12 +121,17 @@ void InstanceRuntime::start() {
         }
         running_ = true;
         stop_requested_ = false;
-        frame_intake_open_ = true;
         restart_requested_ = false;
         previous = std::move(thread_);
     }
     if (previous.joinable()) {
         previous.join();
+    }
+    {
+        // Keep intake closed while the previous worker is joining so frames
+        // published during a fatal cleanup cannot leak into the fresh run.
+        std::scoped_lock lock{frame_mutex_};
+        frame_intake_open_ = true;
     }
     try {
         if (has_run_) {
@@ -135,7 +140,7 @@ void InstanceRuntime::start() {
         has_run_ = true;
         set_state(InstanceState::connecting);
         std::scoped_lock lock{frame_mutex_};
-        thread_ = std::thread(&InstanceRuntime::run, this);
+        thread_ = launch_worker([this] { run(); });
         worker_thread_id_ = thread_.get_id();
     } catch (const std::exception& error) {
         {
@@ -390,7 +395,8 @@ void InstanceRuntime::run() {
         set_state(InstanceState::stopped);
     }
 
-    std::thread finished;
+    std::thread replaced;
+    bool launched_restart = false;
     std::string restart_launch_error;
     {
         std::scoped_lock lock{frame_mutex_};
@@ -400,16 +406,21 @@ void InstanceRuntime::run() {
             running_ = true;
             stop_requested_ = false;
             frame_intake_open_ = true;
-            finished = std::move(thread_);
+            replaced = std::move(thread_);
             try {
-                thread_ = std::thread(&InstanceRuntime::restart_run, this);
+                thread_ = launch_worker([this] { restart_run(); });
                 worker_thread_id_ = thread_.get_id();
+                launched_restart = true;
             } catch (const std::exception& error) {
+                // Keep this worker's handle joinable so a concurrent stop() or
+                // destructor waits for the failure publication below.
+                thread_ = std::move(replaced);
                 running_ = false;
                 frame_intake_open_ = false;
                 pending_frame_.reset();
                 restart_launch_error = error.what();
             } catch (...) {
+                thread_ = std::move(replaced);
                 running_ = false;
                 frame_intake_open_ = false;
                 pending_frame_.reset();
@@ -422,12 +433,19 @@ void InstanceRuntime::run() {
             }
         }
     }
-    if (finished.joinable()) {
-        finished.detach();
+    if (launched_restart && replaced.joinable()) {
+        replaced.detach();
     }
     if (!restart_launch_error.empty()) {
         set_state(InstanceState::failed, restart_launch_error);
     }
+}
+
+std::thread InstanceRuntime::launch_worker(std::function<void()> entry) {
+    if (options_.thread_launcher) {
+        return options_.thread_launcher(std::move(entry));
+    }
+    return std::thread(std::move(entry));
 }
 
 void InstanceRuntime::restart_run() {

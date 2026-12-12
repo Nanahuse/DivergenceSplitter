@@ -10,13 +10,15 @@ CapturePipeline::CapturePipeline(
     FrameNormalizer normalizer,
     FrameSink frame_sink,
     ErrorSink error_sink,
-    std::shared_ptr<TimeProvider> time_provider
+    std::shared_ptr<TimeProvider> time_provider,
+    ThreadLauncher thread_launcher
 )
     : source_(std::move(source)),
       normalizer_(std::move(normalizer)),
       frame_sink_(std::move(frame_sink)),
       error_sink_(std::move(error_sink)),
-      time_provider_(time_provider ? std::move(time_provider) : std::make_shared<SteadyTimeProvider>()) {
+      time_provider_(time_provider ? std::move(time_provider) : std::make_shared<SteadyTimeProvider>()),
+      thread_launcher_(std::move(thread_launcher)) {
     if (!source_) {
         throw std::invalid_argument("frame source must not be null");
     }
@@ -64,7 +66,7 @@ void CapturePipeline::start() {
     }
     {
         std::scoped_lock lock{mutex_};
-        thread_ = std::thread(&CapturePipeline::run, this);
+        thread_ = launch_worker([this] { run(); });
         worker_thread_id_ = thread_.get_id();
     }
 }
@@ -221,26 +223,54 @@ void CapturePipeline::run() {
         publish_error(error);
     }
 
-    std::thread finished;
+    std::thread replaced;
+    bool launched_restart = false;
+    std::string restart_launch_error;
     {
         std::scoped_lock lock{mutex_};
         if (restart_requested_ && !stopping_ && !stop_requested_ &&
             thread_.joinable() && thread_.get_id() == std::this_thread::get_id()) {
             restart_requested_ = false;
             running_ = true;
-            finished = std::move(thread_);
-            thread_ = std::thread(&CapturePipeline::run, this);
-            worker_thread_id_ = thread_.get_id();
+            replaced = std::move(thread_);
+            try {
+                thread_ = launch_worker([this] { run(); });
+                worker_thread_id_ = thread_.get_id();
+                launched_restart = true;
+            } catch (const std::exception& error) {
+                // Restore this worker's handle so stop()/the destructor still
+                // joins it, and restore the stopped capture state.
+                thread_ = std::move(replaced);
+                running_ = false;
+                restart_launch_error = error.what();
+            } catch (...) {
+                thread_ = std::move(replaced);
+                running_ = false;
+                restart_launch_error = "failed to restart capture";
+            }
         } else {
             restart_requested_ = false;
             if (worker_thread_id_ == std::this_thread::get_id()) {
                 worker_thread_id_ = {};
             }
         }
+        if (!restart_launch_error.empty()) {
+            last_error_ = restart_launch_error;
+        }
     }
-    if (finished.joinable()) {
-        finished.detach();
+    if (launched_restart && replaced.joinable()) {
+        replaced.detach();
     }
+    if (!restart_launch_error.empty()) {
+        publish_error(restart_launch_error);
+    }
+}
+
+std::thread CapturePipeline::launch_worker(std::function<void()> entry) {
+    if (thread_launcher_) {
+        return thread_launcher_(std::move(entry));
+    }
+    return std::thread(std::move(entry));
 }
 
 }  // namespace divergencesplitter
