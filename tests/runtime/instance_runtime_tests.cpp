@@ -4,6 +4,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <functional>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -479,7 +480,9 @@ TEST(InstanceRuntime, StartFromBridgeCallbackDuringStopDoesNotBlock) {
     }
 
     std::thread stopper{[&] { runtime.stop(); }};
-    std::this_thread::sleep_for(50ms);
+    ASSERT_TRUE(test::wait_until([&]() {
+        return runtime.diagnostics().stopping;
+    }, 2s));
     {
         std::scoped_lock lock{callback_mutex};
         allow_synchronize = true;
@@ -548,7 +551,9 @@ TEST(InstanceRuntime, StopFromBridgeCallbackDuringExternalStopDoesNotBlock) {
     }
 
     std::thread stopper{[&] { runtime.stop(); }};
-    std::this_thread::sleep_for(50ms);
+    ASSERT_TRUE(test::wait_until([&]() {
+        return runtime.diagnostics().stopping;
+    }, 2s));
     {
         std::scoped_lock lock{callback_mutex};
         allow_callback = true;
@@ -558,6 +563,151 @@ TEST(InstanceRuntime, StopFromBridgeCallbackDuringExternalStopDoesNotBlock) {
 
     EXPECT_TRUE(callback_stop_returned.load());
     EXPECT_EQ(runtime.state(), InstanceState::stopped);
+}
+
+TEST(InstanceRuntime, StopFromReopenCallbackDoesNotDeadlock) {
+    auto fake = std::make_unique<test::FakeBridgeClient>(
+        test::make_snapshot(TimerPhase::not_running, -1, 2)
+    );
+    auto* bridge = fake.get();
+    std::atomic_bool stop_requested{};
+    InstanceRuntime* runtime_ptr{};
+    bridge->on_reopen = [&] {
+        if (!stop_requested.exchange(true)) {
+            runtime_ptr->stop();
+        }
+    };
+
+    // Allocate on the heap so a regression that blocks start() can be leaked
+    // instead of running the destructor against a wedged lifecycle mutex.
+    auto runtime = std::make_unique<InstanceRuntime>(0, split_scenario(), std::move(fake));
+    runtime_ptr = runtime.get();
+    runtime->start();
+    ASSERT_TRUE(test::wait_until([&]() {
+        return runtime->state() == InstanceState::ready;
+    }));
+    runtime->stop();
+    ASSERT_EQ(runtime->state(), InstanceState::stopped);
+
+    std::promise<void> returned;
+    auto done = returned.get_future();
+    std::thread starter{[&] {
+        runtime->start();
+        returned.set_value();
+    }};
+    const bool completed = done.wait_for(2s) == std::future_status::ready;
+    if (!completed) {
+        starter.detach();
+        runtime.release();
+        FAIL() << "start() deadlocked in a reopen callback that calls stop()";
+    }
+    starter.join();
+
+    EXPECT_TRUE(stop_requested.load());
+    EXPECT_EQ(bridge->reopen_count(), 1U);
+    EXPECT_FALSE(runtime->diagnostics().running);
+    EXPECT_FALSE(runtime->diagnostics().stopping);
+    EXPECT_EQ(runtime->state(), InstanceState::stopped);
+    runtime->stop();
+}
+
+TEST(InstanceRuntime, RestartAfterWorkerStopPublishesStopped) {
+    auto fake = std::make_unique<test::FakeBridgeClient>(
+        test::make_snapshot(TimerPhase::not_running, -1, 2)
+    );
+    auto* bridge = fake.get();
+    std::atomic_bool stop_called{};
+    InstanceRuntime* runtime_ptr{};
+    bridge->on_synchronize = [&] {
+        if (!stop_called.exchange(true)) {
+            runtime_ptr->stop();
+        }
+        return bridge->snapshot();
+    };
+
+    InstanceRuntime runtime{0, split_scenario(), std::move(fake)};
+    runtime_ptr = &runtime;
+    runtime.start();
+    ASSERT_TRUE(test::wait_until([&]() {
+        return runtime.state() == InstanceState::stopped;
+    }));
+
+    // The worker-side stop must clear its stopping flag before stopped becomes
+    // visible, otherwise an immediate restart is silently discarded.
+    EXPECT_FALSE(runtime.diagnostics().stopping);
+    runtime.start();
+    ASSERT_TRUE(test::wait_until([&]() {
+        return runtime.state() == InstanceState::ready;
+    }));
+    EXPECT_EQ(bridge->reopen_count(), 1U);
+
+    runtime.stop();
+    EXPECT_EQ(runtime.state(), InstanceState::stopped);
+}
+
+TEST(InstanceRuntime, StopDuringExternalRestartJoinCancelsRestart) {
+    auto fake = std::make_unique<test::FakeBridgeClient>(
+        test::make_snapshot(TimerPhase::not_running, -1, 2)
+    );
+    auto* bridge = fake.get();
+    std::atomic_int synchronize_count{};
+    bridge->on_synchronize = [bridge, &synchronize_count] {
+        if (synchronize_count.fetch_add(1) == 0) {
+            throw BridgeError{BridgeErrorKind::protocol_error, "fatal bridge failure"};
+        }
+        return bridge->snapshot();
+    };
+
+    std::mutex close_mutex;
+    std::condition_variable close_changed;
+    bool close_entered{};
+    bool allow_close{};
+    std::atomic_bool stop_called{};
+    InstanceRuntime* runtime_ptr{};
+    bridge->on_close = [&] {
+        if (stop_called.exchange(true)) {
+            return;
+        }
+        std::unique_lock lock{close_mutex};
+        close_entered = true;
+        close_changed.notify_all();
+        close_changed.wait(lock, [&] { return allow_close; });
+        // The external start() has reserved a run and is joining this worker.
+        runtime_ptr->stop();
+    };
+
+    InstanceRuntime runtime{0, split_scenario(), std::move(fake)};
+    runtime_ptr = &runtime;
+    runtime.start();
+    {
+        std::unique_lock lock{close_mutex};
+        ASSERT_TRUE(close_changed.wait_for(lock, 2s, [&] { return close_entered; }));
+    }
+    ASSERT_FALSE(runtime.diagnostics().running);
+
+    std::thread starter{[&] { runtime.start(); }};
+    bool reserved = false;
+    const auto deadline = std::chrono::steady_clock::now() + 2s;
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (runtime.diagnostics().running) {
+            reserved = true;
+            break;
+        }
+        std::this_thread::yield();
+    }
+    {
+        std::scoped_lock lock{close_mutex};
+        allow_close = true;
+    }
+    close_changed.notify_all();
+    starter.join();
+
+    ASSERT_TRUE(reserved);
+    EXPECT_TRUE(stop_called.load());
+    EXPECT_EQ(bridge->reopen_count(), 0U);
+    EXPECT_FALSE(runtime.diagnostics().running);
+    EXPECT_EQ(runtime.state(), InstanceState::failed);
+    runtime.stop();
 }
 
 TEST(InstanceRuntime, StartFromCloseDuringFatalExitRestartsAfterTerminalState) {

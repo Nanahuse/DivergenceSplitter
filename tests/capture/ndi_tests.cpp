@@ -813,7 +813,7 @@ TEST(CapturePipeline, StopFromFrameCallbackDuringExternalStopDoesNotBlock) {
     }
     // stop() has published its request and moved the join handle; the worker
     // is now waiting for the callback to return before the external join ends.
-    ASSERT_FALSE(pipeline.stats().running);
+    const bool stopped_before_release = !pipeline.stats().running;
     {
         std::scoped_lock lock{callback_mutex};
         allow_callback = true;
@@ -821,6 +821,9 @@ TEST(CapturePipeline, StopFromFrameCallbackDuringExternalStopDoesNotBlock) {
     callback_changed.notify_all();
     stopper.join();
 
+    // Release and join before asserting so a timeout never leaves a joinable
+    // local thread behind to terminate the test process.
+    ASSERT_TRUE(stopped_before_release);
     EXPECT_TRUE(callback_stop_returned.load());
     EXPECT_FALSE(pipeline.stats().running);
 }
@@ -868,6 +871,68 @@ TEST(CapturePipeline, StartFromFatalErrorCallbackRacesWithStopWithoutDeadlock) {
         EXPECT_TRUE(start_returned.load());
         EXPECT_FALSE(pipeline.stats().running);
     }
+}
+
+TEST(CapturePipeline, StopFromFatalErrorCallbackCancelsExternalRestart) {
+    auto state = std::make_shared<PipelineState>();
+    state->fatal = true;
+    std::mutex callback_mutex;
+    std::condition_variable callback_changed;
+    bool error_entered{};
+    bool allow_error{};
+    std::atomic_bool stop_called{};
+    std::atomic_int launch_calls{};
+    CapturePipeline* pipeline_ptr{};
+    CapturePipeline::ThreadLauncher launcher =
+        [&](std::function<void()> entry) -> std::thread {
+            ++launch_calls;
+            return std::thread(std::move(entry));
+        };
+    CapturePipeline pipeline{std::make_unique<ControlledSource>(state), FrameNormalizer{},
+        [](auto) { ADD_FAILURE(); },
+        [&](auto) {
+            if (stop_called.exchange(true)) {
+                return;
+            }
+            std::unique_lock lock{callback_mutex};
+            error_entered = true;
+            callback_changed.notify_all();
+            callback_changed.wait(lock, [&] { return allow_error; });
+            // The external start() reserved a run and is joining this worker.
+            pipeline_ptr->stop();
+        },
+        nullptr,
+        launcher};
+    pipeline_ptr = &pipeline;
+
+    pipeline.start();
+    {
+        std::unique_lock lock{callback_mutex};
+        ASSERT_TRUE(callback_changed.wait_for(lock, 2s, [&] { return error_entered; }));
+    }
+    ASSERT_FALSE(pipeline.stats().running);
+
+    std::thread starter{[&] { pipeline.start(); }};
+    bool reserved = false;
+    const auto deadline = std::chrono::steady_clock::now() + 2s;
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (pipeline.stats().running) {
+            reserved = true;
+            break;
+        }
+        std::this_thread::yield();
+    }
+    {
+        std::scoped_lock lock{callback_mutex};
+        allow_error = true;
+    }
+    callback_changed.notify_all();
+    starter.join();
+
+    ASSERT_TRUE(reserved);
+    EXPECT_TRUE(stop_called.load());
+    EXPECT_EQ(launch_calls.load(), 1);
+    EXPECT_FALSE(pipeline.stats().running);
 }
 
 TEST(CapturePipeline, StopWaitsForRestartHandleTransfer) {

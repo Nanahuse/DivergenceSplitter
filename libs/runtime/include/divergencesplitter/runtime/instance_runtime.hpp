@@ -91,6 +91,7 @@ private:
 
     mutable std::mutex frame_mutex_;
     std::mutex lifecycle_mutex_;
+    std::thread::id lifecycle_owner_{};
     std::condition_variable frame_cv_;
     std::shared_ptr<SharedFrameEvaluation> pending_frame_;
     std::uint64_t stop_generation_{};

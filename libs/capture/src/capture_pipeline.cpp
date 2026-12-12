@@ -64,6 +64,17 @@ void CapturePipeline::start() {
     if (previous.joinable()) {
         previous.join();
     }
+    {
+        // A callback on the previous worker may have requested stop() while
+        // this call waited for it to finish. The stop owns the cleanup, so
+        // roll back the reservation instead of launching a second worker.
+        std::scoped_lock lock{mutex_};
+        if (stop_generation_ != observed_stop_generation || stopping_ || stop_requested_) {
+            running_ = false;
+            stopping_ = false;
+            return;
+        }
+    }
     try {
         std::scoped_lock lock{mutex_};
         thread_ = launch_worker([this] { run(); });
