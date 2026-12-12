@@ -57,6 +57,8 @@ private:
     void run();
     void restart_run();
     std::thread launch_worker(std::function<void()> entry);
+    void reopen_bridge();
+    void close_bridge() noexcept;
     void run_connected();
     void set_state(InstanceState state, std::string error = {});
     void apply_update(const LiveSplitUpdate& update);
@@ -102,6 +104,7 @@ private:
     bool stop_requested_{false};
     bool running_{false};
     bool has_run_{false};
+    bool bridge_needs_reopen_{false};
     std::uint64_t last_dropped_count_{};
     struct ScheduledAction {
         Action action;

@@ -88,15 +88,23 @@ BridgeEvent timer_event(TimerPhase phase, int index) {
 }
 
 struct ControlledThreadLauncher {
-    std::atomic_int calls{};
-    std::atomic_int fail_on_call{0};
-    std::atomic_bool failed{};
+    struct State {
+        std::atomic_int calls{};
+        std::atomic_int fail_on_call{0};
+        std::atomic_bool failed{};
+    };
+
+    std::shared_ptr<State> state{std::make_shared<State>()};
+    std::atomic_int& calls = state->calls;
+    std::atomic_int& fail_on_call = state->fail_on_call;
+    std::atomic_bool& failed = state->failed;
 
     std::function<std::thread(std::function<void()>)> launcher() {
-        return [this](std::function<void()> entry) -> std::thread {
-            const int call = calls.fetch_add(1) + 1;
-            if (call == fail_on_call.load()) {
-                failed = true;
+        auto shared = state;
+        return [shared](std::function<void()> entry) -> std::thread {
+            const int call = shared->calls.fetch_add(1) + 1;
+            if (call == shared->fail_on_call.load()) {
+                shared->failed = true;
                 throw std::runtime_error("thread launch failure");
             }
             return std::thread(std::move(entry));
@@ -104,6 +112,9 @@ struct ControlledThreadLauncher {
     }
 };
 
+// A timed-out worker is detached and may outlive the test body, so the
+// callable must own every fixture it can still reach. Capture shared state by
+// value instead of referencing stack locals from the test.
 template <typename Callable>
 bool run_bounded(std::thread& worker, Callable callable, std::chrono::milliseconds timeout = 2s) {
     auto completed = std::make_shared<std::atomic_bool>(false);
@@ -593,28 +604,27 @@ TEST(InstanceRuntime, StopFromCloseDuringExternalStopDoesNotDeadlock) {
         test::make_snapshot(TimerPhase::not_running, -1, 2)
     );
     auto* bridge = fake.get();
-    std::atomic_bool close_stop_called{};
-    InstanceRuntime* runtime_ptr{};
-    bridge->on_close = [&] {
-        if (!close_stop_called.exchange(true)) {
-            runtime_ptr->stop();
+    auto close_stop_called = std::make_shared<std::atomic_bool>(false);
+    auto runtime = std::make_shared<InstanceRuntime>(0, split_scenario(), std::move(fake));
+    bridge->on_close = [close_stop_called, weak = std::weak_ptr<InstanceRuntime>{runtime}] {
+        if (!close_stop_called->exchange(true)) {
+            if (auto current = weak.lock()) {
+                current->stop();
+            }
         }
     };
 
-    // Heap allocation lets a regression leak the wedged runtime instead of
-    // running its destructor against a lifecycle mutex that never unlocks.
-    auto runtime = std::make_unique<InstanceRuntime>(0, split_scenario(), std::move(fake));
-    runtime_ptr = runtime.get();
+    // A timed-out worker is detached; it owns the shared runtime so neither the
+    // call nor the close callback can outlive their fixtures.
     std::thread stopper;
-    const bool completed = run_bounded(stopper, [&] { runtime->stop(); });
+    const bool completed = run_bounded(stopper, [runtime] { runtime->stop(); });
     if (!completed) {
         stopper.detach();
-        runtime.release();
         FAIL() << "stop() deadlocked in a close callback during external stop";
     }
     stopper.join();
 
-    EXPECT_TRUE(close_stop_called.load());
+    EXPECT_TRUE(close_stop_called->load());
     EXPECT_FALSE(runtime->diagnostics().running);
     EXPECT_FALSE(runtime->diagnostics().stopping);
     EXPECT_FALSE(bridge->is_ready());
@@ -625,38 +635,40 @@ TEST(InstanceRuntime, StartFromCloseDuringCanceledStartDoesNotDeadlock) {
         test::make_snapshot(TimerPhase::not_running, -1, 2)
     );
     auto* bridge = fake.get();
-    InstanceRuntime* runtime_ptr{};
-    auto runtime = std::make_unique<InstanceRuntime>(0, split_scenario(), std::move(fake));
-    runtime_ptr = runtime.get();
+    auto runtime = std::make_shared<InstanceRuntime>(0, split_scenario(), std::move(fake));
     runtime->start();
     ASSERT_TRUE(test::wait_until([&]() { return runtime->state() == InstanceState::ready; }));
     runtime->stop();
 
-    std::atomic_bool cancel_on_reopen{true};
-    std::atomic_bool start_on_close{true};
-    std::atomic_bool callback_start_returned{};
-    bridge->on_reopen = [&] {
-        if (cancel_on_reopen.exchange(false)) {
-            runtime_ptr->stop();
+    auto cancel_on_reopen = std::make_shared<std::atomic_bool>(true);
+    auto start_on_close = std::make_shared<std::atomic_bool>(true);
+    auto callback_start_returned = std::make_shared<std::atomic_bool>(false);
+    auto weak = std::weak_ptr<InstanceRuntime>{runtime};
+    bridge->on_reopen = [cancel_on_reopen, weak] {
+        if (cancel_on_reopen->exchange(false)) {
+            if (auto current = weak.lock()) {
+                current->stop();
+            }
         }
     };
-    bridge->on_close = [&] {
-        if (start_on_close.exchange(false)) {
-            runtime_ptr->start();
-            callback_start_returned = true;
+    bridge->on_close = [start_on_close, callback_start_returned, weak] {
+        if (start_on_close->exchange(false)) {
+            if (auto current = weak.lock()) {
+                current->start();
+            }
+            callback_start_returned->store(true);
         }
     };
 
     std::thread starter;
-    const bool completed = run_bounded(starter, [&] { runtime->start(); });
+    const bool completed = run_bounded(starter, [runtime] { runtime->start(); });
     if (!completed) {
         starter.detach();
-        runtime.release();
         FAIL() << "start() deadlocked in a close callback during canceled start";
     }
     starter.join();
 
-    EXPECT_TRUE(callback_start_returned.load());
+    EXPECT_TRUE(callback_start_returned->load());
     EXPECT_FALSE(runtime->diagnostics().running);
     EXPECT_FALSE(runtime->diagnostics().stopping);
     EXPECT_FALSE(bridge->is_ready());
@@ -672,38 +684,40 @@ TEST(InstanceRuntime, StopFromCloseDuringCanceledStartFinalizesFlags) {
         test::make_snapshot(TimerPhase::not_running, -1, 2)
     );
     auto* bridge = fake.get();
-    InstanceRuntime* runtime_ptr{};
-    auto runtime = std::make_unique<InstanceRuntime>(0, split_scenario(), std::move(fake));
-    runtime_ptr = runtime.get();
+    auto runtime = std::make_shared<InstanceRuntime>(0, split_scenario(), std::move(fake));
     runtime->start();
     ASSERT_TRUE(test::wait_until([&]() { return runtime->state() == InstanceState::ready; }));
     runtime->stop();
 
-    std::atomic_bool cancel_on_reopen{true};
-    std::atomic_bool stop_on_close{true};
-    std::atomic_bool callback_stop_returned{};
-    bridge->on_reopen = [&] {
-        if (cancel_on_reopen.exchange(false)) {
-            runtime_ptr->stop();
+    auto cancel_on_reopen = std::make_shared<std::atomic_bool>(true);
+    auto stop_on_close = std::make_shared<std::atomic_bool>(true);
+    auto callback_stop_returned = std::make_shared<std::atomic_bool>(false);
+    auto weak = std::weak_ptr<InstanceRuntime>{runtime};
+    bridge->on_reopen = [cancel_on_reopen, weak] {
+        if (cancel_on_reopen->exchange(false)) {
+            if (auto current = weak.lock()) {
+                current->stop();
+            }
         }
     };
-    bridge->on_close = [&] {
-        if (stop_on_close.exchange(false)) {
-            runtime_ptr->stop();
-            callback_stop_returned = true;
+    bridge->on_close = [stop_on_close, callback_stop_returned, weak] {
+        if (stop_on_close->exchange(false)) {
+            if (auto current = weak.lock()) {
+                current->stop();
+            }
+            callback_stop_returned->store(true);
         }
     };
 
     std::thread starter;
-    const bool completed = run_bounded(starter, [&] { runtime->start(); });
+    const bool completed = run_bounded(starter, [runtime] { runtime->start(); });
     if (!completed) {
         starter.detach();
-        runtime.release();
         FAIL() << "start() deadlocked in a close callback that calls stop()";
     }
     starter.join();
 
-    EXPECT_TRUE(callback_stop_returned.load());
+    EXPECT_TRUE(callback_stop_returned->load());
     EXPECT_FALSE(runtime->diagnostics().running);
     EXPECT_FALSE(runtime->diagnostics().stopping);
 
@@ -723,33 +737,33 @@ TEST(InstanceRuntime, StartFromCloseDuringFailedStartDoesNotDeadlock) {
     InstanceRuntimeOptions options;
     options.thread_launcher = launcher.launcher();
 
-    InstanceRuntime* runtime_ptr{};
-    auto runtime = std::make_unique<InstanceRuntime>(0, split_scenario(), std::move(fake), options);
-    runtime_ptr = runtime.get();
+    auto runtime = std::make_shared<InstanceRuntime>(0, split_scenario(), std::move(fake), options);
     runtime->start();
     ASSERT_TRUE(test::wait_until([&]() { return runtime->state() == InstanceState::ready; }));
     runtime->stop();
 
-    std::atomic_bool start_on_close{true};
-    std::atomic_bool callback_start_returned{};
-    bridge->on_close = [&] {
-        if (start_on_close.exchange(false)) {
-            runtime_ptr->start();
-            callback_start_returned = true;
+    auto start_on_close = std::make_shared<std::atomic_bool>(true);
+    auto callback_start_returned = std::make_shared<std::atomic_bool>(false);
+    auto weak = std::weak_ptr<InstanceRuntime>{runtime};
+    bridge->on_close = [start_on_close, callback_start_returned, weak] {
+        if (start_on_close->exchange(false)) {
+            if (auto current = weak.lock()) {
+                current->start();
+            }
+            callback_start_returned->store(true);
         }
     };
 
     std::thread starter;
-    const bool completed = run_bounded(starter, [&] { runtime->start(); });
+    const bool completed = run_bounded(starter, [runtime] { runtime->start(); });
     if (!completed) {
         starter.detach();
-        runtime.release();
         FAIL() << "start() deadlocked in a close callback during failed start";
     }
     starter.join();
 
     EXPECT_TRUE(launcher.failed.load());
-    EXPECT_TRUE(callback_start_returned.load());
+    EXPECT_TRUE(callback_start_returned->load());
     EXPECT_EQ(runtime->state(), InstanceState::failed);
     EXPECT_FALSE(runtime->diagnostics().running);
     EXPECT_FALSE(runtime->diagnostics().stopping);
@@ -771,33 +785,33 @@ TEST(InstanceRuntime, StopFromCloseDuringFailedStartFinalizesFlags) {
     InstanceRuntimeOptions options;
     options.thread_launcher = launcher.launcher();
 
-    InstanceRuntime* runtime_ptr{};
-    auto runtime = std::make_unique<InstanceRuntime>(0, split_scenario(), std::move(fake), options);
-    runtime_ptr = runtime.get();
+    auto runtime = std::make_shared<InstanceRuntime>(0, split_scenario(), std::move(fake), options);
     runtime->start();
     ASSERT_TRUE(test::wait_until([&]() { return runtime->state() == InstanceState::ready; }));
     runtime->stop();
 
-    std::atomic_bool stop_on_close{true};
-    std::atomic_bool callback_stop_returned{};
-    bridge->on_close = [&] {
-        if (stop_on_close.exchange(false)) {
-            runtime_ptr->stop();
-            callback_stop_returned = true;
+    auto stop_on_close = std::make_shared<std::atomic_bool>(true);
+    auto callback_stop_returned = std::make_shared<std::atomic_bool>(false);
+    auto weak = std::weak_ptr<InstanceRuntime>{runtime};
+    bridge->on_close = [stop_on_close, callback_stop_returned, weak] {
+        if (stop_on_close->exchange(false)) {
+            if (auto current = weak.lock()) {
+                current->stop();
+            }
+            callback_stop_returned->store(true);
         }
     };
 
     std::thread starter;
-    const bool completed = run_bounded(starter, [&] { runtime->start(); });
+    const bool completed = run_bounded(starter, [runtime] { runtime->start(); });
     if (!completed) {
         starter.detach();
-        runtime.release();
         FAIL() << "start() deadlocked in a close callback that calls stop()";
     }
     starter.join();
 
     EXPECT_TRUE(launcher.failed.load());
-    EXPECT_TRUE(callback_stop_returned.load());
+    EXPECT_TRUE(callback_stop_returned->load());
     EXPECT_EQ(runtime->state(), InstanceState::failed);
     EXPECT_FALSE(runtime->diagnostics().running);
     EXPECT_FALSE(runtime->diagnostics().stopping);
@@ -813,18 +827,19 @@ TEST(InstanceRuntime, StopFromReopenCallbackDoesNotDeadlock) {
         test::make_snapshot(TimerPhase::not_running, -1, 2)
     );
     auto* bridge = fake.get();
-    std::atomic_bool stop_requested{};
-    InstanceRuntime* runtime_ptr{};
-    bridge->on_reopen = [&] {
-        if (!stop_requested.exchange(true)) {
-            runtime_ptr->stop();
+    auto stop_requested = std::make_shared<std::atomic_bool>(false);
+    auto runtime = std::make_shared<InstanceRuntime>(0, split_scenario(), std::move(fake));
+    auto weak = std::weak_ptr<InstanceRuntime>{runtime};
+    bridge->on_reopen = [stop_requested, weak] {
+        if (!stop_requested->exchange(true)) {
+            if (auto current = weak.lock()) {
+                current->stop();
+            }
         }
     };
 
-    // Allocate on the heap so a regression that blocks start() can be leaked
-    // instead of running the destructor against a wedged lifecycle mutex.
-    auto runtime = std::make_unique<InstanceRuntime>(0, split_scenario(), std::move(fake));
-    runtime_ptr = runtime.get();
+    // A timed-out worker is detached; it owns the shared runtime so the call
+    // and reopen callback cannot outlive their fixtures.
     runtime->start();
     ASSERT_TRUE(test::wait_until([&]() {
         return runtime->state() == InstanceState::ready;
@@ -832,21 +847,20 @@ TEST(InstanceRuntime, StopFromReopenCallbackDoesNotDeadlock) {
     runtime->stop();
     ASSERT_EQ(runtime->state(), InstanceState::stopped);
 
-    std::promise<void> returned;
-    auto done = returned.get_future();
-    std::thread starter{[&] {
+    auto returned = std::make_shared<std::promise<void>>();
+    auto done = returned->get_future();
+    std::thread starter{[runtime, returned] {
         runtime->start();
-        returned.set_value();
+        returned->set_value();
     }};
     const bool completed = done.wait_for(2s) == std::future_status::ready;
     if (!completed) {
         starter.detach();
-        runtime.release();
         FAIL() << "start() deadlocked in a reopen callback that calls stop()";
     }
     starter.join();
 
-    EXPECT_TRUE(stop_requested.load());
+    EXPECT_TRUE(stop_requested->load());
     EXPECT_EQ(bridge->reopen_count(), 1U);
     EXPECT_FALSE(bridge->is_ready());
     EXPECT_FALSE(runtime->diagnostics().running);
@@ -918,6 +932,28 @@ TEST(InstanceRuntime, StopWithoutWorkerClosesBridge) {
     ASSERT_TRUE(test::wait_until([&]() { return runtime.state() == InstanceState::ready; }));
     EXPECT_EQ(bridge->reopen_count(), 1U);
     EXPECT_TRUE(bridge->is_ready());
+
+    runtime.stop();
+    EXPECT_EQ(runtime.state(), InstanceState::stopped);
+}
+
+TEST(InstanceRuntime, FirstStartKeepsInitiallyConnectingBridge) {
+    auto fake = std::make_unique<test::FakeBridgeClient>(
+        test::make_snapshot(TimerPhase::not_running, -1, 2)
+    );
+    auto* bridge = fake.get();
+    bridge->set_ready(false);
+
+    InstanceRuntime runtime{0, split_scenario(), std::move(fake)};
+    runtime.start();
+
+    // start() must leave an in-progress asynchronous handshake alone; only a
+    // bridge closed by a previous lifecycle needs reopening.
+    EXPECT_EQ(bridge->reopen_count(), 0U);
+
+    bridge->set_ready(true);
+    ASSERT_TRUE(test::wait_until([&]() { return runtime.state() == InstanceState::ready; }));
+    EXPECT_EQ(bridge->reopen_count(), 0U);
 
     runtime.stop();
     EXPECT_EQ(runtime.state(), InstanceState::stopped);

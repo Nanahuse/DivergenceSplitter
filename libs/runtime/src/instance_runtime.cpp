@@ -166,10 +166,16 @@ void InstanceRuntime::start() {
     }
     try {
         // A stop before the first start closes the initially open bridge
-        // without setting has_run_. Reopen whenever a previous lifecycle left
-        // the bridge closed so the next start can become ready.
-        if (has_run_ || !client_->is_ready()) {
-            client_->reopen();
+        // without setting has_run_. Only reopen a bridge that a previous
+        // lifecycle actually closed; an initially connecting bridge must keep
+        // its asynchronous handshake instead of being torn down here.
+        bool needs_reopen = false;
+        {
+            std::scoped_lock lock{frame_mutex_};
+            needs_reopen = bridge_needs_reopen_;
+        }
+        if (has_run_ || needs_reopen) {
+            reopen_bridge();
         }
         has_run_ = true;
         bool canceled = false;
@@ -182,7 +188,7 @@ void InstanceRuntime::start() {
         if (canceled) {
             // reopen() returned an open bridge. Roll it back so a canceled
             // start cannot leave an orphaned connection and I/O thread alive.
-            client_->close();
+            close_bridge();
             // Finalize after close(): a bridge callback may have requested
             // stop() while cleanup was in progress, and those flags must not
             // survive into the next start().
@@ -200,7 +206,7 @@ void InstanceRuntime::start() {
     } catch (const std::exception& error) {
         // The bridge may already have been reopened before the worker launch
         // failed. Close it before propagating so a retry starts cleanly.
-        client_->close();
+        close_bridge();
         {
             std::scoped_lock lock{frame_mutex_};
             running_ = false;
@@ -211,7 +217,7 @@ void InstanceRuntime::start() {
         set_state(InstanceState::failed, error.what());
         throw;
     } catch (...) {
-        client_->close();
+        close_bridge();
         {
             std::scoped_lock lock{frame_mutex_};
             running_ = false;
@@ -281,7 +287,7 @@ void InstanceRuntime::stop() {
     }
     // An external stop can race a canceled start that never launched a worker.
     // Close the bridge here as well so it cannot survive without an owner.
-    client_->close();
+    close_bridge();
     {
         std::scoped_lock lock{frame_mutex_};
         running_ = false;
@@ -498,7 +504,7 @@ void InstanceRuntime::run() {
         std::scoped_lock lock{state_mutex_};
         run_.reset();
     }
-    client_->close();
+    close_bridge();
     const auto decide_restart = [this]() {
         std::scoped_lock lock{frame_mutex_};
         const bool restart = restart_requested_ && !stopping_ && !stop_requested_ &&
@@ -588,9 +594,23 @@ std::thread InstanceRuntime::launch_worker(std::function<void()> entry) {
     return std::thread(std::move(entry));
 }
 
+void InstanceRuntime::reopen_bridge() {
+    client_->reopen();
+    std::scoped_lock lock{frame_mutex_};
+    bridge_needs_reopen_ = false;
+}
+
+void InstanceRuntime::close_bridge() noexcept {
+    {
+        std::scoped_lock lock{frame_mutex_};
+        bridge_needs_reopen_ = true;
+    }
+    client_->close();
+}
+
 void InstanceRuntime::restart_run() {
     try {
-        client_->reopen();
+        reopen_bridge();
         set_state(InstanceState::connecting);
         run();
     } catch (const std::exception& error) {
