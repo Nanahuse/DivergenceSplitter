@@ -538,3 +538,48 @@ TEST(CapturePipeline, StartFromFatalErrorCallbackDoesNotBlockStop) {
     EXPECT_FALSE(pipeline.stats().running);
     EXPECT_GE(state->closed, 1);
 }
+
+TEST(CapturePipeline, StartFromFatalErrorCallbackRacesWithStopWithoutDeadlock) {
+    for (int attempt = 0; attempt < 100; ++attempt) {
+        auto state = std::make_shared<PipelineState>();
+        state->fatal = true;
+        std::atomic_bool callback_entered{};
+        std::atomic_bool callback_handled{};
+        std::atomic_bool go{};
+        std::atomic_bool start_returned{};
+        CapturePipeline* pipeline_ptr{};
+        CapturePipeline pipeline{std::make_unique<ControlledSource>(state), FrameNormalizer{},
+            [](auto) { ADD_FAILURE(); },
+            [&](auto) {
+                if (callback_handled.exchange(true)) {
+                    return;
+                }
+                callback_entered = true;
+                while (!go.load()) {
+                    std::this_thread::yield();
+                }
+                pipeline_ptr->start();
+                start_returned = true;
+            }};
+        pipeline_ptr = &pipeline;
+
+        pipeline.start();
+        const auto deadline = std::chrono::steady_clock::now() + 2s;
+        while (!callback_entered.load() && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::yield();
+        }
+        ASSERT_TRUE(callback_entered.load());
+
+        std::thread stopper{[&] {
+            while (!go.load()) {
+                std::this_thread::yield();
+            }
+            pipeline.stop();
+        }};
+        go = true;
+        stopper.join();
+
+        EXPECT_TRUE(start_returned.load());
+        EXPECT_FALSE(pipeline.stats().running);
+    }
+}

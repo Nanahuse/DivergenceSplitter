@@ -51,6 +51,7 @@ public:
 
 private:
     void run();
+    void restart_run();
     void run_connected();
     void set_state(InstanceState state, std::string error = {});
     void apply_update(const LiveSplitUpdate& update);
@@ -90,6 +91,7 @@ private:
     std::uint64_t stop_generation_{};
     bool frame_intake_open_{true};
     bool manual_reset_requested_{false};
+    bool restart_requested_{false};
     bool stopping_{false};
     bool stop_requested_{false};
     bool running_{false};
@@ -108,6 +110,7 @@ private:
     std::optional<UnknownControlGuard> unknown_guard_;
 
     std::thread thread_;
+    std::thread::id worker_thread_id_{};
     std::unique_ptr<LiveSplitBridgeAdapter> adapter_;
 };
 

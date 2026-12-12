@@ -75,6 +75,7 @@ private:
     double measured_fps_{};
 
     std::thread thread_;
+    std::thread::id worker_thread_id_{};
 };
 
 }  // namespace divergencesplitter

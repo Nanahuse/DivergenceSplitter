@@ -33,6 +33,15 @@ void CapturePipeline::start() {
     std::uint64_t observed_stop_generation{};
     {
         std::scoped_lock lock{mutex_};
+        if (worker_thread_id_ == std::this_thread::get_id()) {
+            if (!running_ && !stopping_ && !stop_requested_) {
+                // Callbacks run on the worker thread. Record the restart here
+                // instead of waiting for lifecycle_mutex_, which a concurrent
+                // start() or stop() may hold while it joins this thread.
+                restart_requested_ = true;
+            }
+            return;
+        }
         if (running_ || stopping_) {
             return;
         }
@@ -45,12 +54,6 @@ void CapturePipeline::start() {
         if (running_ || stopping_ || stop_generation_ != observed_stop_generation) {
             return;
         }
-        if (thread_.joinable() && thread_.get_id() == std::this_thread::get_id()) {
-            // The fatal error sink runs on the worker. Defer the restart until
-            // this thread has finished unwinding so it can never join itself.
-            restart_requested_ = true;
-            return;
-        }
         stop_requested_ = false;
         restart_requested_ = false;
         running_ = true;
@@ -59,26 +62,33 @@ void CapturePipeline::start() {
     if (previous.joinable()) {
         previous.join();
     }
-    thread_ = std::thread(&CapturePipeline::run, this);
+    {
+        std::scoped_lock lock{mutex_};
+        thread_ = std::thread(&CapturePipeline::run, this);
+        worker_thread_id_ = thread_.get_id();
+    }
 }
 
 void CapturePipeline::stop() {
     std::scoped_lock lifecycle{lifecycle_mutex_};
+    std::thread previous;
     {
         std::scoped_lock lock{mutex_};
         stopping_ = true;
         ++stop_generation_;
         stop_requested_ = true;
         restart_requested_ = false;
+        previous = std::move(thread_);
     }
     cv_.notify_all();
-    if (thread_.joinable()) {
-        thread_.join();
+    if (previous.joinable()) {
+        previous.join();
     }
     {
         std::scoped_lock lock{mutex_};
         stopping_ = false;
         running_ = false;
+        worker_thread_id_ = {};
     }
 }
 
@@ -220,8 +230,12 @@ void CapturePipeline::run() {
             running_ = true;
             finished = std::move(thread_);
             thread_ = std::thread(&CapturePipeline::run, this);
+            worker_thread_id_ = thread_.get_id();
         } else {
             restart_requested_ = false;
+            if (worker_thread_id_ == std::this_thread::get_id()) {
+                worker_thread_id_ = {};
+            }
         }
     }
     if (finished.joinable()) {

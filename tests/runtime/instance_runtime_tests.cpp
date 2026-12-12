@@ -473,6 +473,49 @@ TEST(InstanceRuntime, StartFromBridgeCallbackDuringStopDoesNotBlock) {
     EXPECT_EQ(runtime.state(), InstanceState::stopped);
 }
 
+TEST(InstanceRuntime, StartFromCloseDuringFatalExitRestartsAfterTerminalState) {
+    auto fake = std::make_unique<test::FakeBridgeClient>(
+        test::make_snapshot(TimerPhase::not_running, -1, 2)
+    );
+    auto* bridge = fake.get();
+    std::atomic_int synchronize_count{};
+    bridge->on_synchronize = [bridge, &synchronize_count] {
+        if (synchronize_count.fetch_add(1) == 0) {
+            throw BridgeError{BridgeErrorKind::protocol_error, "fatal bridge failure"};
+        }
+        return bridge->snapshot();
+    };
+
+    std::atomic_bool start_returned{};
+    std::atomic_bool failed_state_published_before_reopen{};
+    InstanceRuntime* runtime_ptr{};
+    bridge->on_close = [&] {
+        if (start_returned.load()) {
+            return;
+        }
+        runtime_ptr->start();
+        start_returned = true;
+    };
+    bridge->on_reopen = [&] {
+        failed_state_published_before_reopen =
+            runtime_ptr->state() == InstanceState::failed;
+    };
+
+    InstanceRuntime runtime{0, split_scenario(), std::move(fake)};
+    runtime_ptr = &runtime;
+    runtime.start();
+
+    ASSERT_TRUE(test::wait_until([&]() { return start_returned.load(); }));
+    ASSERT_TRUE(test::wait_until([&]() {
+        return runtime.state() == InstanceState::ready && bridge->reopen_count() == 1;
+    }));
+    EXPECT_TRUE(failed_state_published_before_reopen.load());
+    EXPECT_EQ(synchronize_count.load(), 2);
+
+    runtime.stop();
+    EXPECT_EQ(runtime.state(), InstanceState::stopped);
+}
+
 TEST(InstanceRuntime, RetriesRestartAfterTransientReopenFailure) {
     auto fake = std::make_unique<test::FakeBridgeClient>(
         test::make_snapshot(TimerPhase::not_running, -1, 2)

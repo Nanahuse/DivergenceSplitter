@@ -98,6 +98,15 @@ void InstanceRuntime::start() {
     std::uint64_t observed_stop_generation{};
     {
         std::scoped_lock lock{frame_mutex_};
+        if (worker_thread_id_ == std::this_thread::get_id()) {
+            if (!running_ && !stopping_ && !stop_requested_) {
+                // A bridge callback runs on the worker. Defer the restart until
+                // cleanup has published its terminal state; taking lifecycle_mutex_
+                // here can deadlock with a caller joining this thread.
+                restart_requested_ = true;
+            }
+            return;
+        }
         if (running_ || stopping_) {
             return;
         }
@@ -110,16 +119,14 @@ void InstanceRuntime::start() {
         if (running_ || stopping_ || stop_generation_ != observed_stop_generation) {
             return;
         }
+        running_ = true;
+        stop_requested_ = false;
+        frame_intake_open_ = true;
+        restart_requested_ = false;
         previous = std::move(thread_);
     }
     if (previous.joinable()) {
         previous.join();
-    }
-    {
-        std::scoped_lock lock{frame_mutex_};
-        running_ = true;
-        stop_requested_ = false;
-        frame_intake_open_ = true;
     }
     try {
         if (has_run_) {
@@ -127,7 +134,9 @@ void InstanceRuntime::start() {
         }
         has_run_ = true;
         set_state(InstanceState::connecting);
+        std::scoped_lock lock{frame_mutex_};
         thread_ = std::thread(&InstanceRuntime::run, this);
+        worker_thread_id_ = thread_.get_id();
     } catch (const std::exception& error) {
         {
             std::scoped_lock lock{frame_mutex_};
@@ -151,14 +160,17 @@ void InstanceRuntime::start() {
 
 void InstanceRuntime::stop() {
     std::scoped_lock lifecycle{lifecycle_mutex_};
+    std::thread previous;
     {
         std::scoped_lock lock{frame_mutex_};
         stopping_ = true;
         ++stop_generation_;
+        restart_requested_ = false;
+        previous = std::move(thread_);
     }
     request_stop();
-    if (thread_.joinable()) {
-        thread_.join();
+    if (previous.joinable()) {
+        previous.join();
     }
     {
         std::scoped_lock lock{frame_mutex_};
@@ -166,6 +178,7 @@ void InstanceRuntime::stop() {
         stopping_ = false;
         frame_intake_open_ = false;
         pending_frame_.reset();
+        worker_thread_id_ = {};
     }
 }
 
@@ -375,6 +388,75 @@ void InstanceRuntime::run() {
         set_state(InstanceState::failed, *fatal_error);
     } else {
         set_state(InstanceState::stopped);
+    }
+
+    std::thread finished;
+    std::string restart_launch_error;
+    {
+        std::scoped_lock lock{frame_mutex_};
+        if (restart_requested_ && !stopping_ && !stop_requested_ &&
+            thread_.joinable() && thread_.get_id() == std::this_thread::get_id()) {
+            restart_requested_ = false;
+            running_ = true;
+            stop_requested_ = false;
+            frame_intake_open_ = true;
+            finished = std::move(thread_);
+            try {
+                thread_ = std::thread(&InstanceRuntime::restart_run, this);
+                worker_thread_id_ = thread_.get_id();
+            } catch (const std::exception& error) {
+                running_ = false;
+                frame_intake_open_ = false;
+                pending_frame_.reset();
+                restart_launch_error = error.what();
+            } catch (...) {
+                running_ = false;
+                frame_intake_open_ = false;
+                pending_frame_.reset();
+                restart_launch_error = "failed to restart bridge";
+            }
+        } else {
+            restart_requested_ = false;
+            if (worker_thread_id_ == std::this_thread::get_id()) {
+                worker_thread_id_ = {};
+            }
+        }
+    }
+    if (finished.joinable()) {
+        finished.detach();
+    }
+    if (!restart_launch_error.empty()) {
+        set_state(InstanceState::failed, restart_launch_error);
+    }
+}
+
+void InstanceRuntime::restart_run() {
+    try {
+        client_->reopen();
+        set_state(InstanceState::connecting);
+        run();
+    } catch (const std::exception& error) {
+        {
+            std::scoped_lock lock{frame_mutex_};
+            running_ = false;
+            frame_intake_open_ = false;
+            pending_frame_.reset();
+            if (worker_thread_id_ == std::this_thread::get_id()) {
+                worker_thread_id_ = {};
+            }
+        }
+        set_state(InstanceState::failed, error.what());
+    } catch (...) {
+        {
+            std::scoped_lock lock{frame_mutex_};
+            running_ = false;
+            frame_intake_open_ = false;
+            pending_frame_.reset();
+            if (worker_thread_id_ == std::this_thread::get_id()) {
+                worker_thread_id_ = {};
+            }
+        }
+        set_state(InstanceState::failed, "failed to restart bridge");
     }
 }
 
