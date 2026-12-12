@@ -7,6 +7,7 @@
 #include <mutex>
 #include <new>
 #include <stdexcept>
+#include <system_error>
 #include <thread>
 #include <vector>
 
@@ -429,7 +430,6 @@ TEST(CapturePipeline, RestartLaunchFailureRestoresStateAndJoinsWorker) {
     std::mutex error_mutex;
     std::condition_variable error_changed;
     std::atomic_bool launch_failure_reported{};
-    std::atomic_bool start_requested{};
     std::atomic_bool frame_delivered{};
     std::promise<void> delivered;
     auto received = delivered.get_future();
@@ -440,12 +440,10 @@ TEST(CapturePipeline, RestartLaunchFailureRestoresStateAndJoinsWorker) {
                 delivered.set_value();
             }
         },
-        [&](std::string message) {
+        [&](const std::string& message) {
             if (message == "capture thread launch failure") {
                 launch_failure_reported = true;
-            }
-            error_changed.notify_all();
-            if (!start_requested.exchange(true)) {
+            } else {
                 {
                     std::scoped_lock lock{state->mutex};
                     state->fatal = false;
@@ -454,6 +452,7 @@ TEST(CapturePipeline, RestartLaunchFailureRestoresStateAndJoinsWorker) {
                 state->changed.notify_all();
                 pipeline_ptr->start();
             }
+            error_changed.notify_all();
         },
         nullptr,
         launcher};
@@ -477,6 +476,117 @@ TEST(CapturePipeline, RestartLaunchFailureRestoresStateAndJoinsWorker) {
     fail_on_call = 0;
     pipeline.start();
     ASSERT_EQ(received.wait_for(2s), std::future_status::ready);
+    pipeline.stop();
+}
+
+TEST(CapturePipeline, ExternalStartLaunchFailureRestoresStateForRetry) {
+    auto state = std::make_shared<PipelineState>();
+    state->fatal = true;
+    std::atomic_int launch_calls{};
+    std::atomic_int fail_on_call{2};
+    const std::system_error launch_failure{
+        std::make_error_code(std::errc::resource_unavailable_try_again),
+        "capture thread launch failure"};
+    const std::string launch_failure_message = launch_failure.what();
+    CapturePipeline::ThreadLauncher launcher =
+        [&](std::function<void()> entry) -> std::thread {
+            const int call = launch_calls.fetch_add(1) + 1;
+            if (call == fail_on_call.load()) {
+                throw launch_failure;
+            }
+            return std::thread(std::move(entry));
+        };
+
+    std::promise<std::string> reported;
+    auto error = reported.get_future();
+    std::promise<void> delivered;
+    auto received = delivered.get_future();
+    CapturePipeline pipeline{std::make_unique<ControlledSource>(state), FrameNormalizer{},
+        [&](auto) { delivered.set_value(); },
+        [&](auto message) { reported.set_value(message); }};
+
+    pipeline.start();
+    ASSERT_EQ(error.wait_for(2s), std::future_status::ready);
+    EXPECT_EQ(error.get(), "fatal receiver failure");
+    EXPECT_FALSE(pipeline.stats().running);
+
+    // The external restart cannot launch a worker; state must roll back so a
+    // caller can retry without an intervening stop().
+    EXPECT_THROW(pipeline.start(), std::system_error);
+    EXPECT_FALSE(pipeline.stats().running);
+    EXPECT_EQ(pipeline.stats().last_error, launch_failure_message);
+    EXPECT_EQ(launch_calls.load(), 2);
+
+    {
+        std::scoped_lock lock{state->mutex};
+        state->fatal = false;
+        state->resume = true;
+    }
+    state->changed.notify_all();
+
+    fail_on_call = 0;
+    pipeline.start();
+    ASSERT_EQ(received.wait_for(2s), std::future_status::ready);
+    EXPECT_EQ(launch_calls.load(), 3);
+    pipeline.stop();
+    EXPECT_GE(state->closed, 2);
+}
+
+TEST(CapturePipeline, StartFromLaunchFailureCallbackRestarts) {
+    auto state = std::make_shared<PipelineState>();
+    state->fatal = true;
+    std::atomic_int launch_calls{};
+    std::atomic_int fail_on_call{2};
+    const std::system_error launch_failure{
+        std::make_error_code(std::errc::resource_unavailable_try_again),
+        "capture thread launch failure"};
+    const std::string launch_failure_message = launch_failure.what();
+    CapturePipeline::ThreadLauncher launcher =
+        [&](std::function<void()> entry) -> std::thread {
+            const int call = launch_calls.fetch_add(1) + 1;
+            if (call == fail_on_call.load()) {
+                throw launch_failure;
+            }
+            return std::thread(std::move(entry));
+        };
+
+    std::promise<void> delivered;
+    auto received = delivered.get_future();
+    std::atomic_bool fatal_retry_requested{};
+    std::atomic_bool launch_retry_requested{};
+    std::atomic_bool start_returned{};
+    CapturePipeline* pipeline_ptr{};
+    CapturePipeline pipeline{std::make_unique<ControlledSource>(state), FrameNormalizer{},
+        [&](auto) { delivered.set_value(); },
+        [&](const std::string& message) {
+            if (message == "fatal receiver failure") {
+                {
+                    std::scoped_lock lock{state->mutex};
+                    state->fatal = false;
+                    state->resume = true;
+                }
+                state->changed.notify_all();
+                pipeline_ptr->start();
+                fatal_retry_requested = true;
+                return;
+            }
+            EXPECT_EQ(message, launch_failure_message);
+            if (!launch_retry_requested.exchange(true)) {
+                pipeline_ptr->start();
+                start_returned = true;
+            }
+        },
+        nullptr,
+        launcher};
+    pipeline_ptr = &pipeline;
+
+    pipeline.start();
+    ASSERT_EQ(received.wait_for(2s), std::future_status::ready);
+    EXPECT_TRUE(fatal_retry_requested.load());
+    EXPECT_TRUE(launch_retry_requested.load());
+    EXPECT_TRUE(start_returned.load());
+    EXPECT_EQ(launch_calls.load(), 3);
+    EXPECT_EQ(state->opened.load(), 2);
     pipeline.stop();
 }
 

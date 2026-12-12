@@ -64,10 +64,22 @@ void CapturePipeline::start() {
     if (previous.joinable()) {
         previous.join();
     }
-    {
+    try {
         std::scoped_lock lock{mutex_};
         thread_ = launch_worker([this] { run(); });
         worker_thread_id_ = thread_.get_id();
+    } catch (const std::exception& error) {
+        std::scoped_lock lock{mutex_};
+        running_ = false;
+        worker_thread_id_ = {};
+        last_error_ = error.what();
+        throw;
+    } catch (...) {
+        std::scoped_lock lock{mutex_};
+        running_ = false;
+        worker_thread_id_ = {};
+        last_error_ = "failed to start capture";
+        throw;
     }
 }
 
@@ -224,44 +236,59 @@ void CapturePipeline::run() {
     }
 
     std::thread replaced;
-    bool launched_restart = false;
-    std::string restart_launch_error;
-    {
-        std::scoped_lock lock{mutex_};
-        if (restart_requested_ && !stopping_ && !stop_requested_ &&
-            thread_.joinable() && thread_.get_id() == std::this_thread::get_id()) {
-            restart_requested_ = false;
-            running_ = true;
-            replaced = std::move(thread_);
-            try {
-                thread_ = launch_worker([this] { run(); });
-                worker_thread_id_ = thread_.get_id();
-                launched_restart = true;
-            } catch (const std::exception& error) {
-                // Restore this worker's handle so stop()/the destructor still
-                // joins it, and restore the stopped capture state.
-                thread_ = std::move(replaced);
-                running_ = false;
-                restart_launch_error = error.what();
-            } catch (...) {
-                thread_ = std::move(replaced);
-                running_ = false;
-                restart_launch_error = "failed to restart capture";
-            }
-        } else {
-            restart_requested_ = false;
-            if (worker_thread_id_ == std::this_thread::get_id()) {
-                worker_thread_id_ = {};
+    while (true) {
+        std::string restart_launch_error;
+        bool restart_attempted = false;
+        {
+            std::scoped_lock lock{mutex_};
+            if (restart_requested_ && !stopping_ && !stop_requested_ &&
+                thread_.joinable() && thread_.get_id() == std::this_thread::get_id()) {
+                restart_requested_ = false;
+                running_ = true;
+                replaced = std::move(thread_);
+                restart_attempted = true;
+            } else {
+                restart_requested_ = false;
+                if (worker_thread_id_ == std::this_thread::get_id()) {
+                    worker_thread_id_ = {};
+                }
             }
         }
-        if (!restart_launch_error.empty()) {
+        if (!restart_attempted) {
+            break;
+        }
+
+        bool launched_restart = false;
+        try {
+            std::scoped_lock lock{mutex_};
+            thread_ = launch_worker([this] { run(); });
+            worker_thread_id_ = thread_.get_id();
+            launched_restart = true;
+        } catch (const std::exception& error) {
+            // Restore this worker's handle so stop()/the destructor still
+            // joins it, and restore the stopped capture state.
+            std::scoped_lock lock{mutex_};
+            thread_ = std::move(replaced);
+            running_ = false;
+            restart_launch_error = error.what();
+            last_error_ = restart_launch_error;
+        } catch (...) {
+            std::scoped_lock lock{mutex_};
+            thread_ = std::move(replaced);
+            running_ = false;
+            restart_launch_error = "failed to restart capture";
             last_error_ = restart_launch_error;
         }
-    }
-    if (launched_restart && replaced.joinable()) {
-        replaced.detach();
-    }
-    if (!restart_launch_error.empty()) {
+
+        if (launched_restart) {
+            if (replaced.joinable()) {
+                replaced.detach();
+            }
+            break;
+        }
+
+        // The error sink runs on this worker. A start() from that callback sets
+        // restart_requested_, so publish first and loop to consume the retry.
         publish_error(restart_launch_error);
     }
 }
