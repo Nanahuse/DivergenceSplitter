@@ -1013,6 +1013,124 @@ TEST(HistoryPlot, CapacityLimitedWarmTraceFallsBackToLiveDrawing) {
     EXPECT_EQ(count_vertices_with_color(*recovered, trace_rgb), full_trace_vertices);
 }
 
+TEST(HistoryPlot, ShortBentTraceStaysOneStrokeNearSpanBoundaryAndOnReplay) {
+    PlotFixture fixture;
+    ImGui::GetIO().BackendFlags |= ImGuiBackendFlags_RendererHasVtxOffset;
+    const auto palette = theme::chart_colors(theme::Mode::dark);
+    const auto trace_ink = ImGui::ColorConvertFloat4ToU32(shared_series_color("bent", palette, true));
+    const auto trace_rgb = trace_ink & ~IM_COL32_A_MASK;
+    constexpr ImVec2 chart_size{300, 120};
+    constexpr double now = 60;
+    constexpr double seconds = 30;
+
+    const auto make_chart = [&](int trailing_points) {
+        SharedHistoryChart chart;
+        chart.seconds = seconds;
+        auto& line = chart.series.emplace_back();
+        line.path = "bent";
+        line.current = true;
+        line.last_observation = now;
+        auto& points = line.segments.emplace_back();
+        // Right-angle bend: horizontal, then vertical.
+        points.push_back({{50'000'000'000LL}, 0.2f});
+        points.push_back({{52'000'000'000LL}, 0.2f});
+        points.push_back({{52'000'000'000LL}, 0.8f});
+        for (int i = 0; i < trailing_points; ++i)
+            points.push_back({{52'000'000'000LL + (i + 1) * 400'000LL}, 0.8f});
+        return chart;
+    };
+
+    const auto begin = [&] {
+        fixture.begin();
+        auto* list = ImGui::GetWindowDrawList();
+        // Match the Direct3D 11 backend: textured antialiased lines.
+        list->Flags |= ImDrawListFlags_AntiAliasedLines | ImDrawListFlags_AntiAliasedLinesUseTex;
+        ImGui::SetCursorPos(ImVec2(0, 690));
+        return list;
+    };
+
+    const auto trace_vertices = [&](const ImDrawData& data) {
+        std::vector<ImDrawVert> result;
+        for (int i = 0; i < data.CmdListsCount; ++i)
+            for (const auto& vertex : data.CmdLists[i]->VtxBuffer)
+                if (((vertex.col ^ trace_rgb) & ~IM_COL32_A_MASK) == 0)
+                    result.push_back(vertex);
+        return result;
+    };
+
+    // Locate the chart geometry preceding the trace. Four textured-AA points
+    // produce the eight-vertex run that first_trace_vertex expects.
+    const auto calibration = make_chart(1);
+    begin();
+    const auto calibration_start = static_cast<std::size_t>(ImGui::GetWindowDrawList()->VtxBuffer.Size);
+    draw_shared_chart("shared", calibration, now, seconds, chart_size, palette, 1);
+    fixture.end();
+    const auto* calibration_data = ImGui::GetDrawData();
+    ASSERT_NE(calibration_data, nullptr);
+    const auto calibration_trace = first_trace_vertex(*calibration_data, trace_rgb);
+    ASSERT_NE(calibration_trace, std::numeric_limits<std::size_t>::max());
+    ASSERT_GE(calibration_trace, calibration_start);
+    const auto chart_prefix = calibration_trace - calibration_start;
+
+    const auto chart = make_chart(0);
+    // Leave nine slots in the current ImDrawIdx span. The complete three-point
+    // stroke needs six vertices, so it must not be split into two strokes.
+    constexpr std::size_t trace_current = 65'526;
+
+    const auto draw_at = [&](std::size_t requested_current, SharedPlotRenderCache* cache) -> const ImDrawData* {
+        auto* list = begin();
+        const auto before_chart = static_cast<std::size_t>(list->VtxBuffer.Size);
+        if (requested_current != 0) {
+            if (requested_current < chart_prefix + before_chart) {
+                ADD_FAILURE() << "chart prefix exceeds requested trace start";
+                return nullptr;
+            }
+            add_seed_vertices(*list, requested_current - chart_prefix - before_chart);
+            EXPECT_EQ(static_cast<std::size_t>(list->VtxBuffer.Size) + chart_prefix, requested_current);
+            EXPECT_LT(static_cast<unsigned>(list->_VtxCurrentIdx), 65'536u);
+        }
+        draw_shared_chart("shared", chart, now, seconds, chart_size, palette, 1, cache);
+        fixture.end();
+        const auto* data = ImGui::GetDrawData();
+        if (!data) ADD_FAILURE() << "missing draw data";
+        return data;
+    };
+
+    const auto expect_same_geometry = [](const std::vector<ImDrawVert>& expected,
+                                          const std::vector<ImDrawVert>& actual) {
+        ASSERT_EQ(actual.size(), expected.size());
+        for (std::size_t i = 0; i < expected.size(); ++i) {
+            EXPECT_FLOAT_EQ(actual[i].pos.x, expected[i].pos.x);
+            EXPECT_FLOAT_EQ(actual[i].pos.y, expected[i].pos.y);
+            EXPECT_FLOAT_EQ(actual[i].uv.x, expected[i].uv.x);
+            EXPECT_FLOAT_EQ(actual[i].uv.y, expected[i].uv.y);
+            EXPECT_EQ(actual[i].col, expected[i].col);
+        }
+    };
+
+    const auto* ordinary_data = draw_at(0, nullptr);
+    ASSERT_NE(ordinary_data, nullptr);
+    const auto ordinary = trace_vertices(*ordinary_data);
+    ASSERT_EQ(ordinary.size(), std::size_t{6});
+
+    const auto* boundary_data = draw_at(trace_current, nullptr);
+    ASSERT_NE(boundary_data, nullptr);
+    expect_same_geometry(ordinary, trace_vertices(*boundary_data));
+    for (int i = 0; i < boundary_data->CmdListsCount; ++i)
+        EXPECT_LT(static_cast<unsigned>(boundary_data->CmdLists[i]->_VtxCurrentIdx), 65'536u);
+
+    // Warm the cache with the trace at the boundary, then replay it at ordinary
+    // capacity. The old code captured two butt-ended strokes and replayed them.
+    SharedPlotRenderCache cache;
+    const auto* warm_data = draw_at(trace_current, &cache);
+    ASSERT_NE(warm_data, nullptr);
+    expect_same_geometry(ordinary, trace_vertices(*warm_data));
+
+    const auto* replay_data = draw_at(0, &cache);
+    ASSERT_NE(replay_data, nullptr);
+    expect_same_geometry(ordinary, trace_vertices(*replay_data));
+}
+
 TEST(HistoryPlot, NoOffsetHighDpiRoundedBorderFitsSixteenBitIndexLimit) {
     PlotFixture fixture;
     ImGui::GetIO().BackendFlags &= ~ImGuiBackendFlags_RendererHasVtxOffset;

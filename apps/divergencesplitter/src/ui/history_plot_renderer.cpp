@@ -273,28 +273,74 @@ bool append_trace_mesh(ImDrawList& draw, const SharedTraceMesh& mesh, float x, f
     return true;
 }
 
+// AddPolyline allocates its entire mesh through one PrimReserve call, so a
+// submission may not reference more vertices than fit in one ImDrawIdx span.
+// Mirror ImGui's vertex accounting to avoid splitting strokes that do fit.
+struct PolylineBudget {
+    std::uint64_t vertices_per_point;
+    // Non-antialiased lines emit four vertices per segment, so a two-point
+    // stroke has four vertices rather than eight.
+    std::uint64_t omitted_vertices;
+};
+
+PolylineBudget polyline_budget(const ImDrawList& draw, float thickness) {
+    if ((draw.Flags & ImDrawListFlags_AntiAliasedLines) == 0) return {4, 4};
+    const auto effective = std::max(thickness, 1.0f);
+    const auto integer_thickness = static_cast<int>(effective);
+    const auto fractional_thickness = effective - static_cast<float>(integer_thickness);
+    const bool textured = (draw.Flags & ImDrawListFlags_AntiAliasedLinesUseTex) != 0 &&
+        integer_thickness < IM_DRAWLIST_TEX_LINES_WIDTH_MAX &&
+        fractional_thickness <= 0.00001f && draw._FringeScale == 1.0f;
+    if (textured) return {2, 0};
+    return {thickness > draw._FringeScale ? std::uint64_t{4} : std::uint64_t{3}, 0};
+}
+
+std::uint64_t polyline_vertex_count(const PolylineBudget& budget, std::uint64_t points) {
+    return budget.vertices_per_point * points - budget.omitted_vertices;
+}
+
+std::uint64_t polyline_point_limit(const PolylineBudget& budget, std::uint64_t vertices) {
+    if (vertices < budget.vertices_per_point) return 0;
+    return (vertices + budget.omitted_vertices) / budget.vertices_per_point;
+}
+
 bool add_trace_polyline(ImDrawList& draw, const std::vector<ImVec2>& points, ImU32 color, float stroke) {
     if (points.size() < 2) return true;
-    // AddPolyline reserves its complete mesh in one call. Keep every submission
-    // strictly below one ImDrawIdx span, using the worst-case four vertices per point.
-    constexpr auto maximum_vertices_per_point = std::uint64_t{4};
-    constexpr auto maximum_points = (vertex_index_capacity - 1) / maximum_vertices_per_point;
     const auto split_allowed = supports_vertex_offset(draw);
+    const auto budget = polyline_budget(draw, stroke);
+    // ImGui requires _VtxCurrentIdx to stay below 65,536 at Render(), so the
+    // active span must exclude the final slot.
+    const auto span_vertices = vertex_index_capacity - 1;
+    const auto span_points = polyline_point_limit(budget, span_vertices);
+    if (span_points < 2) return false;
+
+    // A stroke that fits in one span must stay one AddPolyline call: splitting
+    // at a bend replaces its joined corner with two butt ends. When VtxOffset
+    // is available PrimReserve can rebase the whole stroke near the boundary.
+    if (points.size() <= span_points) {
+        if (split_allowed) {
+            draw.AddPolyline(points.data(), static_cast<int>(points.size()), color,
+                ImDrawFlags_None, stroke);
+            return true;
+        }
+        const auto current = std::min(static_cast<std::uint64_t>(draw._VtxCurrentIdx), span_vertices);
+        if (polyline_vertex_count(budget, points.size()) <= span_vertices - current) {
+            draw.AddPolyline(points.data(), static_cast<int>(points.size()), color,
+                ImDrawFlags_None, stroke);
+            return true;
+        }
+    }
 
     for (auto begin = std::size_t{}; begin + 1 < points.size();) {
-        const auto current = std::min(static_cast<std::uint64_t>(draw._VtxCurrentIdx),
-            vertex_index_capacity - 1);
-        // ImGui requires _VtxCurrentIdx to stay below 65,536 at Render(), so
-        // the active span must exclude the final slot.
-        const auto remaining = vertex_index_capacity - 1 - current;
-        auto active_capacity = remaining / maximum_vertices_per_point;
-        if (active_capacity < 2) {
-            // ImGui rebases a small batch when VtxOffset is available. Without
-            // it, there is no valid way to continue this trace in a 16-bit list.
-            if (!split_allowed) return false;
-            active_capacity = 2;
+        std::uint64_t active_capacity = span_points;
+        if (!split_allowed) {
+            const auto current = std::min(static_cast<std::uint64_t>(draw._VtxCurrentIdx), span_vertices);
+            active_capacity = polyline_point_limit(budget, span_vertices - current);
+            // Without offsets there is no valid way to continue this trace in
+            // a 16-bit list once the current span is exhausted.
+            if (active_capacity < 2) return false;
         }
-        const auto batch_limit = static_cast<std::size_t>(std::min(maximum_points, active_capacity));
+        const auto batch_limit = static_cast<std::size_t>(std::min(span_points, active_capacity));
         const auto end = std::min(points.size(), begin + batch_limit);
         draw.AddPolyline(points.data() + begin, static_cast<int>(end - begin), color,
             ImDrawFlags_None, stroke);
