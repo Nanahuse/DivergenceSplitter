@@ -1,11 +1,13 @@
 #include "history_plot_renderer.hpp"
 
+#include <imgui_internal.h>
 #include <implot.h>
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <limits>
 
 namespace divergencesplitter::ui {
 namespace {
@@ -95,6 +97,7 @@ struct SharedTraceMesh {
     ImVector<ImDrawVert> vertices;
     ImVector<ImDrawIdx> indices;
     ImVector<ImDrawCmd> commands;
+    ImVector<int> command_vertex_counts;
     const SharedHistoryChart* chart{};
     const ImDrawListSharedData* shared{};
     bool valid{};
@@ -118,46 +121,134 @@ struct SharedPlotRenderCache::State {
 };
 
 namespace {
-void capture_trace_mesh(SharedTraceMesh& mesh, const ImDrawList& draw,
+constexpr auto vertex_index_capacity =
+    static_cast<std::uint64_t>(std::numeric_limits<ImDrawIdx>::max()) + 1;
+
+bool supports_vertex_offset(const ImDrawList& draw) {
+    return sizeof(ImDrawIdx) != 2 || (draw.Flags & ImDrawListFlags_AllowVtxOffset) != 0;
+}
+
+bool can_submit_vertices(const ImDrawList& draw, std::uint64_t count) {
+    if (supports_vertex_offset(draw)) return true;
+    const auto current = static_cast<std::uint64_t>(draw._VtxCurrentIdx);
+    // Render() asserts on _VtxCurrentIdx itself, so the final slot is never usable.
+    return current < vertex_index_capacity && count <= vertex_index_capacity - 1 - current;
+}
+
+bool range_within(std::uint64_t offset, std::uint64_t count, int size) {
+    if (size < 0) return false;
+    const auto extent = static_cast<std::uint64_t>(size);
+    return offset <= extent && count <= extent - offset;
+}
+
+bool capture_trace_mesh(SharedTraceMesh& mesh, const ImDrawList& draw,
     int first_vertex, int first_index, int first_command) {
+    mesh.vertices.resize(0);
+    mesh.indices.resize(0);
+    mesh.commands.resize(0);
+    mesh.command_vertex_counts.resize(0);
+    mesh.valid = false;
+    if (first_vertex < 0 || first_index < 0 || first_command < 0 ||
+        first_vertex > draw.VtxBuffer.Size || first_index > draw.IdxBuffer.Size ||
+        first_command > draw.CmdBuffer.Size)
+        return false;
+
     const auto vertices = draw.VtxBuffer.Size - first_vertex;
     const auto indices = draw.IdxBuffer.Size - first_index;
     mesh.vertices.resize(vertices);
     mesh.indices.resize(indices);
-    mesh.commands.resize(0);
-    if (indices == 0) return;
+    if (indices == 0) return false;
 
-    std::memcpy(mesh.vertices.Data, draw.VtxBuffer.Data + first_vertex, vertices * sizeof(ImDrawVert));
+    if (vertices > 0)
+        std::memcpy(mesh.vertices.Data, draw.VtxBuffer.Data + first_vertex, vertices * sizeof(ImDrawVert));
     std::memcpy(mesh.indices.Data, draw.IdxBuffer.Data + first_index, indices * sizeof(ImDrawIdx));
     for (int i = first_command; i < draw.CmdBuffer.Size; ++i) {
         const auto& source = draw.CmdBuffer[i];
-        const auto start = std::max<unsigned int>(first_index, source.IdxOffset);
-        const auto end = source.IdxOffset + source.ElemCount;
+        if (!range_within(source.IdxOffset, source.ElemCount, draw.IdxBuffer.Size) ||
+            source.VtxOffset > static_cast<unsigned int>(draw.VtxBuffer.Size) ||
+            source.UserCallback != nullptr)
+            return false;
+
+        const auto start = std::max<std::uint64_t>(first_index, source.IdxOffset);
+        const auto end = static_cast<std::uint64_t>(source.IdxOffset) + source.ElemCount;
         if (start >= end) continue;
+
+        auto minimum = std::numeric_limits<std::uint64_t>::max();
+        auto maximum = std::uint64_t{};
+        for (auto j = start; j < end; ++j) {
+            const auto index = static_cast<int>(j - first_index);
+            const auto vertex = static_cast<std::uint64_t>(source.VtxOffset) + mesh.indices[index];
+            if (vertex < static_cast<std::uint64_t>(first_vertex) ||
+                vertex >= static_cast<std::uint64_t>(draw.VtxBuffer.Size))
+                return false;
+            minimum = std::min(minimum, vertex);
+            maximum = std::max(maximum, vertex);
+        }
+
+        const auto vertex_count = maximum - minimum + 1;
+        if (vertex_count > static_cast<std::uint64_t>(std::numeric_limits<int>::max()) ||
+            vertex_count >= static_cast<std::uint64_t>(std::numeric_limits<ImDrawIdx>::max()) + 1)
+            return false;
+
         ImDrawCmd command;
-        command.IdxOffset = start - first_index;
-        command.ElemCount = end - start;
-        if (source.VtxOffset >= static_cast<unsigned int>(first_vertex)) {
-            command.VtxOffset = source.VtxOffset - first_vertex;
-        } else {
-            // The first batch can share an existing window draw command.
-            const auto prefix = first_vertex - source.VtxOffset;
-            for (unsigned int j = command.IdxOffset; j < command.IdxOffset + command.ElemCount; ++j)
-                mesh.indices[j] = static_cast<ImDrawIdx>(mesh.indices[j] - prefix);
+        command.IdxOffset = static_cast<unsigned int>(start - first_index);
+        command.ElemCount = static_cast<unsigned int>(end - start);
+        command.VtxOffset = static_cast<unsigned int>(minimum - first_vertex);
+        for (auto j = start; j < end; ++j) {
+            const auto source_index = static_cast<int>(j - first_index);
+            const auto vertex = static_cast<std::uint64_t>(source.VtxOffset) + mesh.indices[source_index];
+            mesh.indices[source_index] = static_cast<ImDrawIdx>(vertex - minimum);
         }
         mesh.commands.push_back(command);
+        mesh.command_vertex_counts.push_back(static_cast<int>(vertex_count));
     }
+    if (mesh.commands.Size == 0) return false;
+    return true;
 }
 
-void append_trace_mesh(ImDrawList& draw, const SharedTraceMesh& mesh, float x, float y) {
+bool append_trace_mesh(ImDrawList& draw, const SharedTraceMesh& mesh, float x, float y) {
     // The source commands share a texture and clip rect. Each splits the mesh
     // at an ImDrawIdx boundary, so PrimReserve can rebase it in the live list.
+    if (mesh.commands.Size != mesh.command_vertex_counts.Size) return false;
+    const auto index_limit = static_cast<std::uint64_t>(std::numeric_limits<ImDrawIdx>::max());
+    const auto split_allowed = sizeof(ImDrawIdx) != 2 || (draw.Flags & ImDrawListFlags_AllowVtxOffset) != 0;
+    auto base = static_cast<std::uint64_t>(draw._VtxCurrentIdx);
+    auto vertex_total = static_cast<std::uint64_t>(draw.VtxBuffer.Size);
+    auto index_total = static_cast<std::uint64_t>(draw.IdxBuffer.Size);
+
     for (int i = 0; i < mesh.commands.Size; ++i) {
         const auto& command = mesh.commands[i];
         if (command.ElemCount == 0) continue;
-        const auto end = i + 1 < mesh.commands.Size ? mesh.commands[i + 1].VtxOffset : mesh.vertices.Size;
-        const auto count = static_cast<int>(end - command.VtxOffset);
-        draw.PrimReserve(command.ElemCount, count);
+        const auto count = mesh.command_vertex_counts[i];
+        if (count <= 0 || command.ElemCount > static_cast<unsigned int>(std::numeric_limits<int>::max()) ||
+            command.VtxOffset > static_cast<unsigned int>(mesh.vertices.Size) ||
+            !range_within(command.VtxOffset, count, mesh.vertices.Size) ||
+            !range_within(command.IdxOffset, command.ElemCount, mesh.indices.Size))
+            return false;
+
+        const auto indices = mesh.indices.Data + command.IdxOffset;
+        for (unsigned int j = 0; j < command.ElemCount; ++j)
+            if (static_cast<std::uint64_t>(indices[j]) >= static_cast<std::uint64_t>(count)) return false;
+
+        if (static_cast<std::uint64_t>(count) >= index_limit + 1) return false;
+        // Without vertex offsets the draw list must end below the 16-bit index
+        // limit, so equality has to be rejected rather than accepted.
+        if (!split_allowed && base + static_cast<std::uint64_t>(count) >= index_limit + 1) return false;
+        if (split_allowed && base + static_cast<std::uint64_t>(count) >= index_limit + 1) base = 0;
+        if (base + static_cast<std::uint64_t>(count - 1) > index_limit) return false;
+        base += static_cast<std::uint64_t>(count);
+        vertex_total += static_cast<std::uint64_t>(count);
+        index_total += command.ElemCount;
+        if (vertex_total > static_cast<std::uint64_t>(std::numeric_limits<int>::max()) ||
+            index_total > static_cast<std::uint64_t>(std::numeric_limits<int>::max()))
+            return false;
+    }
+
+    for (int i = 0; i < mesh.commands.Size; ++i) {
+        const auto& command = mesh.commands[i];
+        if (command.ElemCount == 0) continue;
+        const auto count = mesh.command_vertex_counts[i];
+        draw.PrimReserve(static_cast<int>(command.ElemCount), count);
         const auto* source = mesh.vertices.Data + command.VtxOffset;
         for (int j = 0; j < count; ++j) {
             auto vertex = source[j];
@@ -170,13 +261,199 @@ void append_trace_mesh(ImDrawList& draw, const SharedTraceMesh& mesh, float x, f
         if (base == 0) {
             std::memcpy(draw._IdxWritePtr, indices, command.ElemCount * sizeof(ImDrawIdx));
         } else {
-            for (unsigned int j = 0; j < command.ElemCount; ++j)
-                draw._IdxWritePtr[j] = static_cast<ImDrawIdx>(base + indices[j]);
+            for (unsigned int j = 0; j < command.ElemCount; ++j) {
+                const auto index = static_cast<std::uint64_t>(base) + indices[j];
+                draw._IdxWritePtr[j] = static_cast<ImDrawIdx>(index);
+            }
         }
         draw._VtxWritePtr += count;
         draw._VtxCurrentIdx += count;
         draw._IdxWritePtr += command.ElemCount;
     }
+    return true;
+}
+
+// AddPolyline allocates its entire mesh through one PrimReserve call, so a
+// submission may not reference more vertices than fit in one ImDrawIdx span.
+// Mirror ImGui's vertex accounting to avoid splitting strokes that do fit.
+struct PolylineBudget {
+    std::uint64_t vertices_per_point;
+    // Non-antialiased lines emit four vertices per segment, so a two-point
+    // stroke has four vertices rather than eight.
+    std::uint64_t omitted_vertices;
+};
+
+PolylineBudget polyline_budget(const ImDrawList& draw, float thickness) {
+    if ((draw.Flags & ImDrawListFlags_AntiAliasedLines) == 0) return {4, 4};
+    const auto effective = std::max(thickness, 1.0f);
+    const auto integer_thickness = static_cast<int>(effective);
+    const auto fractional_thickness = effective - static_cast<float>(integer_thickness);
+    const bool textured = (draw.Flags & ImDrawListFlags_AntiAliasedLinesUseTex) != 0 &&
+        integer_thickness < IM_DRAWLIST_TEX_LINES_WIDTH_MAX &&
+        fractional_thickness <= 0.00001f && draw._FringeScale == 1.0f;
+    if (textured) return {2, 0};
+    return {thickness > draw._FringeScale ? std::uint64_t{4} : std::uint64_t{3}, 0};
+}
+
+std::uint64_t polyline_vertex_count(const PolylineBudget& budget, std::uint64_t points) {
+    return budget.vertices_per_point * points - budget.omitted_vertices;
+}
+
+std::uint64_t polyline_point_limit(const PolylineBudget& budget, std::uint64_t vertices) {
+    if (vertices < budget.vertices_per_point) return 0;
+    return (vertices + budget.omitted_vertices) / budget.vertices_per_point;
+}
+
+bool add_trace_polyline(ImDrawList& draw, const std::vector<ImVec2>& points, ImU32 color, float stroke) {
+    if (points.size() < 2) return true;
+    const auto split_allowed = supports_vertex_offset(draw);
+    const auto budget = polyline_budget(draw, stroke);
+    // ImGui requires _VtxCurrentIdx to stay below 65,536 at Render(), so the
+    // active span must exclude the final slot.
+    const auto span_vertices = vertex_index_capacity - 1;
+    const auto span_points = polyline_point_limit(budget, span_vertices);
+    if (span_points < 2) return false;
+
+    // A stroke that fits in one span must stay one AddPolyline call: splitting
+    // at a bend replaces its joined corner with two butt ends. When VtxOffset
+    // is available PrimReserve can rebase the whole stroke near the boundary.
+    if (points.size() <= span_points) {
+        if (split_allowed) {
+            draw.AddPolyline(points.data(), static_cast<int>(points.size()), color,
+                ImDrawFlags_None, stroke);
+            return true;
+        }
+        const auto current = std::min(static_cast<std::uint64_t>(draw._VtxCurrentIdx), span_vertices);
+        if (polyline_vertex_count(budget, points.size()) <= span_vertices - current) {
+            draw.AddPolyline(points.data(), static_cast<int>(points.size()), color,
+                ImDrawFlags_None, stroke);
+            return true;
+        }
+    }
+
+    for (auto begin = std::size_t{}; begin + 1 < points.size();) {
+        std::uint64_t active_capacity = span_points;
+        if (!split_allowed) {
+            const auto current = std::min(static_cast<std::uint64_t>(draw._VtxCurrentIdx), span_vertices);
+            active_capacity = polyline_point_limit(budget, span_vertices - current);
+            // Without offsets there is no valid way to continue this trace in
+            // a 16-bit list once the current span is exhausted.
+            if (active_capacity < 2) return false;
+        }
+        const auto batch_limit = static_cast<std::size_t>(std::min(span_points, active_capacity));
+        const auto end = std::min(points.size(), begin + batch_limit);
+        draw.AddPolyline(points.data() + begin, static_cast<int>(end - begin), color,
+            ImDrawFlags_None, stroke);
+        if (end == points.size()) break;
+        // Repeat the boundary point so adjacent submissions stay connected.
+        begin = end - 1;
+    }
+    return true;
+}
+
+constexpr int trace_point_segments = 6;
+constexpr auto trace_point_vertex_count = static_cast<std::uint64_t>(trace_point_segments * 2);
+// A two-point antialiased stroke uses up to four vertices per point.
+constexpr auto line_vertex_count = std::uint64_t{8};
+
+// ImGui's rounded rectangles are tessellated adaptively through PathArcToFast,
+// so a fixed vertex budget can undercount at high DPI. Mirror that sampling to
+// reserve exactly what AddRect/AddRectFilled will emit.
+std::uint64_t rounded_rect_path_points(ImDrawList& draw, ImVec2 from, ImVec2 to, float rounding) {
+    if (rounding < 0.5f) return 4;
+    // PathRect first clamps the radius to half of the shorter side.
+    const auto limit = std::min(std::fabs(to.x - from.x), std::fabs(to.y - from.y)) * 0.5f - 1.0f;
+    rounding = std::min(rounding, limit);
+    if (rounding < 0.5f) return 4;
+    const auto segments = draw._CalcCircleAutoSegmentCount(rounding);
+    const auto step = std::clamp(IM_DRAWLIST_ARCFAST_SAMPLE_MAX / segments, 1,
+        IM_DRAWLIST_ARCFAST_TABLE_SIZE / 4);
+    const auto range = IM_DRAWLIST_ARCFAST_SAMPLE_MAX / 4;
+    const auto samples = range / step + 1 + (range % step == 0 ? 0 : 1);
+    return 4 * static_cast<std::uint64_t>(samples);
+}
+
+bool add_chart_rect_filled(ImDrawList& draw, ImVec2 from, ImVec2 to, ImU32 color, float rounding) {
+    std::uint64_t vertices = 4;
+    if (rounding >= 0.5f) {
+        const auto points = rounded_rect_path_points(draw, from, to, rounding);
+        vertices = (draw.Flags & ImDrawListFlags_AntiAliasedFill) != 0 ? points * 2 : points;
+    }
+    if (!can_submit_vertices(draw, vertices)) return false;
+    draw.AddRectFilled(from, to, color, rounding);
+    return true;
+}
+
+bool add_chart_rect(ImDrawList& draw, ImVec2 from, ImVec2 to, ImU32 color, float rounding) {
+    const bool antialiased = (draw.Flags & ImDrawListFlags_AntiAliasedLines) != 0;
+    const ImVec2 inner_from{from.x + 0.5f, from.y + 0.5f};
+    const ImVec2 inner_to = antialiased ? ImVec2{to.x - 0.5f, to.y - 0.5f}
+                                        : ImVec2{to.x - 0.49f, to.y - 0.49f};
+    const auto points = rounded_rect_path_points(draw, inner_from, inner_to, rounding);
+    // AddRect uses a one-pixel stroke: three vertices per point when the AA
+    // fringe is texture-free, four when it is thick or non-antialiased.
+    const auto vertices = points * ((antialiased && 1.0f <= draw._FringeScale) ? 3 : 4);
+    if (!can_submit_vertices(draw, vertices)) return false;
+    draw.AddRect(from, to, color, rounding);
+    return true;
+}
+
+bool add_chart_circle(ImDrawList& draw, ImVec2 position, float radius, ImU32 color) {
+    if (!can_submit_vertices(draw, trace_point_vertex_count)) return false;
+    draw.AddCircleFilled(position, radius, color, trace_point_segments);
+    return true;
+}
+
+bool add_trace_point(ImDrawList& draw, ImVec2 position, ImU32 color, float scale) {
+    return add_chart_circle(draw, position, 1.8f * scale, color);
+}
+
+bool add_chart_line(ImDrawList& draw, ImVec2 from, ImVec2 to, ImU32 color, float thickness = 1.0f) {
+    if (!can_submit_vertices(draw, line_vertex_count)) return false;
+    draw.AddLine(from, to, color, thickness);
+    return true;
+}
+
+bool add_chart_text(ImDrawList& draw, ImVec2 position, ImU32 color, const char* text) {
+    const auto vertices = static_cast<std::uint64_t>(std::strlen(text)) * 4;
+    if (!can_submit_vertices(draw, vertices)) return false;
+    draw.AddText(position, color, text);
+    return true;
+}
+
+void draw_live_traces(ImDrawList& draw, const SharedHistoryChart& chart, double now,
+    double seconds, double pixels_per_second, float right, float bottom, float height,
+    const theme::ChartColors& palette, float scale, SharedTraceMesh& mesh) {
+    const int first_vertex = draw.VtxBuffer.Size;
+    const int first_index = draw.IdxBuffer.Size;
+    const int first_command = draw.CmdBuffer.Size - 1;
+
+    std::vector<ImVec2> points;
+    bool complete = true;
+    for (const auto& line : chart.series) {
+        const auto ink = ImGui::GetColorU32(shared_series_color(line.path, palette, line.current));
+        if (line.last_observation < now - seconds || line.segments.empty()) continue;
+        // Whole-pixel strokes use ImGui's baked antialiasing texture.
+        const auto stroke = std::max(1.0f, std::round((line.current ? 1.6f : 1.0f) * scale));
+        for (const auto& segment : line.segments) {
+            if (segment.back().time.nanoseconds / 1e9 < now - seconds) continue;
+            points.clear();
+            for (const auto point : segment) {
+                const ImVec2 pixel{right + static_cast<float>((point.time.nanoseconds / 1e9 - now) * pixels_per_second),
+                    bottom - point.value * height / progress_limit};
+                // Collapse horizontal edges only in the drawing mesh.
+                if (points.size() >= 2 && pixel.y == points.back().y && pixel.y == points[points.size() - 2].y &&
+                    pixel.x >= points.back().x && points.back().x >= points[points.size() - 2].x)
+                    points.back() = pixel;
+                else
+                    points.push_back(pixel);
+            }
+            if (points.size() == 1) complete &= add_trace_point(draw, points.front(), ink, scale);
+            else complete &= add_trace_polyline(draw, points, ink, stroke);
+        }
+    }
+    const auto captured = capture_trace_mesh(mesh, draw, first_vertex, first_index, first_command);
+    mesh.valid = complete && captured;
 }
 
 void draw_shared_traces(ImDrawList& draw, const SharedHistoryChart& chart, double now,
@@ -212,40 +489,24 @@ void draw_shared_traces(ImDrawList& draw, const SharedHistoryChart& chart, doubl
         mesh.flags = draw.Flags;
         mesh.texture = texture;
         mesh.fringe = draw._FringeScale;
-        const int first_vertex = draw.VtxBuffer.Size;
-        const int first_index = draw.IdxBuffer.Size;
-        const int first_command = draw.CmdBuffer.Size - 1;
-
-        std::vector<ImVec2> points;
-        for (const auto& line : chart.series) {
-            const auto ink = ImGui::GetColorU32(shared_series_color(line.path, palette, line.current));
-            if (line.last_observation < now - seconds || line.segments.empty()) continue;
-            // Whole-pixel strokes use ImGui's baked antialiasing texture.
-            const auto stroke = std::max(1.0f, std::round((line.current ? 1.6f : 1.0f) * scale));
-            for (const auto& segment : line.segments) {
-                if (segment.back().time.nanoseconds / 1e9 < now - seconds) continue;
-                points.clear();
-                for (const auto point : segment) {
-                    const ImVec2 pixel{right + static_cast<float>((point.time.nanoseconds / 1e9 - now) * pixels_per_second),
-                        bottom - point.value * height / progress_limit};
-                    // Collapse horizontal edges only in the drawing mesh.
-                    if (points.size() >= 2 && pixel.y == points.back().y && pixel.y == points[points.size() - 2].y &&
-                        pixel.x >= points.back().x && points.back().x >= points[points.size() - 2].x)
-                        points.back() = pixel;
-                    else
-                        points.push_back(pixel);
-                }
-                if (points.size() == 1) draw.AddCircleFilled(points.front(), 1.8f * scale, ink);
-                else draw.AddPolyline(points.data(), static_cast<int>(points.size()), ink, ImDrawFlags_None, stroke);
-            }
-        }
-        capture_trace_mesh(mesh, draw, first_vertex, first_index, first_command);
-        mesh.valid = true;
+        draw_live_traces(draw, chart, now, seconds, pixels_per_second, right, bottom, height,
+            palette, scale, mesh);
         return;
     }
-    const auto& mesh = *cached_mesh;
-    append_trace_mesh(draw, mesh, right - mesh.right + static_cast<float>((mesh.anchor - now) * pixels_per_second),
-        bottom - mesh.bottom);
+    auto& mesh = *cached_mesh;
+    if (!append_trace_mesh(draw, mesh,
+            right - mesh.right + static_cast<float>((mesh.anchor - now) * pixels_per_second),
+            bottom - mesh.bottom)) {
+        // The warmed mesh no longer fits the remaining draw-list capacity. Draw
+        // it live under the same guards so this frame still shows the trace,
+        // and leave a truncated capture invalid so the next frame warms again.
+        mesh.valid = false;
+        mesh.anchor = now;
+        mesh.right = right;
+        mesh.bottom = bottom;
+        draw_live_traces(draw, chart, now, seconds, pixels_per_second, right, bottom, height,
+            palette, scale, mesh);
+    }
 }
 } // namespace
 
@@ -275,12 +536,12 @@ SharedPlotClick draw_shared_chart(const char* id, const SharedHistoryChart& char
         return right + static_cast<float>((time.nanoseconds / 1e9 - now) * pixels_per_second);
     };
     const auto y_at = [&](float progress) { return bottom - progress * (bottom - top) / progress_limit; };
-    draw->AddRectFilled(origin, end, ImGui::GetColorU32(palette.background), 4 * scale);
-    draw->AddRect(origin, end, ImGui::GetColorU32(palette.border), 4 * scale);
+    add_chart_rect_filled(*draw, origin, end, ImGui::GetColorU32(palette.background), 4 * scale);
+    add_chart_rect(*draw, origin, end, ImGui::GetColorU32(palette.border), 4 * scale);
     draw->PushClipRect(ImVec2(left, top), ImVec2(right, axis), true);
     const float goal = y_at(1);
-    draw->AddLine(ImVec2(left, goal), ImVec2(right, goal), ImGui::GetColorU32(palette.target));
-    draw->AddLine(ImVec2(left, bottom), ImVec2(right, bottom), ImGui::GetColorU32(palette.grid));
+    add_chart_line(*draw, ImVec2(left, goal), ImVec2(right, goal), ImGui::GetColorU32(palette.target));
+    add_chart_line(*draw, ImVec2(left, bottom), ImVec2(right, bottom), ImGui::GetColorU32(palette.grid));
 
     const bool hovered = ImGui::IsItemHovered();
     const auto mouse = ImGui::GetIO().MousePos;
@@ -319,8 +580,9 @@ SharedPlotClick draw_shared_chart(const char* id, const SharedHistoryChart& char
             if (x < left || x > right) continue;
             const ImVec2 pixel{x, bottom + (state.value == 1 ? 3 : 8) * scale};
             hit(pixel, pixel, line.path);
-            if (state.value == 1) draw->AddCircleFilled(pixel, 2 * scale, ink);
-            else draw->AddLine(ImVec2(x - 2 * scale, pixel.y), ImVec2(x + 2 * scale, pixel.y), ink, scale);
+            if (state.value == 1) add_chart_circle(*draw, pixel, 2 * scale, ink);
+            else add_chart_line(*draw, ImVec2(x - 2 * scale, pixel.y),
+                ImVec2(x + 2 * scale, pixel.y), ink, scale);
         }
     }
     if (matching_window) for (const auto& marker : chart.markers) {
@@ -329,18 +591,19 @@ SharedPlotClick draw_shared_chart(const char* id, const SharedHistoryChart& char
         const bool timer = marker.kind == SharedMarkerKind::timer_reset;
         auto color = marker.kind == SharedMarkerKind::error ? palette.error :
             marker.kind == SharedMarkerKind::transition ? palette.transition : palette.reset;
-        draw->AddLine(ImVec2(x, top), ImVec2(x, bottom), ImGui::GetColorU32(color), (timer ? 2 : 1) * scale);
+        add_chart_line(*draw, ImVec2(x, top), ImVec2(x, bottom), ImGui::GetColorU32(color),
+            (timer ? 2 : 1) * scale);
     }
     draw->PopClipRect();
     const auto label_color = ImGui::GetColorU32(palette.axis_text);
     const auto time_label = "-" + std::to_string(static_cast<int>(seconds)) + " s";
-    draw->AddText(ImVec2(left, axis), label_color, time_label.c_str());
-    draw->AddText(ImVec2(right - ImGui::CalcTextSize("now").x, axis), label_color, "now");
-    draw->AddText(ImVec2(right - ImGui::CalcTextSize("100%").x, goal - ImGui::GetFontSize()),
-                  label_color, "100%");
+    add_chart_text(*draw, ImVec2(left, axis), label_color, time_label.c_str());
+    add_chart_text(*draw, ImVec2(right - ImGui::CalcTextSize("now").x, axis), label_color, "now");
+    add_chart_text(*draw, ImVec2(right - ImGui::CalcTextSize("100%").x, goal - ImGui::GetFontSize()),
+        label_color, "100%");
     if (result.path.empty() && (!matching_window || chart.markers.empty())) {
         const float message_y = (goal + bottom - ImGui::GetFontSize()) * 0.5f;
-        draw->AddText(ImVec2(left + 8 * scale, message_y), label_color, "No recent history");
+        add_chart_text(*draw, ImVec2(left + 8 * scale, message_y), label_color, "No recent history");
     }
     if (hovered) {
         if (!hovered_path.empty()) {
