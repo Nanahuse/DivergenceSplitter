@@ -10,13 +10,15 @@ CapturePipeline::CapturePipeline(
     FrameNormalizer normalizer,
     FrameSink frame_sink,
     ErrorSink error_sink,
-    std::shared_ptr<TimeProvider> time_provider
+    std::shared_ptr<TimeProvider> time_provider,
+    ThreadLauncher thread_launcher
 )
     : source_(std::move(source)),
       normalizer_(std::move(normalizer)),
       frame_sink_(std::move(frame_sink)),
       error_sink_(std::move(error_sink)),
-      time_provider_(time_provider ? std::move(time_provider) : std::make_shared<SteadyTimeProvider>()) {
+      time_provider_(time_provider ? std::move(time_provider) : std::make_shared<SteadyTimeProvider>()),
+      thread_launcher_(std::move(thread_launcher)) {
     if (!source_) {
         throw std::invalid_argument("frame source must not be null");
     }
@@ -30,23 +32,77 @@ CapturePipeline::~CapturePipeline() {
 }
 
 void CapturePipeline::start() {
-    std::scoped_lock lock{mutex_};
-    if (running_) {
-        return;
+    std::uint64_t observed_stop_generation{};
+    {
+        std::scoped_lock lock{mutex_};
+        if (worker_thread_id_ == std::this_thread::get_id()) {
+            if (!running_ && !stopping_ && !stop_requested_) {
+                // Callbacks run on the worker thread. Record the restart here
+                // instead of waiting for lifecycle_mutex_, which a concurrent
+                // start() or stop() may hold while it joins this thread.
+                restart_requested_ = true;
+            }
+            return;
+        }
+        if (running_ || stopping_) {
+            return;
+        }
+        observed_stop_generation = stop_generation_;
     }
-    stop_requested_ = false;
-    running_ = true;
-    thread_ = std::thread(&CapturePipeline::run, this);
+    std::scoped_lock lifecycle{lifecycle_mutex_};
+    std::thread previous;
+    {
+        std::scoped_lock lock{mutex_};
+        if (running_ || stopping_ || stop_generation_ != observed_stop_generation) {
+            return;
+        }
+        stop_requested_ = false;
+        restart_requested_ = false;
+        running_ = true;
+        previous = std::move(thread_);
+    }
+    if (previous.joinable()) {
+        previous.join();
+    }
+    try {
+        std::scoped_lock lock{mutex_};
+        thread_ = launch_worker([this] { run(); });
+        worker_thread_id_ = thread_.get_id();
+    } catch (const std::exception& error) {
+        std::scoped_lock lock{mutex_};
+        running_ = false;
+        worker_thread_id_ = {};
+        last_error_ = error.what();
+        throw;
+    } catch (...) {
+        std::scoped_lock lock{mutex_};
+        running_ = false;
+        worker_thread_id_ = {};
+        last_error_ = "failed to start capture";
+        throw;
+    }
 }
 
 void CapturePipeline::stop() {
+    std::scoped_lock lifecycle{lifecycle_mutex_};
+    std::thread previous;
     {
         std::scoped_lock lock{mutex_};
+        stopping_ = true;
+        ++stop_generation_;
         stop_requested_ = true;
+        restart_requested_ = false;
+        previous = std::move(thread_);
     }
     cv_.notify_all();
-    if (thread_.joinable()) {
-        thread_.join();
+    if (previous.joinable()) {
+        previous.join();
+    }
+    {
+        std::scoped_lock lock{mutex_};
+        stopping_ = false;
+        running_ = false;
+        worker_thread_id_ = {};
     }
 }
 
@@ -166,6 +222,7 @@ void CapturePipeline::run() {
         error = "unknown capture failure";
     }
 
+    source_->close();
     {
         std::scoped_lock lock{mutex_};
         running_ = false;
@@ -173,11 +230,73 @@ void CapturePipeline::run() {
             last_error_ = error;
         }
     }
-    source_->close();
+    cv_.notify_all();
     if (!error.empty()) {
         publish_error(error);
     }
-    cv_.notify_all();
+
+    std::thread replaced;
+    while (true) {
+        std::string restart_launch_error;
+        bool restart_attempted = false;
+        bool launched_restart = false;
+        {
+            std::scoped_lock lock{mutex_};
+            if (restart_requested_ && !stopping_ && !stop_requested_ &&
+                thread_.joinable() && thread_.get_id() == std::this_thread::get_id()) {
+                restart_requested_ = false;
+                replaced = std::move(thread_);
+                restart_attempted = true;
+                try {
+                    // Launch while holding the lock so stop() cannot observe the
+                    // transferred handle gap and return before this worker is
+                    // either replaced or restored.
+                    thread_ = launch_worker([this] { run(); });
+                    worker_thread_id_ = thread_.get_id();
+                    running_ = true;
+                    launched_restart = true;
+                } catch (const std::exception& error) {
+                    // Restore this worker's handle so stop()/the destructor still
+                    // joins it, and restore the stopped capture state.
+                    thread_ = std::move(replaced);
+                    running_ = false;
+                    restart_launch_error = error.what();
+                    last_error_ = restart_launch_error;
+                } catch (...) {
+                    thread_ = std::move(replaced);
+                    running_ = false;
+                    restart_launch_error = "failed to restart capture";
+                    last_error_ = restart_launch_error;
+                }
+            } else {
+                restart_requested_ = false;
+                if (worker_thread_id_ == std::this_thread::get_id()) {
+                    worker_thread_id_ = {};
+                }
+            }
+        }
+        if (!restart_attempted) {
+            break;
+        }
+
+        if (launched_restart) {
+            if (replaced.joinable()) {
+                replaced.detach();
+            }
+            break;
+        }
+
+        // The error sink runs on this worker. A start() from that callback sets
+        // restart_requested_, so publish first and loop to consume the retry.
+        publish_error(restart_launch_error);
+    }
+}
+
+std::thread CapturePipeline::launch_worker(std::function<void()> entry) {
+    if (thread_launcher_) {
+        return thread_launcher_(std::move(entry));
+    }
+    return std::thread(std::move(entry));
 }
 
 }  // namespace divergencesplitter

@@ -74,8 +74,21 @@ public:
         return BridgeControlResult{BridgeControlStatus::ok, {}};
     }
     void close() noexcept override {
+        if (on_close) {
+            on_close();
+        }
         std::scoped_lock lock{mutex_};
         ready_ = false;
+        closed_ = true;
+    }
+    void reopen() override {
+        if (on_reopen) {
+            on_reopen();
+        }
+        std::scoped_lock lock{mutex_};
+        ready_ = true;
+        closed_ = false;
+        ++reopen_count_;
     }
 
     void set_snapshot(BridgeSnapshot snapshot) {
@@ -104,16 +117,27 @@ public:
     }
     void set_ready(bool value) {
         std::scoped_lock lock{mutex_};
+        if (closed_ && value) {
+            return;
+        }
         ready_ = value;
+    }
+    [[nodiscard]] std::uint64_t reopen_count() const {
+        std::scoped_lock lock{mutex_};
+        return reopen_count_;
     }
 
     std::function<BridgeControlResult(ActionOperation)> on_execute;
     std::function<BridgeSnapshot()> on_synchronize;
+    std::function<void()> on_reopen;
+    std::function<void()> on_close;
 
 private:
     mutable std::mutex mutex_;
     BridgeSnapshot current_;
     bool ready_{true};
+    bool closed_{false};
+    std::uint64_t reopen_count_{};
     std::uint64_t sync_count_{};
     std::uint64_t dropped_{};
     std::deque<BridgeEvent> events_;

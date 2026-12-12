@@ -3,6 +3,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -20,10 +21,13 @@
 namespace divergencesplitter {
 
 struct InstanceRuntimeOptions {
+    using ThreadLauncher = std::function<std::thread(std::function<void()>)>;
+
     std::chrono::milliseconds reaction_time{0};
     std::chrono::milliseconds idle_wait{5};
     std::shared_ptr<Logger> logger;
     std::shared_ptr<TimeProvider> time_provider;
+    ThreadLauncher thread_launcher;
 };
 
 class InstanceRuntime {
@@ -51,6 +55,8 @@ public:
 
 private:
     void run();
+    void restart_run();
+    std::thread launch_worker(std::function<void()> entry);
     void run_connected();
     void set_state(InstanceState state, std::string error = {});
     void apply_update(const LiveSplitUpdate& update);
@@ -84,11 +90,17 @@ private:
     std::shared_ptr<ScenarioRuntime> runtime_;
 
     mutable std::mutex frame_mutex_;
+    std::mutex lifecycle_mutex_;
     std::condition_variable frame_cv_;
     std::shared_ptr<SharedFrameEvaluation> pending_frame_;
+    std::uint64_t stop_generation_{};
+    bool frame_intake_open_{true};
     bool manual_reset_requested_{false};
+    bool restart_requested_{false};
+    bool stopping_{false};
     bool stop_requested_{false};
     bool running_{false};
+    bool has_run_{false};
     std::uint64_t last_dropped_count_{};
     struct ScheduledAction {
         Action action;
@@ -103,6 +115,7 @@ private:
     std::optional<UnknownControlGuard> unknown_guard_;
 
     std::thread thread_;
+    std::thread::id worker_thread_id_{};
     std::unique_ptr<LiveSplitBridgeAdapter> adapter_;
 };
 
