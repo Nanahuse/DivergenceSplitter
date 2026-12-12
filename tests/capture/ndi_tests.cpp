@@ -393,7 +393,13 @@ TEST(CapturePipeline, RestartsAfterFatalError) {
     pipeline.start();
     ASSERT_EQ(error.wait_for(2s), std::future_status::ready);
     EXPECT_EQ(error.get(), "fatal receiver failure");
-    EXPECT_FALSE(pipeline.stats().running);
+    // The error callback runs before the worker clears running_. Wait for the
+    // worker's stopped state so this restart actually opens the source.
+    const auto stopped_deadline = std::chrono::steady_clock::now() + 2s;
+    while (pipeline.stats().running && std::chrono::steady_clock::now() < stopped_deadline) {
+        std::this_thread::sleep_for(5ms);
+    }
+    ASSERT_FALSE(pipeline.stats().running);
 
     {
         std::unique_lock lock{state->mutex};

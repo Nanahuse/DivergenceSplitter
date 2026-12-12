@@ -74,6 +74,9 @@ public:
         return BridgeControlResult{BridgeControlStatus::ok, {}};
     }
     void close() noexcept override {
+        if (on_close) {
+            on_close();
+        }
         std::scoped_lock lock{mutex_};
         ready_ = false;
         closed_ = true;
@@ -127,6 +130,7 @@ public:
     std::function<BridgeControlResult(ActionOperation)> on_execute;
     std::function<BridgeSnapshot()> on_synchronize;
     std::function<void()> on_reopen;
+    std::function<void()> on_close;
 
 private:
     mutable std::mutex mutex_;

@@ -102,12 +102,16 @@ void InstanceRuntime::start() {
         if (running_) {
             return;
         }
-        running_ = true;
-        stop_requested_ = false;
         previous = std::move(thread_);
     }
     if (previous.joinable()) {
         previous.join();
+    }
+    {
+        std::scoped_lock lock{frame_mutex_};
+        running_ = true;
+        stop_requested_ = false;
+        frame_intake_open_ = true;
     }
     try {
         if (has_run_) {
@@ -120,6 +124,8 @@ void InstanceRuntime::start() {
         {
             std::scoped_lock lock{frame_mutex_};
             running_ = false;
+            frame_intake_open_ = false;
+            pending_frame_.reset();
         }
         set_state(InstanceState::failed, error.what());
         throw;
@@ -127,6 +133,8 @@ void InstanceRuntime::start() {
         {
             std::scoped_lock lock{frame_mutex_};
             running_ = false;
+            frame_intake_open_ = false;
+            pending_frame_.reset();
         }
         set_state(InstanceState::failed, "failed to start bridge");
         throw;
@@ -142,6 +150,8 @@ void InstanceRuntime::stop() {
     {
         std::scoped_lock lock{frame_mutex_};
         running_ = false;
+        frame_intake_open_ = false;
+        pending_frame_.reset();
     }
 }
 
@@ -161,7 +171,7 @@ bool InstanceRuntime::stop_requested() const {
 void InstanceRuntime::publish_frame(std::shared_ptr<SharedFrameEvaluation> shared) {
     {
         std::scoped_lock lock{frame_mutex_};
-        if (stop_requested_) {
+        if (stop_requested_ || !frame_intake_open_) {
             return;
         }
         pending_frame_ = std::move(shared);
@@ -335,6 +345,7 @@ void InstanceRuntime::run() {
     {
         std::scoped_lock lock{frame_mutex_};
         running_ = false;
+        frame_intake_open_ = false;
         pending_frame_.reset();
     }
 
