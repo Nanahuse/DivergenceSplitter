@@ -776,6 +776,26 @@ TEST(CapturePipeline, StopWaitsForRestartHandleTransfer) {
     std::atomic_bool replacement_finished{};
     std::mutex restart_launch_mutex;
     std::condition_variable restart_launch_changed;
+    struct RestartLaunchGate {
+        RestartLaunchGate(std::atomic_bool& allowed, std::mutex& mutex,
+                          std::condition_variable& changed)
+            : allowed_(allowed), mutex_(mutex), changed_(changed) {}
+        ~RestartLaunchGate() { release(); }
+        RestartLaunchGate(const RestartLaunchGate&) = delete;
+        RestartLaunchGate& operator=(const RestartLaunchGate&) = delete;
+        void release() {
+            {
+                std::lock_guard lock{mutex_};
+                allowed_ = true;
+            }
+            changed_.notify_all();
+        }
+
+    private:
+        std::atomic_bool& allowed_;
+        std::mutex& mutex_;
+        std::condition_variable& changed_;
+    };
     CapturePipeline::ThreadLauncher launcher =
         [&](std::function<void()> entry) -> std::thread {
             const int call = launch_calls.fetch_add(1) + 1;
@@ -810,6 +830,8 @@ TEST(CapturePipeline, StopWaitsForRestartHandleTransfer) {
         },
         nullptr,
         launcher};
+    RestartLaunchGate restart_launch_gate{
+        allow_restart_launch, restart_launch_mutex, restart_launch_changed};
     pipeline_ptr = &pipeline;
 
     pipeline.start();
@@ -833,12 +855,12 @@ TEST(CapturePipeline, StopWaitsForRestartHandleTransfer) {
     // stop() must not return while the worker has moved its join handle out
     // but has not yet installed the replacement.
     std::this_thread::sleep_for(100ms);
-    ASSERT_FALSE(stop_returned.load());
+    const bool stop_returned_early = stop_returned.load();
 
-    allow_restart_launch = true;
-    restart_launch_changed.notify_all();
+    restart_launch_gate.release();
     stopper.join();
 
+    EXPECT_FALSE(stop_returned_early);
     EXPECT_TRUE(stop_returned.load());
     EXPECT_TRUE(replacement_finished.load());
     EXPECT_EQ(launch_calls.load(), 2);
@@ -855,28 +877,50 @@ TEST(CapturePipeline, StopDoesNotReturnAcrossRestartHandleTransfer) {
         ).count();
     };
 
+    struct RestartRaceState {
+        std::atomic<long long> stop_returned_ns{};
+        std::atomic<long long> restart_launch_ns{};
+        std::mutex completion_mutex;
+        std::condition_variable completion_changed;
+        int launched{};
+        int finished{};
+
+        int begin_launch() {
+            std::scoped_lock lock{completion_mutex};
+            return ++launched;
+        }
+        void finish_worker() {
+            {
+                std::scoped_lock lock{completion_mutex};
+                ++finished;
+            }
+            completion_changed.notify_all();
+        }
+        void wait_for_workers() {
+            std::unique_lock lock{completion_mutex};
+            completion_changed.wait(lock, [this] { return finished == launched; });
+        }
+    };
+
     bool saw_restart_launch{};
     bool launch_after_stop{};
     for (int attempt = 0; attempt < max_attempts && !launch_after_stop; ++attempt) {
         auto state = std::make_shared<PipelineState>();
         state->fatal = true;
-        std::atomic_int launch_calls{};
-        std::atomic_int workers_finished{};
-        std::atomic<long long> stop_returned_ns{};
-        std::atomic<long long> restart_launch_ns{};
+        auto race = std::make_shared<RestartRaceState>();
         CapturePipeline::ThreadLauncher launcher =
-            [&](std::function<void()> entry) -> std::thread {
-                const int call = launch_calls.fetch_add(1) + 1;
+            [race, now_ns](std::function<void()> entry) -> std::thread {
+                const int call = race->begin_launch();
                 if (call == 2) {
                     // Let stop() finish publishing its return timestamp if it
                     // won the gap between the handle transfer and this launch.
                     std::this_thread::sleep_for(1ms);
-                    restart_launch_ns = now_ns();
+                    race->restart_launch_ns = now_ns();
                 }
                 return std::thread(
-                    [entry = std::move(entry), &workers_finished]() mutable {
+                    [entry = std::move(entry), race]() mutable {
                         entry();
-                        ++workers_finished;
+                        race->finish_worker();
                     }
                 );
             };
@@ -905,7 +949,7 @@ TEST(CapturePipeline, StopDoesNotReturnAcrossRestartHandleTransfer) {
             }
             std::this_thread::sleep_for(stopper_delay);
             pipeline_ptr->stop();
-            stop_returned_ns = now_ns();
+            race->stop_returned_ns = now_ns();
         }};
         std::atomic_bool contenders_done{};
         std::vector<std::thread> contenders;
@@ -919,11 +963,16 @@ TEST(CapturePipeline, StopDoesNotReturnAcrossRestartHandleTransfer) {
         }
 
         pipeline.start();
-        const auto deadline = Clock::now() + 2s;
         stopper.join();
 
-        const auto stopped_ns = stop_returned_ns.load();
-        const auto launched_ns = restart_launch_ns.load();
+        // Wait for every launched worker to finish before reading the timestamps
+        // or letting the pipeline and test locals go out of scope. Workers that
+        // were detached by a successful replacement still run entry() and may
+        // touch the pipeline after either stop() call returns.
+        race->wait_for_workers();
+
+        const auto stopped_ns = race->stop_returned_ns.load();
+        const auto launched_ns = race->restart_launch_ns.load();
         if (launched_ns != 0) {
             saw_restart_launch = true;
         }
@@ -931,11 +980,6 @@ TEST(CapturePipeline, StopDoesNotReturnAcrossRestartHandleTransfer) {
             launch_after_stop = true;
         }
 
-        // Wait for any worker that stop() failed to join to exit before the
-        // pipeline is destroyed.
-        while (workers_finished.load() < launch_calls.load() && Clock::now() < deadline) {
-            std::this_thread::sleep_for(1ms);
-        }
         contenders_done = true;
         for (auto& contender : contenders) {
             contender.join();
