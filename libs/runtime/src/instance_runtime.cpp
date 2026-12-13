@@ -630,8 +630,16 @@ void InstanceRuntime::restart_run() {
             frame_intake_open_ = false;
             pending_frame_.reset();
             if (worker_thread_id_ == std::this_thread::get_id()) {
+                // An external stop may already have moved this worker's join
+                // handle and still own the final close. Only release the stop
+                // state when this worker still owns the handle; otherwise a
+                // start() could reopen the bridge underneath that shutdown.
+                const bool owns_worker_handle =
+                    thread_.joinable() && thread_.get_id() == std::this_thread::get_id();
                 worker_thread_id_ = {};
-                stopping_ = false;
+                if (owns_worker_handle) {
+                    stopping_ = false;
+                }
             }
         }
         set_state(InstanceState::failed, error.what());
@@ -642,8 +650,12 @@ void InstanceRuntime::restart_run() {
             frame_intake_open_ = false;
             pending_frame_.reset();
             if (worker_thread_id_ == std::this_thread::get_id()) {
+                const bool owns_worker_handle =
+                    thread_.joinable() && thread_.get_id() == std::this_thread::get_id();
                 worker_thread_id_ = {};
-                stopping_ = false;
+                if (owns_worker_handle) {
+                    stopping_ = false;
+                }
             }
         }
         set_state(InstanceState::failed, "failed to restart bridge");

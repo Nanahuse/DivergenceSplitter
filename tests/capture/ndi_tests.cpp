@@ -865,6 +865,78 @@ TEST(CapturePipeline, StopFromFrameCallbackDuringExternalStopDoesNotBlock) {
     EXPECT_FALSE(pipeline->stats().running);
 }
 
+TEST(CapturePipeline, ExternalStopKeepsStoppingUntilWorkerJoinCompletes) {
+    auto state = std::make_shared<PipelineState>();
+    auto worker_gate = std::make_shared<test::CallbackGate>();
+    CapturePipeline::ThreadLauncher launcher =
+        [worker_gate](std::function<void()> entry) -> std::thread {
+            return std::thread([entry = std::move(entry), worker_gate]() mutable {
+                entry();
+                // Keep the worker thread alive after run() has published its
+                // teardown state so an external stop is still joining it.
+                worker_gate->enter_and_wait();
+            });
+        };
+    auto pipeline = std::make_shared<CapturePipeline>(
+        std::make_unique<ControlledSource>(state), FrameNormalizer{},
+        [](auto) {},
+        [](auto error) { ADD_FAILURE() << error; },
+        nullptr,
+        launcher);
+
+    [[maybe_unused]] test::StopOnExit cleanup{pipeline, worker_gate};
+    pipeline->start();
+    ASSERT_TRUE(test::wait_until([&] { return state->opened.load() == 1; }));
+
+    auto stop_completed = std::make_shared<std::atomic_bool>(false);
+    std::thread stopper{[pipeline, stop_completed] {
+        pipeline->stop();
+        stop_completed->store(true);
+    }};
+
+    const bool worker_exited = worker_gate->wait_entered(2s);
+    if (!worker_exited) {
+        worker_gate->release();
+        stopper.detach();
+        cleanup.disarm();
+    }
+    ASSERT_TRUE(worker_exited);
+
+    auto start_completed = std::make_shared<std::atomic_bool>(false);
+    std::thread starter{[pipeline, start_completed] {
+        pipeline->start();
+        start_completed->store(true);
+    }};
+    const bool start_returned_during_join =
+        test::wait_until([&] { return start_completed->load(); }, 2s);
+
+    worker_gate->release();
+    const bool stop_finished = test::wait_until([&] { return stop_completed->load(); }, 2s);
+    if (!stop_finished) {
+        stopper.detach();
+    } else {
+        stopper.join();
+    }
+    const bool start_finished = test::wait_until([&] { return start_completed->load(); }, 2s);
+    if (!start_finished) {
+        starter.detach();
+    } else {
+        starter.join();
+    }
+    if (!start_returned_during_join || !stop_finished || !start_finished) {
+        cleanup.disarm();
+    } else {
+        pipeline->stop();
+    }
+
+    EXPECT_TRUE(start_returned_during_join);
+    EXPECT_TRUE(stop_finished);
+    EXPECT_TRUE(start_finished);
+    EXPECT_EQ(state->opened.load(), 1);
+    EXPECT_EQ(state->closed.load(), 1);
+    EXPECT_FALSE(pipeline->stats().running);
+}
+
 TEST(CapturePipeline, StartFromFatalErrorCallbackRacesWithStopWithoutDeadlock) {
     for (int attempt = 0; attempt < 100; ++attempt) {
         auto state = std::make_shared<PipelineState>();

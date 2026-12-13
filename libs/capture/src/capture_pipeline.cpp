@@ -303,11 +303,19 @@ void CapturePipeline::run() {
             } else {
                 restart_requested_ = false;
                 if (worker_thread_id_ == std::this_thread::get_id()) {
+                    // An external stop may already have moved this worker's
+                    // handle and still be joining it. Keep stopping_ set in
+                    // that case so a concurrent start() cannot open the source
+                    // before that shutdown completes.
+                    const bool owns_worker_handle =
+                        thread_.joinable() && thread_.get_id() == std::this_thread::get_id();
                     worker_thread_id_ = {};
                     // A worker-side stop returns without joining; leave the
                     // handle in thread_ for an external join but converge to
                     // the same stopped state an external stop produces.
-                    stopping_ = false;
+                    if (owns_worker_handle) {
+                        stopping_ = false;
+                    }
                 }
             }
         }

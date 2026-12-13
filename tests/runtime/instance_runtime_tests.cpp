@@ -660,7 +660,15 @@ TEST(InstanceRuntime, ExternalStopKeepsStoppingUntilFinalCloseCompletes) {
         runtime->stop();
         stop_completed->store(true);
     }};
-    ASSERT_TRUE(gate->wait_entered(2s));
+    const bool close_entered = gate->wait_entered(2s);
+    if (!close_entered) {
+        // Release the bridge callback and the stopped worker before a fatal
+        // assertion unwinds; a joinable helper thread would terminate here.
+        gate->release();
+        stopper.detach();
+        cleanup.disarm();
+    }
+    ASSERT_TRUE(close_entered);
     EXPECT_TRUE(runtime->diagnostics().stopping);
 
     auto start_completed = std::make_shared<std::atomic_bool>(false);
@@ -1220,6 +1228,131 @@ TEST(InstanceRuntime, RetriesRestartAfterTransientReopenFailure) {
     EXPECT_EQ(reopen_attempts.load(), 2);
     EXPECT_EQ(bridge->reopen_count(), 1U);
     runtime.stop();
+}
+
+TEST(InstanceRuntime, ThrowingReplacementReopenDuringExternalStopKeepsShutdownOwnership) {
+    auto fake = std::make_unique<test::FakeBridgeClient>(
+        test::make_snapshot(TimerPhase::not_running, -1, 2)
+    );
+    auto* bridge = fake.get();
+    std::atomic_int synchronize_count{};
+    bridge->on_synchronize = [bridge, &synchronize_count] {
+        if (synchronize_count.fetch_add(1) == 0) {
+            throw BridgeError{BridgeErrorKind::protocol_error, "fatal bridge failure"};
+        }
+        return bridge->snapshot();
+    };
+
+    auto reopen_gate = std::make_shared<test::CallbackGate>();
+    auto close_gate = std::make_shared<test::CallbackGate>();
+    auto reopen_attempts = std::make_shared<std::atomic_int>(0);
+    auto external_stop_started = std::make_shared<std::atomic_bool>(false);
+    auto restart_requested = std::make_shared<std::atomic_bool>(false);
+    InstanceRuntime* runtime_ptr{};
+
+    bridge->on_close = [close_gate, external_stop_started, restart_requested, &runtime_ptr] {
+        if (external_stop_started->load()) {
+            // Hold the external stop in its final close so a concurrent start()
+            // is attempted while shutdown still owns the runtime.
+            close_gate->enter_and_wait();
+            return;
+        }
+        if (!restart_requested->exchange(true)) {
+            // Runs on the failing worker; defer the restart until cleanup has
+            // published its terminal state.
+            runtime_ptr->start();
+        }
+    };
+    bridge->on_reopen = [reopen_gate, reopen_attempts] {
+        if (reopen_attempts->fetch_add(1) == 0) {
+            reopen_gate->enter_and_wait();
+            throw BridgeError{BridgeErrorKind::connection_lost, "replacement reopen failure"};
+        }
+    };
+
+    auto runtime = std::make_shared<InstanceRuntime>(0, split_scenario(), std::move(fake));
+    runtime_ptr = runtime.get();
+
+    [[maybe_unused]] test::StopOnExit cleanup{runtime, close_gate};
+    runtime->start();
+
+    const bool reopen_blocked = reopen_gate->wait_entered(2s);
+    if (!reopen_blocked) {
+        reopen_gate->release();
+        runtime->stop();
+        cleanup.disarm();
+    }
+    ASSERT_TRUE(reopen_blocked);
+
+    auto stop_completed = std::make_shared<std::atomic_bool>(false);
+    std::thread stopper{[runtime, stop_completed, external_stop_started] {
+        external_stop_started->store(true);
+        runtime->stop();
+        stop_completed->store(true);
+    }};
+
+    const bool shutdown_owned = test::wait_until([&] {
+        return runtime->diagnostics().stopping;
+    }, 2s);
+    reopen_gate->release();
+    if (!shutdown_owned) {
+        close_gate->release();
+        if (!test::wait_until([&] { return stop_completed->load(); }, 2s)) {
+            stopper.detach();
+            cleanup.disarm();
+        } else {
+            stopper.join();
+        }
+    }
+    ASSERT_TRUE(shutdown_owned);
+
+    const bool close_blocked = close_gate->wait_entered(2s);
+    if (!close_blocked) {
+        close_gate->release();
+        if (!test::wait_until([&] { return stop_completed->load(); }, 2s)) {
+            stopper.detach();
+            cleanup.disarm();
+        } else {
+            stopper.join();
+        }
+    }
+    ASSERT_TRUE(close_blocked);
+
+    auto start_completed = std::make_shared<std::atomic_bool>(false);
+    std::thread starter{[runtime, start_completed] {
+        runtime->start();
+        start_completed->store(true);
+    }};
+    const bool start_returned_during_close =
+        test::wait_until([&] { return start_completed->load(); }, 2s);
+
+    close_gate->release();
+    const bool stop_finished = test::wait_until([&] { return stop_completed->load(); }, 2s);
+    if (!stop_finished) {
+        stopper.detach();
+    } else {
+        stopper.join();
+    }
+    const bool start_finished = test::wait_until([&] { return start_completed->load(); }, 2s);
+    if (!start_finished) {
+        starter.detach();
+    } else {
+        starter.join();
+    }
+    if (!start_returned_during_close || !stop_finished || !start_finished) {
+        cleanup.disarm();
+    } else {
+        runtime->stop();
+    }
+
+    EXPECT_TRUE(start_returned_during_close);
+    EXPECT_TRUE(stop_finished);
+    EXPECT_TRUE(start_finished);
+    EXPECT_EQ(reopen_attempts->load(), 1);
+    EXPECT_EQ(bridge->reopen_count(), 0U);
+    EXPECT_FALSE(runtime->diagnostics().running);
+    EXPECT_FALSE(runtime->diagnostics().stopping);
+    EXPECT_EQ(runtime->state(), InstanceState::failed);
 }
 
 TEST(InstanceRuntime, RestartDiscardsFrameQueuedBeforeFatalAttachFailure) {
