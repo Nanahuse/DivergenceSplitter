@@ -594,46 +594,104 @@ TEST(InstanceRuntime, StopFromBridgeCallbackDuringExternalStopDoesNotBlock) {
         test::make_snapshot(TimerPhase::not_running, -1, 2)
     );
     auto* bridge = fake.get();
-    std::mutex callback_mutex;
-    std::condition_variable callback_changed;
-    bool callback_entered{};
-    bool allow_callback{};
-    std::atomic_bool callback_stop_returned{};
-    InstanceRuntime* runtime_ptr{};
-    bridge->on_synchronize = [&] {
-        std::unique_lock lock{callback_mutex};
-        callback_entered = true;
-        callback_changed.notify_all();
-        callback_changed.wait(lock, [&] { return allow_callback; });
-        runtime_ptr->stop();
-        callback_stop_returned = true;
-        return bridge->snapshot();
+    auto gate = std::make_shared<test::CallbackGate>();
+    auto callback_stop_returned = std::make_shared<std::atomic_bool>(false);
+    const auto snapshot = test::make_snapshot(TimerPhase::not_running, -1, 2);
+    auto runtime = std::make_shared<InstanceRuntime>(0, split_scenario(), std::move(fake));
+    bridge->on_synchronize = [gate, callback_stop_returned, snapshot,
+                              weak = std::weak_ptr<InstanceRuntime>{runtime}] {
+        gate->enter_and_wait();
+        if (auto current = weak.lock()) {
+            current->stop();
+        }
+        callback_stop_returned->store(true);
+        return snapshot;
     };
 
-    InstanceRuntime runtime{0, split_scenario(), std::move(fake)};
-    runtime_ptr = &runtime;
-    runtime.start();
-    {
-        std::unique_lock lock{callback_mutex};
-        ASSERT_TRUE(callback_changed.wait_for(lock, 2s, [&] { return callback_entered; }));
+    [[maybe_unused]] test::StopOnExit cleanup{runtime, gate};
+    runtime->start();
+    ASSERT_TRUE(gate->wait_entered(2s));
+
+    auto stop_completed = std::make_shared<std::atomic_bool>(false);
+    std::thread stopper{[runtime, stop_completed] {
+        runtime->stop();
+        stop_completed->store(true);
+    }};
+
+    const bool stopping_observed = test::observe_before_gate_release(*gate, [runtime] {
+        return runtime->diagnostics().stopping;
+    });
+    const bool stop_finished = test::wait_until([&] { return stop_completed->load(); }, 2s);
+    if (!stop_finished) {
+        stopper.detach();
+    } else {
+        stopper.join();
+    }
+    if (!stopping_observed || !stop_finished) {
+        cleanup.disarm();
     }
 
-    std::thread stopper{[&] { runtime.stop(); }};
-    const bool stopping_observed = test::wait_until([&]() {
-        return runtime.diagnostics().stopping;
-    }, 2s);
-    {
-        std::scoped_lock lock{callback_mutex};
-        allow_callback = true;
-    }
-    callback_changed.notify_all();
-    stopper.join();
-
-    // Release and join before asserting so a timeout never leaves a joinable
-    // local thread behind to terminate the test process.
     ASSERT_TRUE(stopping_observed);
-    EXPECT_TRUE(callback_stop_returned.load());
-    EXPECT_EQ(runtime.state(), InstanceState::stopped);
+    ASSERT_TRUE(stop_finished);
+    EXPECT_TRUE(callback_stop_returned->load());
+    EXPECT_EQ(runtime->state(), InstanceState::stopped);
+}
+
+TEST(InstanceRuntime, ExternalStopKeepsStoppingUntilFinalCloseCompletes) {
+    auto fake = std::make_unique<test::FakeBridgeClient>(
+        test::make_snapshot(TimerPhase::not_running, -1, 2)
+    );
+    auto* bridge = fake.get();
+    auto gate = std::make_shared<test::CallbackGate>();
+    auto runtime = std::make_shared<InstanceRuntime>(0, split_scenario(), std::move(fake));
+    runtime->start();
+    ASSERT_TRUE(test::wait_until([&] { return runtime->state() == InstanceState::ready; }));
+
+    auto close_calls = std::make_shared<std::atomic_int>(0);
+    bridge->on_close = [gate, close_calls] {
+        if (close_calls->fetch_add(1) + 1 == 2) {
+            gate->enter_and_wait();
+        }
+    };
+
+    [[maybe_unused]] test::StopOnExit cleanup{runtime, gate};
+    auto stop_completed = std::make_shared<std::atomic_bool>(false);
+    std::thread stopper{[runtime, stop_completed] {
+        runtime->stop();
+        stop_completed->store(true);
+    }};
+    ASSERT_TRUE(gate->wait_entered(2s));
+    EXPECT_TRUE(runtime->diagnostics().stopping);
+
+    auto start_completed = std::make_shared<std::atomic_bool>(false);
+    std::thread starter{[runtime, start_completed] {
+        runtime->start();
+        start_completed->store(true);
+    }};
+    const bool start_returned = test::wait_until([&] { return start_completed->load(); }, 2s);
+
+    gate->release();
+    const bool stop_finished = test::wait_until([&] { return stop_completed->load(); }, 2s);
+    const bool start_finished = test::wait_until([&] { return start_completed->load(); }, 2s);
+    if (!stop_finished) {
+        stopper.detach();
+    } else {
+        stopper.join();
+    }
+    if (!start_finished) {
+        starter.detach();
+    } else {
+        starter.join();
+    }
+    if (!start_returned || !stop_finished || !start_finished) {
+        cleanup.disarm();
+    }
+
+    EXPECT_TRUE(start_returned);
+    EXPECT_TRUE(stop_finished);
+    EXPECT_TRUE(start_finished);
+    EXPECT_EQ(bridge->reopen_count(), 0U);
+    EXPECT_FALSE(runtime->diagnostics().stopping);
 }
 
 TEST(InstanceRuntime, StopFromCloseDuringExternalStopDoesNotDeadlock) {

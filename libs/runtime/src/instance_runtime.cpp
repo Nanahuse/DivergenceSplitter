@@ -507,18 +507,24 @@ void InstanceRuntime::run() {
     close_bridge();
     const auto decide_restart = [this]() {
         std::scoped_lock lock{frame_mutex_};
-        const bool restart = restart_requested_ && !stopping_ && !stop_requested_ &&
-            thread_.joinable() && thread_.get_id() == std::this_thread::get_id();
+        const auto self = std::this_thread::get_id();
+        const bool owns_worker_handle = thread_.joinable() && thread_.get_id() == self;
+        const bool restart =
+            restart_requested_ && !stopping_ && !stop_requested_ && owns_worker_handle;
         if (!restart) {
             restart_requested_ = false;
-            if (worker_thread_id_ == std::this_thread::get_id()) {
+            if (worker_thread_id_ == self) {
                 worker_thread_id_ = {};
-                // Publish the terminal state only after this worker is no
-                // longer marked as stopping, so an external start() that
-                // observes stopped/failed can always reserve a new run. A
-                // worker-side stop returns without joining; leave the handle
-                // in thread_ for an external join.
-                stopping_ = false;
+                // A worker-side stop returns without joining and leaves the
+                // handle in thread_ for an external join. Clear stopping_
+                // before publishing the terminal state so an immediate restart
+                // can reserve a new run. If an external stop moved the handle,
+                // that stop still owns shutdown and clears stopping_ only
+                // after its final close, so a concurrent start() cannot reopen
+                // the bridge underneath it.
+                if (owns_worker_handle) {
+                    stopping_ = false;
+                }
             }
         }
         return restart;
@@ -541,12 +547,16 @@ void InstanceRuntime::run() {
         std::scoped_lock lock{frame_mutex_};
         // A callback invoked during the terminal state transition may have
         // requested stop; revalidate before replacing this worker.
+        const auto self = std::this_thread::get_id();
+        const bool owns_worker_handle = thread_.joinable() && thread_.get_id() == self;
         if (!(restart_requested_ && !stopping_ && !stop_requested_ &&
-              thread_.joinable() && thread_.get_id() == std::this_thread::get_id())) {
+              owns_worker_handle)) {
             restart_requested_ = false;
-            if (worker_thread_id_ == std::this_thread::get_id()) {
+            if (worker_thread_id_ == self) {
                 worker_thread_id_ = {};
-                stopping_ = false;
+                if (owns_worker_handle) {
+                    stopping_ = false;
+                }
             }
             launch_restart = false;
         } else {

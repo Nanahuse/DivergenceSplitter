@@ -819,50 +819,50 @@ TEST(CapturePipeline, StopFromFrameCallbackStopsWithoutJoiningWorker) {
 TEST(CapturePipeline, StopFromFrameCallbackDuringExternalStopDoesNotBlock) {
     auto state = std::make_shared<PipelineState>();
     state->resume = true;
-    std::mutex callback_mutex;
-    std::condition_variable callback_changed;
-    bool callback_entered{};
-    bool allow_callback{};
-    std::atomic_bool callback_stop_returned{};
-    CapturePipeline* pipeline_ptr{};
-    CapturePipeline pipeline{std::make_unique<ControlledSource>(state), FrameNormalizer{},
-        [&](auto) {
-            std::unique_lock lock{callback_mutex};
-            callback_entered = true;
-            callback_changed.notify_all();
-            callback_changed.wait(lock, [&] { return allow_callback; });
-            pipeline_ptr->stop();
-            callback_stop_returned = true;
+    auto gate = std::make_shared<test::CallbackGate>();
+    auto callback_stop_returned = std::make_shared<std::atomic_bool>(false);
+    auto pipeline_weak = std::make_shared<std::weak_ptr<CapturePipeline>>();
+    auto pipeline = std::make_shared<CapturePipeline>(
+        std::make_unique<ControlledSource>(state), FrameNormalizer{},
+        [gate, callback_stop_returned, pipeline_weak](auto) {
+            gate->enter_and_wait();
+            if (auto current = pipeline_weak->lock()) {
+                current->stop();
+            }
+            callback_stop_returned->store(true);
         },
-        [](auto error) { ADD_FAILURE() << error; }};
-    pipeline_ptr = &pipeline;
+        [](auto error) { ADD_FAILURE() << error; });
+    *pipeline_weak = pipeline;
 
-    pipeline.start();
-    {
-        std::unique_lock lock{callback_mutex};
-        ASSERT_TRUE(callback_changed.wait_for(lock, 2s, [&] { return callback_entered; }));
-    }
+    [[maybe_unused]] test::StopOnExit cleanup{pipeline, gate};
+    pipeline->start();
+    ASSERT_TRUE(gate->wait_entered(2s));
 
-    std::thread stopper{[&] { pipeline.stop(); }};
-    const auto deadline = std::chrono::steady_clock::now() + 2s;
-    while (pipeline.stats().running && std::chrono::steady_clock::now() < deadline) {
-        std::this_thread::sleep_for(1ms);
-    }
+    auto stop_completed = std::make_shared<std::atomic_bool>(false);
+    std::thread stopper{[pipeline, stop_completed] {
+        pipeline->stop();
+        stop_completed->store(true);
+    }};
+
     // stop() has published its request and moved the join handle; the worker
     // is now waiting for the callback to return before the external join ends.
-    const bool stopped_before_release = !pipeline.stats().running;
-    {
-        std::scoped_lock lock{callback_mutex};
-        allow_callback = true;
+    const bool stopped_before_release = test::observe_before_gate_release(*gate, [pipeline] {
+        return !pipeline->stats().running;
+    });
+    const bool stop_finished = test::wait_until([&] { return stop_completed->load(); }, 2s);
+    if (!stop_finished) {
+        stopper.detach();
+    } else {
+        stopper.join();
     }
-    callback_changed.notify_all();
-    stopper.join();
+    if (!stopped_before_release || !stop_finished) {
+        cleanup.disarm();
+    }
 
-    // Release and join before asserting so a timeout never leaves a joinable
-    // local thread behind to terminate the test process.
     ASSERT_TRUE(stopped_before_release);
-    EXPECT_TRUE(callback_stop_returned.load());
-    EXPECT_FALSE(pipeline.stats().running);
+    ASSERT_TRUE(stop_finished);
+    EXPECT_TRUE(callback_stop_returned->load());
+    EXPECT_FALSE(pipeline->stats().running);
 }
 
 TEST(CapturePipeline, StartFromFatalErrorCallbackRacesWithStopWithoutDeadlock) {
