@@ -1235,9 +1235,9 @@ TEST(InstanceRuntime, ThrowingReplacementReopenDuringExternalStopKeepsShutdownOw
         test::make_snapshot(TimerPhase::not_running, -1, 2)
     );
     auto* bridge = fake.get();
-    std::atomic_int synchronize_count{};
-    bridge->on_synchronize = [bridge, &synchronize_count] {
-        if (synchronize_count.fetch_add(1) == 0) {
+    auto synchronize_count = std::make_shared<std::atomic_int>(0);
+    bridge->on_synchronize = [bridge, synchronize_count] {
+        if (synchronize_count->fetch_add(1) == 0) {
             throw BridgeError{BridgeErrorKind::protocol_error, "fatal bridge failure"};
         }
         return bridge->snapshot();
