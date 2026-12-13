@@ -87,6 +87,8 @@ struct InstanceDiagnosticsSnapshot {
     std::uint64_t action_count{};
     std::optional<ActionOperation> last_action;
     std::string last_action_result;
+    bool running{};
+    bool stopping{};
     std::optional<ScenarioDiagnosticsSnapshot> scenario;
 };
 

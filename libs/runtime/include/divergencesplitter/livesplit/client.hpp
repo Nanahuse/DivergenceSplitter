@@ -35,6 +35,7 @@ public:
     ) override;
     [[nodiscard]] std::uint64_t dropped_event_count() const override;
     [[nodiscard]] BridgeControlResult execute(ActionOperation operation) override;
+    void reopen() override;
     void close() noexcept override;
 
 private:

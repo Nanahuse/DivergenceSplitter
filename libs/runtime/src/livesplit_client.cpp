@@ -99,7 +99,18 @@ std::string_view to_string(BridgeErrorKind kind) noexcept {
 }
 
 struct LiveSplitBridgeClient::Impl {
-    explicit Impl(LiveSplitClientOptions options) {
+    explicit Impl(LiveSplitClientOptions options) : options(std::move(options)) {
+        client = make_client();
+    }
+
+    void reopen() {
+        if (client) {
+            client->close();
+        }
+        client = make_client();
+    }
+
+    std::unique_ptr<livesplit::bridge::client> make_client() const {
         livesplit::bridge::client_options bridge_options;
         bridge_options.host = options.host;
         bridge_options.port = options.port;
@@ -107,9 +118,10 @@ struct LiveSplitBridgeClient::Impl {
         bridge_options.response_timeout = options.response_timeout;
         bridge_options.ready_timeout = options.ready_timeout;
         bridge_options.sync_timeout = options.sync_timeout;
-        client = std::make_unique<livesplit::bridge::client>(std::move(bridge_options));
+        return std::make_unique<livesplit::bridge::client>(std::move(bridge_options));
     }
 
+    LiveSplitClientOptions options;
     std::unique_ptr<livesplit::bridge::client> client;
 };
 
@@ -236,6 +248,10 @@ BridgeControlResult LiveSplitBridgeClient::execute(ActionOperation operation) {
             std::string{"control failed: "} + error.what()
         };
     }
+}
+
+void LiveSplitBridgeClient::reopen() {
+    impl_->reopen();
 }
 
 void LiveSplitBridgeClient::close() noexcept {

@@ -90,6 +90,7 @@ public:
     ) = 0;
     [[nodiscard]] virtual std::uint64_t dropped_event_count() const = 0;
     [[nodiscard]] virtual BridgeControlResult execute(ActionOperation operation) = 0;
+    virtual void reopen() = 0;
     virtual void close() noexcept = 0;
 };
 
