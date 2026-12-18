@@ -24,6 +24,7 @@
 
 #include "divergencesplitter/scenario/scenario.hpp"
 #include "divergencesplitter/scenario/yaml_value.hpp"
+#include "shared_definitions.hpp"
 
 namespace divergencesplitter::scenario_editor {
 namespace {
@@ -144,6 +145,7 @@ void save_scenario_document(
     const std::filesystem::path& path,
     const std::filesystem::path& shared_definitions_directory
 ) {
+    ScenarioDocument current = document;
     if (document.shared_definitions && !document.shared_definitions->empty()) {
         const std::filesystem::path reference =
             path_from_utf8(*document.shared_definitions);
@@ -175,8 +177,12 @@ void save_scenario_document(
                 + " (expected " + path_to_utf8(shared_path) + ")"
             );
         }
+        current = detail::refresh_shared_definitions_for_save(
+            document,
+            path.parent_path()
+        );
     }
-    const std::string text = export_scenario_yaml(document);
+    const std::string text = export_scenario_yaml(current);
 
     static std::size_t sequence = 0;
     const auto unique = std::chrono::steady_clock::now().time_since_epoch().count();

@@ -1071,3 +1071,124 @@ splits: []
         "2s"
     );
 }
+
+TEST(ScenarioEditorSharedDefinitions, RejectsSavingAfterReferencedSharedFileWasRemoved) {
+    TemporaryDirectory directory;
+    const auto shared_file = directory.path() / "shared.yaml";
+    const auto scenario_file = directory.path() / "scenario.yaml";
+    const std::string scenario_text = R"(
+schema_version: 2
+shared_definitions: shared.yaml
+start_condition:
+  use: wait
+splits: []
+)";
+    write_text(shared_file, shared_common_yaml);
+    write_text(scenario_file, scenario_text);
+
+    auto session = open_editor_session(scenario_file);
+    apply_editor_command(session, nlohmann::json{
+        {"type", "set_usage_setting"},
+        {"path", path({"start_condition"})},
+        {"setting_path", path({"duration"})},
+        {"value", "3s"},
+    });
+    const auto original_path = session.path;
+    EXPECT_TRUE(session.dirty);
+    ASSERT_TRUE(std::filesystem::remove(shared_file));
+
+    try {
+        save_editor_session(session, original_path);
+        FAIL() << "expected missing shared definitions save failure";
+    } catch (const ScenarioEditorError& error) {
+        EXPECT_NE(
+            std::string_view{error.what()}.find(
+                "could not validate the referenced shared definitions before saving"
+            ),
+            std::string_view::npos
+        ) << error.what();
+        EXPECT_NE(
+            std::string_view{error.what()}.find("could not open shared definitions file"),
+            std::string_view::npos
+        ) << error.what();
+    }
+    EXPECT_EQ(read_text(scenario_file), scenario_text);
+    EXPECT_FALSE(std::filesystem::exists(shared_file));
+    EXPECT_EQ(session.path, original_path);
+    EXPECT_TRUE(session.dirty);
+    EXPECT_EQ(
+        scalar_setting(
+            resolved_condition(session.document, session.document.start_condition->value),
+            "duration"
+        ),
+        "3s"
+    );
+
+    write_text(shared_file, shared_common_yaml);
+    EXPECT_NO_THROW(save_editor_session(session, original_path));
+    EXPECT_FALSE(session.dirty);
+    const auto saved = load_scenario_document(scenario_file);
+    ASSERT_TRUE(saved.start_condition.has_value());
+    EXPECT_EQ(
+        scalar_setting(resolved_condition(saved, saved.start_condition->value), "duration"),
+        "3s"
+    );
+}
+
+TEST(ScenarioEditorSharedDefinitions, RejectsSavingAfterReferencedSharedFileBecameIncompatible) {
+    TemporaryDirectory directory;
+    const auto shared_file = directory.path() / "shared.yaml";
+    const auto scenario_file = directory.path() / "scenario.yaml";
+    const std::string scenario_text = R"(
+schema_version: 2
+shared_definitions: shared.yaml
+start_condition:
+  use: wait
+splits: []
+)";
+    write_text(shared_file, shared_common_yaml);
+    write_text(scenario_file, scenario_text);
+
+    auto session = open_editor_session(scenario_file);
+    apply_editor_command(session, nlohmann::json{
+        {"type", "set_usage_setting"},
+        {"path", path({"start_condition"})},
+        {"setting_path", path({"duration"})},
+        {"value", "3s"},
+    });
+    const auto original_path = session.path;
+    EXPECT_TRUE(session.dirty);
+    write_text(shared_file, R"(
+schema_version: 2
+definitions:
+  conditions:
+    wait:
+      condition:
+        type: elapsed
+        duration: 1s
+)");
+
+    try {
+        save_editor_session(session, original_path);
+        FAIL() << "expected incompatible shared definitions save failure";
+    } catch (const ScenarioEditorError& error) {
+        EXPECT_NE(
+            std::string_view{error.what()}.find("unknown parameter"),
+            std::string_view::npos
+        ) << error.what();
+        EXPECT_EQ(
+            std::string_view{error.what()}.find("the original file was not changed"),
+            std::string_view::npos
+        ) << error.what();
+    }
+    EXPECT_EQ(read_text(scenario_file), scenario_text);
+    EXPECT_EQ(session.path, original_path);
+    EXPECT_TRUE(session.dirty);
+    EXPECT_EQ(
+        scalar_setting(
+            resolved_condition(session.document, session.document.start_condition->value),
+            "duration"
+        ),
+        "3s"
+    );
+}

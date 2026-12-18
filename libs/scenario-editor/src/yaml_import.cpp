@@ -15,6 +15,7 @@
 #include "divergencesplitter/scenario/limits.hpp"
 #include "divergencesplitter/scenario/yaml_limits.hpp"
 #include "divergencesplitter/scenario/yaml_value.hpp"
+#include "shared_definitions.hpp"
 
 namespace divergencesplitter::scenario_editor {
 namespace {
@@ -340,7 +341,7 @@ Value parse_yaml_root_value(
     return scenario::value_from_yaml(root);
 }
 
-scenario::v2::Definitions load_shared_definitions(
+scenario::v2::Definitions load_shared_definitions_from_directory(
     const std::filesystem::path& scenario_directory,
     const std::string& reference
 ) {
@@ -395,7 +396,7 @@ ScenarioDocument import_scenario_yaml_impl(
                     "open the scenario from a file"
                 );
             }
-            document.external_definitions = load_shared_definitions(
+            document.external_definitions = load_shared_definitions_from_directory(
                 *base_directory,
                 *document.shared_definitions
             );
@@ -410,6 +411,32 @@ ScenarioDocument import_scenario_yaml_impl(
 }
 
 }  // namespace
+
+namespace detail {
+
+ScenarioDocument refresh_shared_definitions_for_save(
+    const ScenarioDocument& document,
+    const std::filesystem::path& scenario_directory
+) {
+    ScenarioDocument refreshed = document;
+    if (!document.shared_definitions || document.shared_definitions->empty()) {
+        return refreshed;
+    }
+    try {
+        refreshed.external_definitions = load_shared_definitions_from_directory(
+            scenario_directory,
+            *document.shared_definitions
+        );
+    } catch (const ScenarioEditorError& error) {
+        throw ScenarioEditorError(
+            "could not validate the referenced shared definitions before saving: "
+            + std::string{error.what()}
+        );
+    }
+    return refreshed;
+}
+
+}  // namespace detail
 
 ScenarioDocument import_scenario_yaml(std::string_view source, std::string source_name) {
     return import_scenario_yaml_impl(source, std::move(source_name), nullptr);
