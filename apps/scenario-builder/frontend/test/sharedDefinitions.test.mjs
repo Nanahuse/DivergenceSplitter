@@ -327,6 +327,79 @@ test("local condition detector usage edits and resets its own literal override",
   });
 });
 
+test("missing optional detector field can be exposed from a local condition", () => {
+  const document = makeDocument();
+  document.definitions.detectors.push({
+    name: "shared_det_optional",
+    read_only: true,
+    external: true,
+    parameters: [
+      { name: "hash_size", default: 16 },
+      { name: "extra_threshold", default: 0.7 },
+    ],
+    detector: {
+      type: "difference_hash_similarity",
+      hash_size: { $param: "hash_size" },
+      extra_threshold: { $param: "extra_threshold" },
+    },
+    detector_resolved: {
+      type: "difference_hash_similarity",
+      hash_size: 16,
+      extra_threshold: 0.7,
+    },
+  });
+  document.definitions.conditions.push({
+    name: "local_detector_optional_cond",
+    read_only: false,
+    external: false,
+    parameters: [],
+    condition: {
+      type: "detected",
+      minimum_score: 0.9,
+      detector: { use: "shared_det_optional", with: { hash_size: 16 } },
+    },
+    condition_resolved: {
+      type: "detected",
+      minimum_score: 0.9,
+      detector: {
+        type: "difference_hash_similarity",
+        hash_size: 16,
+        extra_threshold: 0.7,
+      },
+    },
+  });
+  const rootPath = ["definitions", "conditions", "local_detector_optional_cond"];
+  const sent = [];
+  const roots = conditionInspectorRoots(document, "definition-condition", rootPath);
+  const actions = buildPropertyActions(
+    makeContext(document, rootPath, sent),
+    "definition-condition",
+    [],
+    roots,
+  );
+  const routing = buildDetectorUsageActions(
+    actions,
+    ["detector"],
+    roots.rawRoot.detector,
+    document.definitions.conditions.at(-1).condition_resolved.detector,
+    "shared_det_optional",
+  );
+  assert.equal(routing.nested.usageMode, true);
+  assert.equal(routing.nested.readOnly(["extra_threshold"]), false);
+  assert.equal(routing.nested.isExposed(["extra_threshold"]), false);
+  assert.equal(routing.nested.canExpose(["extra_threshold"]), true);
+  const control = exposureControl(routing.nested, ["extra_threshold"]);
+  assert.equal(control?.exposed, false);
+  assert.equal(control?.disabled, false);
+  control?.onChange(true);
+  assert.deepEqual(sent.at(-1), {
+    type: "expose_parameter",
+    kind: "condition",
+    name: "local_detector_optional_cond",
+    setting_path: ["detector", "extra_threshold"],
+  });
+});
+
 test("inline detector usage keeps its inline action available", () => {
   const document = makeDocument();
   addSharedDetector(document);
