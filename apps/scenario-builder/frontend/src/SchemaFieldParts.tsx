@@ -76,13 +76,19 @@ export function MissingOptionalFields({
       </div>
     );
   }
-  const current = missing.some((field) => field.name === selected)
+  const editableMissing = missing.filter((field) =>
+    !actions.readOnly([...path, field.name]),
+  );
+  if (editableMissing.length === 0) {
+    return null;
+  }
+  const current = editableMissing.some((field) => field.name === selected)
     ? selected
-    : missing[0].name;
+    : editableMissing[0].name;
   return (
     <div className="inline-form">
       <select value={current} onChange={(event) => setSelected(event.target.value)}>
-        {missing.map((field) => (
+        {editableMissing.map((field) => (
           <option key={field.name} value={field.name}>
             {field.name}
           </option>
@@ -90,7 +96,7 @@ export function MissingOptionalFields({
       </select>
       <button
         onClick={() => {
-          const field = missing.find((item) => item.name === current);
+          const field = editableMissing.find((item) => item.name === current);
           if (field) {
             actions.set([...path, field.name], structuredClone(field.default));
           }

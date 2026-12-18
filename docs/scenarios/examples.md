@@ -11,6 +11,7 @@
 - [複数のActionを順に実行する](#複数のactionを順に実行する)
 - [条件の継承で区間ごとの画像を指定](#条件の継承で区間ごとの画像を指定)
 - [明るい画面の出現回数を数える](#明るい画面の出現回数を数える)
+- [別ファイルの共通定義を使う](#別ファイルの共通定義を使う)
 
 各例を `.yaml` ファイルに保存し、Profileで指定します。映像が届き、BridgeがReadyになると判定を始めます。LiveSplitには、例の `splits` に合わせた区間数のテスト用Runを用意してください。
 
@@ -196,3 +197,36 @@ splits:
 ```
 
 この例では、2区間目を手動で操作します。
+
+## 別ファイルの共通定義を使う
+
+共通Conditionや共通Detectorを別のYAMLファイルにまとめ、シナリオから参照できます。シナリオ側では `shared_definitions` に参照先ファイルを指定し、参照先ファイルには `schema_version: 2` と `definitions` だけを記述します。
+
+参照先ファイル `shared-definitions.yaml`:
+
+```yaml
+schema_version: 2
+
+definitions:
+  conditions:
+    dark:
+      condition:
+        type: detected
+        minimum_score: 0.8
+        detector: {type: mean_brightness}
+```
+
+シナリオ `scenario.yaml`:
+
+```yaml
+schema_version: 2
+shared_definitions: shared-definitions.yaml
+
+start_condition: {type: elapsed, duration: 2s}
+splits:
+  - rules:
+      - condition: {use: dark}
+        action: split
+```
+
+相対パスはシナリオファイルと同じフォルダーから解決します。参照先ファイルの共通定義は読み取り専用で、Scenario Builder では編集できません。同じ名前の共通定義がシナリオ側にもある場合は読み込みに失敗します。

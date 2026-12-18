@@ -258,6 +258,7 @@ std::vector<std::optional<SplitDefinition>> parse_splits(const Value& value) {
 ScenarioDocument document_from_v2(scenario::v2::Document source) {
     ScenarioDocument document;
     document.definitions = std::move(source.definitions);
+    document.shared_definitions = std::move(source.shared_definitions);
     document.start_condition = ConditionUsage{std::move(source.start_condition)};
     if (source.reset_condition) {
         document.reset_condition = ConditionUsage{std::move(*source.reset_condition)};
@@ -267,18 +268,47 @@ ScenarioDocument document_from_v2(scenario::v2::Document source) {
     }
     document.splits = parse_splits(source.splits);
     document.extra_root = std::move(source.extra_root);
-    validate_scenario_document(document);
     return document;
 }
 
-}  // namespace
+std::string lower_extension(const std::filesystem::path& path) {
+    std::string extension = path_to_utf8(path.extension());
+    for (char& character : extension) {
+        if (character >= 'A' && character <= 'Z') {
+            character = static_cast<char>(character - 'A' + 'a');
+        }
+    }
+    return extension;
+}
 
-ScenarioDocument import_scenario_yaml(std::string_view source, std::string source_name) {
+std::string read_shared_file(const std::filesystem::path& path) {
+    std::ifstream stream{path, std::ios::binary};
+    if (!stream) {
+        throw ScenarioEditorError(
+            "could not open shared definitions file: " + path_to_utf8(path)
+        );
+    }
+    std::string source{
+        std::istreambuf_iterator<char>{stream},
+        std::istreambuf_iterator<char>{},
+    };
+    if (stream.bad()) {
+        throw ScenarioEditorError(
+            "could not read shared definitions file: " + path_to_utf8(path)
+        );
+    }
+    return source;
+}
+
+Value parse_yaml_root_value(
+    std::string_view source,
+    const std::string& source_name,
+    const std::string& subject
+) {
     const auto callbacks = yaml_callbacks();
     ryml::Tree tree{callbacks};
     ryml::EventHandlerTree handler{callbacks};
     ryml::Parser parser{&handler};
-    const std::string filename = std::move(source_name);
     std::string_view text = source;
     if (text.size() >= 3
         && static_cast<unsigned char>(text[0]) == 0xEF
@@ -288,7 +318,7 @@ ScenarioDocument import_scenario_yaml(std::string_view source, std::string sourc
     }
     ryml::parse_in_arena(
         &parser,
-        ryml::csubstr{filename.data(), filename.size()},
+        ryml::csubstr{source_name.data(), source_name.size()},
         ryml::csubstr{text.data(), text.size()},
         &tree
     );
@@ -296,7 +326,7 @@ ScenarioDocument import_scenario_yaml(std::string_view source, std::string sourc
     ConstNodeRef root = tree.crootref();
     if (root.is_stream()) {
         if (root.num_children() == 0) {
-            throw ScenarioEditorError("scenario must be a mapping");
+            throw ScenarioEditorError(subject + " must be a mapping");
         }
         root = root.first_child();
         while (!root.next_sibling().invalid()) {
@@ -304,12 +334,52 @@ ScenarioDocument import_scenario_yaml(std::string_view source, std::string sourc
         }
     }
     if (root.invalid() || !root.is_map()) {
-        throw ScenarioEditorError("scenario must be a mapping");
+        throw ScenarioEditorError(subject + " must be a mapping");
     }
     validate_and_resolve_yaml(tree, root);
+    return scenario::value_from_yaml(root);
+}
 
+scenario::v2::Definitions load_shared_definitions(
+    const std::filesystem::path& scenario_directory,
+    const std::string& reference
+) {
+    std::filesystem::path shared_path = path_from_utf8(reference);
+    if (shared_path.is_relative()) {
+        shared_path = scenario_directory / shared_path;
+    }
+    const std::string extension = lower_extension(shared_path);
+    if (extension != ".yaml" && extension != ".yml") {
+        throw ScenarioEditorError(
+            "shared definitions must be a .yaml or .yml file: " + reference
+        );
+    }
     try {
-        const Value value = scenario::value_from_yaml(root);
+        const std::string source = read_shared_file(shared_path);
+        const Value value = parse_yaml_root_value(
+            source,
+            path_to_utf8(shared_path),
+            "shared definitions"
+        );
+        return scenario::v2::parse_shared_definitions(value);
+    } catch (const ScenarioEditorError& error) {
+        throw ScenarioEditorError(
+            "shared definitions (" + path_to_utf8(shared_path) + "): " + error.what()
+        );
+    } catch (const std::exception& error) {
+        throw ScenarioEditorError(
+            "shared definitions (" + path_to_utf8(shared_path) + "): " + error.what()
+        );
+    }
+}
+
+ScenarioDocument import_scenario_yaml_impl(
+    std::string_view source,
+    std::string source_name,
+    const std::filesystem::path* base_directory
+) {
+    try {
+        const Value value = parse_yaml_root_value(source, source_name, "scenario");
         if (value.find("schema_version") == nullptr) {
             throw ScenarioEditorError(
                 "Scenario Builder requires YAML v2 (schema_version: 2). "
@@ -317,12 +387,32 @@ ScenarioDocument import_scenario_yaml(std::string_view source, std::string sourc
                 "into the builder is not implemented yet."
             );
         }
-        return document_from_v2(scenario::v2::parse_document(value));
+        auto document = document_from_v2(scenario::v2::parse_document(value));
+        if (document.shared_definitions) {
+            if (base_directory == nullptr) {
+                throw ScenarioEditorError(
+                    "shared_definitions cannot be resolved for an in-memory scenario; "
+                    "open the scenario from a file"
+                );
+            }
+            document.external_definitions = load_shared_definitions(
+                *base_directory,
+                *document.shared_definitions
+            );
+        }
+        validate_scenario_document(document);
+        return document;
     } catch (const ScenarioEditorError&) {
         throw;
     } catch (const std::exception& error) {
         throw ScenarioEditorError(error.what());
     }
+}
+
+}  // namespace
+
+ScenarioDocument import_scenario_yaml(std::string_view source, std::string source_name) {
+    return import_scenario_yaml_impl(source, std::move(source_name), nullptr);
 }
 
 ScenarioDocument load_scenario_document(const std::filesystem::path& path) {
@@ -337,7 +427,8 @@ ScenarioDocument load_scenario_document(const std::filesystem::path& path) {
     if (stream.bad()) {
         throw ScenarioEditorError("could not read scenario file: " + path_to_utf8(path));
     }
-    return import_scenario_yaml(source, path_to_utf8(path));
+    const auto base_directory = path.parent_path();
+    return import_scenario_yaml_impl(source, path_to_utf8(path), &base_directory);
 }
 
 }  // namespace divergencesplitter::scenario_editor

@@ -1,0 +1,850 @@
+#include "scenario_editor_test_helpers.hpp"
+
+#include "divergencesplitter/scenario/editor/workspace.hpp"
+
+#include <string_view>
+#include <vector>
+
+using namespace divergencesplitter::test::scenario_editor_helpers;
+
+namespace {
+
+constexpr const char* shared_common_yaml = R"(
+schema_version: 2
+definitions:
+  conditions:
+    wait:
+      parameters:
+        duration: 1s
+      condition:
+        type: elapsed
+        duration: {param: duration}
+    branch:
+      condition:
+        type: all
+        conditions:
+          - use: wait
+            with:
+              duration: 2s
+  detectors:
+    green:
+      detector:
+        type: color_range
+        lower: [0, 120, 0]
+        upper: [100, 255, 100]
+)";
+
+constexpr const char* shared_read_only_yaml = R"(
+schema_version: 2
+definitions:
+  conditions:
+    ext_child:
+      parameters:
+        child_duration: 1s
+      condition:
+        type: elapsed
+        duration: {param: child_duration}
+    ext_parent:
+      condition:
+        use: ext_child
+    ext_cond:
+      parameters:
+        duration: 1s
+      condition:
+        type: elapsed
+        duration: {param: duration}
+    ext_usage:
+      condition:
+        use: ext_cond
+        with:
+          duration: 2s
+    ext_list:
+      condition:
+        type: all
+        conditions:
+          - type: elapsed
+            duration: 2s
+    ext_detect:
+      condition:
+        type: detected
+        minimum_score: 0.5
+        detector:
+          use: ext_det
+  detectors:
+    ext_det:
+      parameters:
+        lower: [0, 120, 0]
+      detector:
+        type: color_range
+        lower: {param: lower}
+        upper: [100, 255, 100]
+)";
+
+nlohmann::json find_definition(
+    const nlohmann::json& state,
+    const char* kind,
+    std::string_view name
+) {
+    for (const auto& definition : state["document"]["definitions"][kind]) {
+        if (definition["name"].get<std::string>() == name) {
+            return definition;
+        }
+    }
+    ADD_FAILURE() << "definition was not found in editor state: " << name;
+    return nlohmann::json{};
+}
+
+nlohmann::json find_usage(const nlohmann::json& state, const nlohmann::json& usage_path) {
+    for (const auto& usage : state["document"]["condition_usages"]) {
+        if (usage["path"] == usage_path) {
+            return usage;
+        }
+    }
+    ADD_FAILURE() << "usage was not found in editor state: " << usage_path.dump();
+    return nlohmann::json{};
+}
+
+}  // namespace
+
+TEST(ScenarioEditorSharedDefinitions, LoadsExportsAndReportsState)
+{
+    TemporaryDirectory directory;
+    const auto shared_file = directory.path() / "shared.yaml";
+    write_text(shared_file, shared_common_yaml);
+    const auto scenario_file = directory.path() / "scenario.yaml";
+    write_text(scenario_file, R"(
+schema_version: 2
+shared_definitions: shared.yaml
+start_condition:
+  use: wait
+  with:
+    duration: 2s
+splits: []
+)");
+
+    const auto document = load_scenario_document(scenario_file);
+    ASSERT_TRUE(document.shared_definitions.has_value());
+    EXPECT_EQ(*document.shared_definitions, "shared.yaml");
+    EXPECT_TRUE(document.definitions.conditions.empty());
+    EXPECT_TRUE(document.definitions.detectors.empty());
+    ASSERT_EQ(document.external_definitions.conditions.size(), 2U);
+    ASSERT_EQ(document.external_definitions.detectors.size(), 1U);
+    const auto resolved = resolved_condition(document, document.start_condition->value);
+    EXPECT_EQ(scalar_setting(resolved, "duration"), "2s");
+
+    const auto exported = export_scenario_yaml(document);
+    EXPECT_NE(exported.find("shared_definitions"), std::string::npos);
+    EXPECT_EQ(exported.find("type: elapsed"), std::string::npos);
+    EXPECT_EQ(exported.find("color_range"), std::string::npos);
+    const auto exported_file = directory.path() / "exported.yaml";
+    write_text(exported_file, exported);
+    const auto reloaded = load_scenario_document(exported_file);
+    ASSERT_TRUE(reloaded.shared_definitions.has_value());
+    EXPECT_EQ(*reloaded.shared_definitions, "shared.yaml");
+    ASSERT_TRUE(reloaded.start_condition.has_value());
+    EXPECT_EQ(
+        scalar_setting(
+            resolved_condition(reloaded, reloaded.start_condition->value),
+            "duration"
+        ),
+        "2s"
+    );
+    ASSERT_EQ(reloaded.external_definitions.conditions.size(), 2U);
+    EXPECT_NO_THROW((void)load_scenario(exported_file));
+
+    auto session = open_editor_session(scenario_file);
+    const auto state = editor_state_json(session);
+    EXPECT_EQ(state["version"], 3);
+    EXPECT_EQ(state["document"]["shared_definitions"], "shared.yaml");
+
+    const auto wait = find_definition(state, "conditions", "wait");
+    EXPECT_EQ(wait["read_only"], true);
+    EXPECT_EQ(wait["external"], true);
+    EXPECT_EQ(wait["condition_resolved"]["duration"], "1s");
+    const auto branch = find_definition(state, "conditions", "branch");
+    EXPECT_EQ(branch["read_only"], true);
+    EXPECT_EQ(branch["external"], true);
+    const auto green = find_definition(state, "detectors", "green");
+    EXPECT_EQ(green["read_only"], true);
+    EXPECT_EQ(green["external"], true);
+    EXPECT_EQ(green["detector_resolved"]["type"], "color_range");
+
+    const auto start = find_usage(state, path({"start_condition"}));
+    EXPECT_EQ(start["name"], "wait");
+    EXPECT_EQ(start["read_only"], false);
+    EXPECT_EQ(start["resolved"]["duration"], "2s");
+    ASSERT_EQ(start["overrides"].size(), 1U);
+    EXPECT_EQ(start["overrides"][0]["default"], "1s");
+    EXPECT_EQ(start["overrides"][0]["value"], "2s");
+
+    const auto external_usage = find_usage(
+        state,
+        path({"definitions", "conditions", "branch", "conditions", 0})
+    );
+    EXPECT_EQ(external_usage["name"], "wait");
+    EXPECT_EQ(external_usage["read_only"], true);
+    EXPECT_EQ(external_usage["resolved"]["duration"], "2s");
+    ASSERT_EQ(external_usage["overrides"].size(), 1U);
+    EXPECT_EQ(external_usage["overrides"][0]["value"], "2s");
+}
+
+TEST(ScenarioEditorSharedDefinitions, LocalDefinitionsAndUsagesResolveExternalDefinitions)
+{
+    TemporaryDirectory directory;
+    write_text(directory.path() / "shared.yaml", shared_common_yaml);
+    const auto scenario_file = directory.path() / "scenario.yaml";
+    write_text(scenario_file, R"(
+schema_version: 2
+shared_definitions: shared.yaml
+definitions:
+  conditions:
+    local:
+      condition:
+        use: wait
+        with:
+          duration: 3s
+start_condition:
+  use: local
+splits: []
+)");
+    auto session = open_editor_session(scenario_file);
+    const auto state = editor_state_json(session);
+
+    const auto local = find_definition(state, "conditions", "local");
+    EXPECT_EQ(local["read_only"], false);
+    EXPECT_EQ(local["external"], false);
+    EXPECT_EQ(local["condition_resolved"]["duration"], "3s");
+    const auto wait = find_definition(state, "conditions", "wait");
+    EXPECT_EQ(wait["read_only"], true);
+    EXPECT_EQ(wait["external"], true);
+
+    const auto local_usage = find_usage(
+        state,
+        path({"definitions", "conditions", "local"})
+    );
+    EXPECT_EQ(local_usage["name"], "wait");
+    EXPECT_EQ(local_usage["read_only"], false);
+    EXPECT_EQ(local_usage["resolved"]["duration"], "3s");
+    ASSERT_EQ(local_usage["overrides"].size(), 1U);
+    EXPECT_EQ(local_usage["overrides"][0]["default"], "1s");
+    EXPECT_EQ(local_usage["overrides"][0]["value"], "3s");
+
+    const auto start = find_usage(state, path({"start_condition"}));
+    EXPECT_EQ(start["name"], "local");
+    EXPECT_EQ(start["read_only"], false);
+    EXPECT_EQ(start["resolved"]["duration"], "3s");
+}
+
+TEST(ScenarioEditorSharedDefinitions, RejectsMutationsOfExternalDefinitionsWithoutHistory)
+{
+    TemporaryDirectory directory;
+    write_text(directory.path() / "shared.yaml", shared_read_only_yaml);
+    const auto scenario_file = directory.path() / "scenario.yaml";
+    write_text(scenario_file, R"(
+schema_version: 2
+shared_definitions: shared.yaml
+definitions:
+  conditions:
+    local_alias:
+      condition:
+        use: ext_parent
+    local_usage:
+      condition:
+        use: ext_cond
+        with:
+          duration: 3s
+start_condition:
+  use: ext_cond
+  with:
+    duration: 2s
+splits:
+  - rules:
+      - condition:
+          type: detected
+          minimum_score: 0.9
+          detector:
+            use: ext_det
+        action: split
+)");
+    auto session = open_editor_session(scenario_file);
+    const auto before = editor_state_json(session);
+
+    struct RejectedCommand {
+        nlohmann::json command;
+        std::string_view expected;
+    };
+    const std::vector<RejectedCommand> rejected{
+        {
+            {
+                {"type", "set_value"},
+                {"path", path({"definitions", "conditions", "ext_cond", "condition", "duration"})},
+                {"value", "5s"},
+            },
+            "read-only",
+        },
+        {
+            {
+                {"type", "set_setting"},
+                {"path", path({"definitions", "conditions", "ext_cond", "condition"})},
+                {"key", "duration"},
+                {"value", "5s"},
+            },
+            "read-only",
+        },
+        {
+            {
+                {"type", "set_condition_type"},
+                {"path", path({"definitions", "conditions", "ext_cond", "condition"})},
+                {"value", "elapsed"},
+            },
+            "read-only",
+        },
+        {
+            {
+                {"type", "remove_setting"},
+                {"path", path({"definitions", "conditions", "ext_cond", "condition"})},
+                {"key", "duration"},
+            },
+            "read-only",
+        },
+        {
+            {
+                {"type", "set_detector_type"},
+                {"path", path({"definitions", "detectors", "ext_det", "detector"})},
+                {"value", "color_range"},
+            },
+            "read-only",
+        },
+        {
+            {
+                {"type", "set_setting"},
+                {"path", path({"definitions", "detectors", "ext_det", "detector"})},
+                {"key", "lower"},
+                {"value", nlohmann::json::array({0, 0, 0})},
+            },
+            "read-only",
+        },
+        {
+            {
+                {"type", "use_condition"},
+                {"path", path({"definitions", "conditions", "ext_list", "condition", "conditions", 0})},
+                {"name", "ext_cond"},
+            },
+            "read-only",
+        },
+        {
+            {
+                {"type", "inline_condition"},
+                {"path", path({"definitions", "conditions", "ext_list", "condition", "conditions", 0})},
+            },
+            "read-only",
+        },
+        {
+            {
+                {"type", "use_detector"},
+                {"path", path({"definitions", "conditions", "ext_list", "condition", "conditions", 0})},
+                {"name", "ext_det"},
+            },
+            "read-only",
+        },
+        {
+            {
+                {"type", "inline_detector"},
+                {"path", path({"definitions", "conditions", "ext_detect", "condition", "detector"})},
+            },
+            "read-only",
+        },
+        {
+            {
+                {"type", "extract_condition_definition"},
+                {"path", path({"definitions", "conditions", "ext_list", "condition", "conditions", 0})},
+                {"name", "extracted"},
+            },
+            "read-only",
+        },
+        {
+            {
+                {"type", "expose_parameter"},
+                {"kind", "condition"},
+                {"name", "ext_cond"},
+                {"setting_path", path({"duration"})},
+            },
+            "read-only",
+        },
+        {
+            {
+                {"type", "unexpose_parameter"},
+                {"kind", "condition"},
+                {"name", "ext_cond"},
+                {"setting_path", path({"duration"})},
+            },
+            "read-only",
+        },
+        {
+            {
+                {"type", "set_definition_setting"},
+                {"kind", "condition"},
+                {"name", "ext_cond"},
+                {"setting_path", path({"duration"})},
+                {"value", "4s"},
+            },
+            "read-only",
+        },
+        {
+            {
+                {"type", "remove_definition_setting"},
+                {"kind", "condition"},
+                {"name", "ext_cond"},
+                {"setting_path", path({"duration"})},
+            },
+            "read-only",
+        },
+        {
+            {
+                {"type", "expose_parameter"},
+                {"kind", "detector"},
+                {"name", "ext_det"},
+                {"setting_path", path({"lower"})},
+            },
+            "read-only",
+        },
+        {
+            {
+                {"type", "set_definition_setting"},
+                {"kind", "detector"},
+                {"name", "ext_det"},
+                {"setting_path", path({"lower"})},
+                {"value", nlohmann::json::array({0, 0, 0})},
+            },
+            "read-only",
+        },
+        {
+            {
+                {"type", "set_usage_setting"},
+                {"path", path({"definitions", "conditions", "ext_usage", "condition"})},
+                {"setting_path", path({"duration"})},
+                {"value", "4s"},
+            },
+            "read-only",
+        },
+        {
+            {
+                {"type", "reset_usage_setting"},
+                {"path", path({"definitions", "conditions", "ext_usage", "condition"})},
+                {"setting_path", path({"duration"})},
+            },
+            "read-only",
+        },
+        {
+            {
+                {"type", "set_detector_usage_setting"},
+                {"path", path({"definitions", "conditions", "ext_detect", "condition", "detector"})},
+                {"setting_path", path({"lower"})},
+                {"value", nlohmann::json::array({0, 0, 0})},
+            },
+            "read-only",
+        },
+        {
+            {
+                {"type", "reset_detector_usage_setting"},
+                {"path", path({"definitions", "conditions", "ext_detect", "condition", "detector"})},
+                {"setting_path", path({"lower"})},
+            },
+            "read-only",
+        },
+        {
+            {
+                {"type", "expose_parameter"},
+                {"kind", "condition"},
+                {"name", "local_alias"},
+                {"setting_path", path({"duration"})},
+            },
+            "read-only",
+        },
+        {
+            {
+                {"type", "create_condition_definition"},
+                {"name", "ext_cond"},
+                {"value", nlohmann::json{{"type", "elapsed"}, {"duration", "1s"}}},
+            },
+            "already exists",
+        },
+        {
+            {
+                {"type", "create_detector_definition"},
+                {"name", "ext_det"},
+                {"value", nlohmann::json{{"type", "mean_brightness"}}},
+            },
+            "already exists",
+        },
+        {
+            {
+                {"type", "rename_condition_definition"},
+                {"from", "ext_cond"},
+                {"to", "renamed_external"},
+            },
+            "read-only",
+        },
+        {
+            {
+                {"type", "rename_detector_definition"},
+                {"from", "ext_det"},
+                {"to", "renamed_external_detector"},
+            },
+            "read-only",
+        },
+        {
+            {
+                {"type", "rename_condition_definition"},
+                {"from", "local_usage"},
+                {"to", "ext_cond"},
+            },
+            "already exists",
+        },
+        {
+            {
+                {"type", "delete_condition_definition"},
+                {"name", "ext_cond"},
+            },
+            "read-only",
+        },
+        {
+            {
+                {"type", "delete_detector_definition"},
+                {"name", "ext_det"},
+            },
+            "read-only",
+        },
+    };
+
+    for (const auto& item : rejected) {
+        const auto description = item.command.dump();
+        try {
+            apply_editor_command(session, item.command);
+            FAIL() << "expected command rejection: " << description;
+        } catch (const ScenarioEditorError& error) {
+            EXPECT_NE(
+                std::string_view{error.what()}.find(item.expected),
+                std::string_view::npos
+            ) << description << ": " << error.what();
+        }
+        EXPECT_EQ(editor_state_json(session), before) << description;
+    }
+    EXPECT_TRUE(session.undo_stack.empty());
+    EXPECT_TRUE(session.redo_stack.empty());
+}
+
+TEST(ScenarioEditorSharedDefinitions, AllowsUsageOverridesAndLocalEditsAroundExternalDefinitions)
+{
+    TemporaryDirectory directory;
+    write_text(directory.path() / "shared.yaml", shared_read_only_yaml);
+    const auto scenario_file = directory.path() / "scenario.yaml";
+    write_text(scenario_file, R"(
+schema_version: 2
+shared_definitions: shared.yaml
+definitions:
+  conditions:
+    local_usage:
+      condition:
+        use: ext_cond
+        with:
+          duration: 3s
+start_condition:
+  use: ext_cond
+  with:
+    duration: 2s
+splits: []
+)");
+    auto session = open_editor_session(scenario_file);
+
+    apply_editor_command(session, nlohmann::json{
+        {"type", "set_usage_setting"},
+        {"path", path({"start_condition"})},
+        {"setting_path", path({"duration"})},
+        {"value", "5s"},
+    });
+    EXPECT_EQ(
+        scalar_setting(
+            resolved_condition(session.document, session.document.start_condition->value),
+            "duration"
+        ),
+        "5s"
+    );
+    apply_editor_command(session, nlohmann::json{
+        {"type", "reset_usage_setting"},
+        {"path", path({"start_condition"})},
+        {"setting_path", path({"duration"})},
+    });
+    EXPECT_EQ(
+        scalar_setting(
+            resolved_condition(session.document, session.document.start_condition->value),
+            "duration"
+        ),
+        "1s"
+    );
+
+    apply_editor_command(session, nlohmann::json{
+        {"type", "expose_parameter"},
+        {"kind", "condition"},
+        {"name", "local_usage"},
+        {"setting_path", path({"duration"})},
+    });
+    auto* local_usage = find_condition_definition(session.document, "local_usage");
+    ASSERT_NE(local_usage, nullptr);
+    EXPECT_EQ(local_usage->parameters.size(), 1U);
+    apply_editor_command(session, nlohmann::json{
+        {"type", "set_definition_setting"},
+        {"kind", "condition"},
+        {"name", "local_usage"},
+        {"setting_path", path({"duration"})},
+        {"value", "6s"},
+    });
+    EXPECT_EQ(
+        scalar_setting(
+            resolved_condition(
+                session.document,
+                Value::make_mapping({{"use", Value::make_scalar("local_usage")}})
+            ),
+            "duration"
+        ),
+        "6s"
+    );
+
+    apply_editor_command(session, nlohmann::json{
+        {"type", "create_condition_definition"},
+        {"name", "new_local"},
+        {"value", nlohmann::json{{"type", "elapsed"}, {"duration", "1s"}}},
+    });
+    apply_editor_command(session, nlohmann::json{
+        {"type", "rename_condition_definition"},
+        {"from", "new_local"},
+        {"to", "renamed_local"},
+    });
+    apply_editor_command(session, nlohmann::json{
+        {"type", "delete_condition_definition"},
+        {"name", "renamed_local"},
+    });
+
+    apply_editor_command(session, nlohmann::json{
+        {"type", "set_value"},
+        {"path", path({"start_condition"})},
+        {"value", nlohmann::json{
+            {"type", "detected"},
+            {"minimum_score", 0.5},
+            {"detector", nlohmann::json{{"type", "mean_brightness"}}},
+        }},
+    });
+    apply_editor_command(session, nlohmann::json{
+        {"type", "use_detector"},
+        {"path", path({"start_condition", "detector"})},
+        {"name", "ext_det"},
+    });
+    EXPECT_EQ(
+        session.document.start_condition->value.find("detector")->find("use")->scalar,
+        "ext_det"
+    );
+    EXPECT_NO_THROW((void)editor_state_json(session));
+}
+
+TEST(ScenarioEditorSharedDefinitions, ReportsImportAndLoadErrors)
+{
+    TemporaryDirectory directory;
+    const auto scenario_file = directory.path() / "scenario.yaml";
+    write_text(scenario_file, R"(
+schema_version: 2
+shared_definitions: shared.yaml
+start_condition: {type: elapsed, duration: 1s}
+splits: []
+)");
+    EXPECT_THROW(
+        (void)import_scenario_yaml(read_text(scenario_file), "memory.yaml"),
+        ScenarioEditorError
+    );
+    try {
+        (void)import_scenario_yaml(read_text(scenario_file), "memory.yaml");
+    } catch (const ScenarioEditorError& error) {
+        EXPECT_NE(
+            std::string_view{error.what()}.find("in-memory scenario"),
+            std::string_view::npos
+        ) << error.what();
+    }
+    try {
+        (void)load_scenario_document(scenario_file);
+        FAIL() << "expected missing shared definitions error";
+    } catch (const ScenarioEditorError& error) {
+        EXPECT_NE(
+            std::string_view{error.what()}.find("shared definitions file"),
+            std::string_view::npos
+        ) << error.what();
+    }
+
+    write_text(directory.path() / "shared.txt", "schema_version: 2\ndefinitions: {}\n");
+    write_text(scenario_file, R"(
+schema_version: 2
+shared_definitions: shared.txt
+start_condition: {type: elapsed, duration: 1s}
+splits: []
+)");
+    try {
+        (void)load_scenario_document(scenario_file);
+        FAIL() << "expected non-YAML shared definitions error";
+    } catch (const ScenarioEditorError& error) {
+        EXPECT_NE(
+            std::string_view{error.what()}.find("must be a .yaml or .yml file"),
+            std::string_view::npos
+        ) << error.what();
+    }
+
+    write_text(directory.path() / "nested.yaml", R"(
+schema_version: 2
+shared_definitions: other.yaml
+definitions:
+  conditions:
+    nested:
+      condition: {type: elapsed, duration: 1s}
+)");
+    write_text(scenario_file, R"(
+schema_version: 2
+shared_definitions: nested.yaml
+start_condition: {type: elapsed, duration: 1s}
+splits: []
+)");
+    try {
+        (void)load_scenario_document(scenario_file);
+        FAIL() << "expected nested shared definitions error";
+    } catch (const ScenarioEditorError& error) {
+        EXPECT_NE(
+            std::string_view{error.what()}.find(
+                "cannot reference another shared definitions file"
+            ),
+            std::string_view::npos
+        ) << error.what();
+    }
+
+    write_text(directory.path() / "duplicate.yaml", R"(
+schema_version: 2
+definitions:
+  conditions:
+    wait:
+      condition: {type: elapsed, duration: 1s}
+)");
+    write_text(scenario_file, R"(
+schema_version: 2
+shared_definitions: duplicate.yaml
+definitions:
+  conditions:
+    wait:
+      condition: {type: elapsed, duration: 2s}
+start_condition: {use: wait}
+splits: []
+)");
+    try {
+        (void)load_scenario_document(scenario_file);
+        FAIL() << "expected duplicate definition error";
+    } catch (const ScenarioEditorError& error) {
+        EXPECT_NE(
+            std::string_view{error.what()}.find("condition definition is duplicated: wait"),
+            std::string_view::npos
+        ) << error.what();
+    }
+
+    write_text(directory.path() / "uses_local.yaml", R"(
+schema_version: 2
+definitions:
+  conditions:
+    remote:
+      condition: {use: local_only}
+)");
+    write_text(scenario_file, R"(
+schema_version: 2
+shared_definitions: uses_local.yaml
+definitions:
+  conditions:
+    local_only:
+      condition: {type: elapsed, duration: 1s}
+start_condition: {use: remote}
+splits: []
+)");
+    try {
+        (void)load_scenario_document(scenario_file);
+        FAIL() << "expected external definition validation error";
+    } catch (const ScenarioEditorError& error) {
+        EXPECT_NE(
+            std::string_view{error.what()}.find(
+                "condition definition was not found: local_only"
+            ),
+            std::string_view::npos
+        ) << error.what();
+    }
+}
+
+TEST(ScenarioEditorSharedDefinitions, ResolvesAbsoluteSharedDefinitionsPath)
+{
+    TemporaryDirectory directory;
+    const auto shared_file = directory.path() / "shared.yaml";
+    write_text(shared_file, shared_common_yaml);
+    const auto scenario_file = directory.path() / "scenario.yaml";
+    write_text(
+        scenario_file,
+        "schema_version: 2\n"
+        "shared_definitions: '" + path_to_utf8(shared_file) + "'\n"
+        "start_condition: {use: wait}\n"
+        "splits: []\n"
+    );
+    const auto document = load_scenario_document(scenario_file);
+    ASSERT_TRUE(document.start_condition.has_value());
+    EXPECT_EQ(
+        scalar_setting(
+            resolved_condition(document, document.start_condition->value),
+            "duration"
+        ),
+        "1s"
+    );
+}
+
+TEST(ScenarioEditorSharedDefinitions, ValidatesAssetReferencesInReferencedDefinitions)
+{
+    TemporaryDirectory directory;
+    ScenarioWorkspace workspace;
+    workspace.open(directory.path());
+    write_image(workspace.asset_directory() / "ok.png");
+    const auto shared_file = directory.path() / "shared.yaml";
+    write_text(shared_file, R"(
+schema_version: 2
+definitions:
+  detectors:
+    reference_detector:
+      detector:
+        type: template_match
+        reference: Asset/ok.png
+)");
+    const auto scenario_file = directory.path() / "scenario.yaml";
+    write_text(scenario_file, R"(
+schema_version: 2
+shared_definitions: shared.yaml
+start_condition: {type: elapsed, duration: 1s}
+splits: []
+)");
+    auto session = open_editor_session(scenario_file, workspace.root());
+    EXPECT_NO_THROW(save_editor_session(session, scenario_file));
+
+    write_text(shared_file, R"(
+schema_version: 2
+definitions:
+  detectors:
+    reference_detector:
+      detector:
+        type: template_match
+        reference: Asset/missing.png
+)");
+    auto invalid = open_editor_session(scenario_file, workspace.root());
+    try {
+        save_editor_session(invalid, scenario_file);
+        FAIL() << "expected invalid external asset reference error";
+    } catch (const ScenarioEditorError& error) {
+        EXPECT_NE(
+            std::string_view{error.what()}.find("Asset/missing.png"),
+            std::string_view::npos
+        ) << error.what();
+    }
+}

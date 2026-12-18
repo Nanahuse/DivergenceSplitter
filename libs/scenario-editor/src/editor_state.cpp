@@ -219,13 +219,22 @@ nlohmann::json condition_usage_json(
     const std::string& owner_name,
     const Path& absolute_base,
     const Path& relative_path,
-    const Value& usage
+    const Value& usage,
+    bool read_only
 ) {
     const auto* use = usage.find("use");
     if (use == nullptr || !use->is_scalar()) {
         return nullptr;
     }
     auto* definition = find_condition_definition(document, use->scalar);
+    bool target_read_only = false;
+    if (definition == nullptr) {
+        definition = scenario::v2::find_condition(
+            document.external_definitions,
+            use->scalar
+        );
+        target_read_only = definition != nullptr;
+    }
     if (definition == nullptr) {
         return nullptr;
     }
@@ -234,12 +243,14 @@ nlohmann::json condition_usage_json(
         definition->name,
         &definition->condition,
         &definition->parameters,
+        target_read_only,
     };
 
+    const auto definitions = effective_definitions(document);
     Value resolved_parent = owner_name.empty()
-        ? scenario::v2::resolve_condition(document.definitions, root)
+        ? scenario::v2::resolve_condition(definitions, root)
         : scenario::v2::resolve_condition(
-            document.definitions,
+            definitions,
             Value::make_mapping({{"use", Value::make_scalar(owner_name)}})
         );
 
@@ -249,11 +260,11 @@ nlohmann::json condition_usage_json(
         Value* modified_usage = traverse(&modified_root, relative_path, 0);
         modified_usage->erase("with");
         default_parent = scenario::v2::resolve_condition(
-            document.definitions,
+            definitions,
             modified_root
         );
     } else {
-        scenario::v2::Definitions modified_definitions = document.definitions;
+        scenario::v2::Definitions modified_definitions = definitions;
         auto* modified_definition = scenario::v2::find_condition(
             modified_definitions,
             owner_name
@@ -316,6 +327,7 @@ nlohmann::json condition_usage_json(
     return nlohmann::json{
         {"path", path_to_json(append_path(absolute_base, relative_path))},
         {"name", definition->name},
+        {"read_only", read_only},
         {"resolved", value_to_json(resolved == nullptr ? null_value : *resolved)},
         {"default_resolved", value_to_json(
             default_resolved == nullptr ? null_value : *default_resolved
@@ -329,6 +341,7 @@ void append_condition_usages(
     const Value& root,
     const std::string& owner_name,
     const Path& absolute_base,
+    bool read_only,
     nlohmann::json& result
 ) {
     std::vector<std::pair<const Value*, Path>> usages;
@@ -340,7 +353,8 @@ void append_condition_usages(
             owner_name,
             absolute_base,
             relative_path,
-            *usage
+            *usage,
+            read_only
         );
         if (!entry.is_null()) {
             result.push_back(std::move(entry));
@@ -360,6 +374,21 @@ nlohmann::json condition_usages_json(ScenarioDocument& document) {
                 PathToken{false, 0, "conditions"},
                 PathToken{false, 0, definition.name},
             },
+            false,
+            result
+        );
+    }
+    for (const auto& definition : document.external_definitions.conditions) {
+        append_condition_usages(
+            document,
+            definition.condition,
+            definition.name,
+            Path{
+                PathToken{false, 0, "definitions"},
+                PathToken{false, 0, "conditions"},
+                PathToken{false, 0, definition.name},
+            },
+            true,
             result
         );
     }
@@ -369,6 +398,7 @@ nlohmann::json condition_usages_json(ScenarioDocument& document) {
             document.start_condition->value,
             "",
             Path{PathToken{false, 0, "start_condition"}},
+            false,
             result
         );
     }
@@ -378,6 +408,7 @@ nlohmann::json condition_usages_json(ScenarioDocument& document) {
             document.reset_condition->value,
             "",
             Path{PathToken{false, 0, "reset_condition"}},
+            false,
             result
         );
     }
@@ -387,6 +418,7 @@ nlohmann::json condition_usages_json(ScenarioDocument& document) {
             document.incomplete_condition->value,
             "",
             Path{PathToken{false, 0, "incomplete_condition"}},
+            false,
             result
         );
     }
@@ -415,6 +447,7 @@ nlohmann::json condition_usages_json(ScenarioDocument& document) {
                         rule.sequence_rules[step_index].condition.value,
                         "",
                         path,
+                        false,
                         result
                     );
                 }
@@ -431,6 +464,7 @@ nlohmann::json condition_usages_json(ScenarioDocument& document) {
                     rule.rule.condition.value,
                     "",
                     path,
+                    false,
                     result
                 );
             }
@@ -467,10 +501,11 @@ nlohmann::json resolved_usage_json(
 nlohmann::json editor_state_json(const EditorSession& session) {
     ScenarioDocument metadata_document = session.document;
     const nlohmann::json condition_usages = condition_usages_json(metadata_document);
+    const auto definitions = effective_definitions(session.document);
     nlohmann::json condition_definitions = nlohmann::json::array();
     for (const auto& definition : session.document.definitions.conditions) {
         const auto resolved = scenario::v2::resolve_condition(
-            session.document.definitions,
+            definitions,
             Value::make_mapping({{"use", Value::make_scalar(definition.name)}})
         );
         condition_definitions.push_back(nlohmann::json{
@@ -478,12 +513,28 @@ nlohmann::json editor_state_json(const EditorSession& session) {
             {"parameters", parameters_json(definition.parameters)},
             {"condition", value_to_json(definition.condition)},
             {"condition_resolved", value_to_json(resolved)},
+            {"read_only", false},
+            {"external", false},
+        });
+    }
+    for (const auto& definition : session.document.external_definitions.conditions) {
+        const auto resolved = scenario::v2::resolve_condition(
+            session.document.external_definitions,
+            Value::make_mapping({{"use", Value::make_scalar(definition.name)}})
+        );
+        condition_definitions.push_back(nlohmann::json{
+            {"name", definition.name},
+            {"parameters", parameters_json(definition.parameters)},
+            {"condition", value_to_json(definition.condition)},
+            {"condition_resolved", value_to_json(resolved)},
+            {"read_only", true},
+            {"external", true},
         });
     }
     nlohmann::json detector_definitions = nlohmann::json::array();
     for (const auto& definition : session.document.definitions.detectors) {
         const auto resolved = scenario::v2::resolve_detector(
-            session.document.definitions,
+            definitions,
             Value::make_mapping({{"use", Value::make_scalar(definition.name)}})
         );
         detector_definitions.push_back(nlohmann::json{
@@ -491,6 +542,22 @@ nlohmann::json editor_state_json(const EditorSession& session) {
             {"parameters", parameters_json(definition.parameters)},
             {"detector", value_to_json(definition.detector)},
             {"detector_resolved", value_to_json(resolved)},
+            {"read_only", false},
+            {"external", false},
+        });
+    }
+    for (const auto& definition : session.document.external_definitions.detectors) {
+        const auto resolved = scenario::v2::resolve_detector(
+            session.document.external_definitions,
+            Value::make_mapping({{"use", Value::make_scalar(definition.name)}})
+        );
+        detector_definitions.push_back(nlohmann::json{
+            {"name", definition.name},
+            {"parameters", parameters_json(definition.parameters)},
+            {"detector", value_to_json(definition.detector)},
+            {"detector_resolved", value_to_json(resolved)},
+            {"read_only", true},
+            {"external", true},
         });
     }
     nlohmann::json splits = nlohmann::json::array();
@@ -514,6 +581,9 @@ nlohmann::json editor_state_json(const EditorSession& session) {
     nlohmann::json document = nlohmann::json{
         {"path", path_to_utf8(session.path)},
         {"dirty", session.dirty},
+        {"shared_definitions", session.document.shared_definitions
+                ? nlohmann::json(*session.document.shared_definitions)
+                : nlohmann::json(nullptr)},
         {"extra_root", std::move(extra_root)},
         {"condition_usages", condition_usages},
         {"definitions", nlohmann::json{

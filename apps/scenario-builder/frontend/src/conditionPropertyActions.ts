@@ -1,5 +1,7 @@
 import {
   conditionDefinitionByName,
+  detectorDefinitionByName,
+  isDefinitionReadOnly,
   pathKey,
   sharedUseWith,
   valueAtPath,
@@ -13,14 +15,14 @@ import {
   type ScenarioDocument,
   type SharedDetectorDefinition,
   type WorkspaceInfo,
-} from "./model";
+} from "./model.ts";
 import {
   conditionUsageName,
   nestedConditionUsageExposure,
   type ConditionInspectorMode,
   type ConditionInspectorRoots,
   type NestedConditionRootMode,
-} from "./conditionExposure";
+} from "./conditionExposure.ts";
 
 export interface PropertyActions {
   schema: EditorSchema;
@@ -72,6 +74,12 @@ export function buildPropertyActions(
   const usageName = conditionUsageName(rawUsage);
   const usageMode = mode === "usage-condition";
   const definitionMode = mode === "definition-condition" || mode === "definition-detector";
+  const definitionInfo = mode === "definition-condition"
+    ? conditionDefinitionByName(document, definitionName)
+    : mode === "definition-detector"
+      ? detectorDefinitionByName(document, definitionName)
+      : undefined;
+  const definitionReadOnly = isDefinitionReadOnly(definitionInfo);
   const exposure = mode === "definition-condition"
     ? definitionExposureInfo(document, "condition", definitionName)
     : mode === "definition-detector"
@@ -90,6 +98,9 @@ export function buildPropertyActions(
   }
   const absolute = (path: Path) => [...rootPath, ...path];
   const readOnly = (path: Path) => {
+    if (definitionReadOnly) {
+      return true;
+    }
     const exposed = exposure?.exposed.has(pathKey(path)) ?? false;
     if (usageMode) {
       return !exposed;
@@ -101,7 +112,7 @@ export function buildPropertyActions(
   };
   const isExposed = (path: Path) => exposure?.exposed.has(pathKey(path)) ?? false;
   const canExpose = (path: Path) => {
-    if (!definitionMode || !exposure) {
+    if (definitionReadOnly || !definitionMode || !exposure) {
       return false;
     }
     if (isNestedExposurePath(exposure, path)) {
@@ -110,7 +121,7 @@ export function buildPropertyActions(
     return true;
   };
   const structureEditable = (path: Path) => (
-    !usageMode && !isNestedExposurePath(exposure, path)
+    !definitionReadOnly && !usageMode && !isNestedExposurePath(exposure, path)
   );
   const actions: PropertyActions = {
     schema,
@@ -191,7 +202,7 @@ export function buildPropertyActions(
     readOnly,
     isExposed,
     canExpose,
-    toggleExposure: definitionMode
+    toggleExposure: definitionMode && !definitionReadOnly
       ? (path, exposed) => {
           if (!exposed && !window.confirm(
             "公開を解除すると、使用箇所の個別設定は既定値に戻ります。解除しますか？",
@@ -207,7 +218,7 @@ export function buildPropertyActions(
         }
       : undefined,
     structureEditable,
-    changeConditionType: mode === "usage-condition"
+    changeConditionType: mode === "usage-condition" || definitionReadOnly
       ? undefined
       : (type) => {
           sendCommand({
@@ -216,7 +227,7 @@ export function buildPropertyActions(
             value: type,
           });
         },
-    changeDetectorType: mode === "usage-condition"
+    changeDetectorType: mode === "usage-condition" || definitionReadOnly
       ? undefined
       : (path, type) => {
           sendCommand({
@@ -225,17 +236,17 @@ export function buildPropertyActions(
             value: type,
           });
         },
-    useDetector: mode === "usage-condition"
+    useDetector: mode === "usage-condition" || definitionReadOnly
       ? undefined
       : (path, name) => {
           sendCommand({ type: "use_detector", path: absolute(path), name });
         },
-    inlineDetector: mode === "usage-condition"
+    inlineDetector: mode === "usage-condition" || definitionReadOnly
       ? undefined
       : (path) => {
           sendCommand({ type: "inline_detector", path: absolute(path) });
         },
-    setDetectorUsage: mode === "usage-condition"
+    setDetectorUsage: mode === "usage-condition" || definitionReadOnly
       ? undefined
       : (path, settingPath, next) => {
           sendCommand({
@@ -245,7 +256,7 @@ export function buildPropertyActions(
             value: next,
           });
         },
-    resetDetectorUsage: mode === "usage-condition"
+    resetDetectorUsage: mode === "usage-condition" || definitionReadOnly
       ? undefined
       : (path, settingPath) => {
           sendCommand({
@@ -280,6 +291,10 @@ export function buildNestedConditionUsageActions(
   const parentExposed = exposure.parentExposed;
   const childExposed = exposure.childExposed;
   const overrides = exposure.overrides;
+  const parentDefinition = rootMode === "definition-condition"
+    ? conditionDefinitionByName(document, String(rootPath[2] ?? ""))
+    : undefined;
+  const parentReadOnly = isDefinitionReadOnly(parentDefinition);
 
   return {
     schema,
@@ -293,15 +308,20 @@ export function buildNestedConditionUsageActions(
     document,
     rawValue: (path) => valueAtPath(childDefinition?.condition, path),
     set: (path, next) => {
+      if (parentReadOnly) {
+        return;
+      }
       const command = exposure.writeCommand(path, next);
       if (command) {
         sendCommand(command);
       }
     },
-    readOnly: (path) => !(parentExposed(path) || childExposed(path)),
-    isExposed: parentExposed,
+    readOnly: (path) => (
+      parentReadOnly || !(parentExposed(path) || childExposed(path))
+    ),
+    isExposed: parentReadOnly ? () => false : parentExposed,
     canExpose: (path) => {
-      if (!parentExposure) {
+      if (parentReadOnly || !parentExposure) {
         return false;
       }
       const fullPath = parentPath(path);
@@ -310,7 +330,7 @@ export function buildNestedConditionUsageActions(
       }
       return true;
     },
-    toggleExposure: parentExposure
+    toggleExposure: parentExposure && !parentReadOnly
       ? (path, exposed) => {
           if (!exposed && !window.confirm(
             "公開を解除すると、使用箇所の個別設定は既定値に戻ります。解除しますか？",
@@ -326,11 +346,13 @@ export function buildNestedConditionUsageActions(
         }
       : undefined,
     structureEditable: () => false,
-    reset: (path) => {
-      const command = exposure.resetCommand(path);
-      if (command) {
-        sendCommand(command);
-      }
-    },
+    reset: parentReadOnly
+      ? undefined
+      : (path) => {
+          const command = exposure.resetCommand(path);
+          if (command) {
+            sendCommand(command);
+          }
+        },
   };
 }

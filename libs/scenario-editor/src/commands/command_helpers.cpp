@@ -285,6 +285,11 @@ Value* resolve_path(ScenarioDocument& document, const Path& path) {
             throw ScenarioEditorError("definitions path must use conditions or detectors");
         }
         DefinitionRef definition = require_definition(document, kind, name.key);
+        if (definition.readOnly) {
+            throw ScenarioEditorError(
+                "referenced shared definitions are read-only: " + definition.name
+            );
+        }
         if (path.size() == 3) {
             return definition.root;
         }
@@ -377,27 +382,51 @@ DefinitionRef require_definition(
     const std::string& name
 ) {
     if (kind == DefinitionKind::condition) {
-        auto* definition = find_condition_definition(document, name);
-        if (definition == nullptr) {
-            throw ScenarioEditorError("condition definition was not found: " + name);
+        if (auto* definition = find_condition_definition(document, name)) {
+            return DefinitionRef{
+                kind,
+                definition->name,
+                &definition->condition,
+                &definition->parameters,
+                false,
+            };
         }
+        if (auto* definition = scenario::v2::find_condition(
+                document.external_definitions,
+                name
+            )) {
+            return DefinitionRef{
+                kind,
+                definition->name,
+                &definition->condition,
+                &definition->parameters,
+                true,
+            };
+        }
+        throw ScenarioEditorError("condition definition was not found: " + name);
+    }
+    if (auto* definition = find_detector_definition(document, name)) {
         return DefinitionRef{
             kind,
             definition->name,
-            &definition->condition,
+            &definition->detector,
             &definition->parameters,
+            false,
         };
     }
-    auto* definition = find_detector_definition(document, name);
-    if (definition == nullptr) {
-        throw ScenarioEditorError("detector definition was not found: " + name);
+    if (auto* definition = scenario::v2::find_detector(
+            document.external_definitions,
+            name
+        )) {
+        return DefinitionRef{
+            kind,
+            definition->name,
+            &definition->detector,
+            &definition->parameters,
+            true,
+        };
     }
-    return DefinitionRef{
-        kind,
-        definition->name,
-        &definition->detector,
-        &definition->parameters,
-    };
+    throw ScenarioEditorError("detector definition was not found: " + name);
 }
 
 void visit_definition_usages(
@@ -448,7 +477,15 @@ Value instantiate_condition_once(ScenarioDocument& document, const Value& usage)
     }
     auto* definition = find_condition_definition(document, use->scalar);
     if (definition == nullptr) {
-        if (find_detector_definition(document, use->scalar) != nullptr) {
+        definition = scenario::v2::find_condition(
+            document.external_definitions,
+            use->scalar
+        );
+    }
+    if (definition == nullptr) {
+        if (find_detector_definition(document, use->scalar) != nullptr
+            || scenario::v2::find_detector(document.external_definitions, use->scalar)
+                != nullptr) {
             throw ScenarioEditorError(
                 "condition use refers to a detector definition: " + use->scalar
             );
@@ -508,8 +545,8 @@ void create_definition(
         throw ScenarioEditorError(prefix + " names must not be empty");
     }
     const bool exists = kind == DefinitionKind::condition
-        ? find_condition_definition(document, name) != nullptr
-        : find_detector_definition(document, name) != nullptr;
+        ? find_effective_condition(document, name) != nullptr
+        : find_effective_detector(document, name) != nullptr;
     if (exists) {
         throw ScenarioEditorError(prefix + " already exists: " + name);
     }
@@ -549,18 +586,32 @@ void rename_definition(
     if (kind == DefinitionKind::condition) {
         auto* definition = find_condition_definition(document, from);
         if (definition == nullptr) {
+            if (scenario::v2::find_condition(document.external_definitions, from)
+                != nullptr) {
+                throw ScenarioEditorError(
+                    prefix + " is read-only because it comes from referenced "
+                    "shared definitions: " + from
+                );
+            }
             throw ScenarioEditorError(prefix + " was not found: " + from);
         }
-        if (find_condition_definition(document, to) != nullptr) {
+        if (find_effective_condition(document, to) != nullptr) {
             throw ScenarioEditorError(prefix + " already exists: " + to);
         }
         definition->name = to;
     } else {
         auto* definition = find_detector_definition(document, from);
         if (definition == nullptr) {
+            if (scenario::v2::find_detector(document.external_definitions, from)
+                != nullptr) {
+                throw ScenarioEditorError(
+                    prefix + " is read-only because it comes from referenced "
+                    "shared definitions: " + from
+                );
+            }
             throw ScenarioEditorError(prefix + " was not found: " + from);
         }
-        if (find_detector_definition(document, to) != nullptr) {
+        if (find_effective_detector(document, to) != nullptr) {
             throw ScenarioEditorError(prefix + " already exists: " + to);
         }
         definition->name = to;
@@ -575,6 +626,20 @@ void delete_definition(
 ) {
     const std::string name = command.at("name").get<std::string>();
     const std::string prefix = std::string(definition_kind_name(kind)) + " definition";
+    const bool local_exists = kind == DefinitionKind::condition
+        ? find_condition_definition(document, name) != nullptr
+        : find_detector_definition(document, name) != nullptr;
+    if (!local_exists) {
+        const bool external_exists = kind == DefinitionKind::condition
+            ? scenario::v2::find_condition(document.external_definitions, name) != nullptr
+            : scenario::v2::find_detector(document.external_definitions, name) != nullptr;
+        if (external_exists) {
+            throw ScenarioEditorError(
+                prefix + " is read-only because it comes from referenced "
+                "shared definitions: " + name
+            );
+        }
+    }
     if (count_definition_uses(document, kind, name) != 0) {
         throw ScenarioEditorError(prefix + " is still in use: " + name);
     }

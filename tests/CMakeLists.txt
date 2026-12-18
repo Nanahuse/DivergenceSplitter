@@ -58,6 +58,7 @@ add_executable(divergencesplitter_scenario_editor_tests
     scenario-editor/scenario_editor_limits_tests.cpp
     scenario-editor/scenario_editor_parameter_tests.cpp
     scenario-editor/scenario_editor_rules_tests.cpp
+    scenario-editor/scenario_editor_shared_definitions_tests.cpp
     scenario-editor/scenario_editor_state_tests.cpp
 )
 target_compile_features(divergencesplitter_scenario_editor_tests PRIVATE cxx_std_23)

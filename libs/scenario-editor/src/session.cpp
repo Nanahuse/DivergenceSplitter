@@ -47,11 +47,12 @@ void validate_asset_references(
         }
     };
 
+    const auto definitions = effective_definitions(document);
     for (const auto& definition : document.definitions.conditions) {
         scan(
             scan,
             scenario::v2::resolve_condition(
-                document.definitions,
+                definitions,
                 Value::make_mapping({{"use", Value::make_scalar(definition.name)}})
             )
         );
@@ -60,7 +61,25 @@ void validate_asset_references(
         scan(
             scan,
             scenario::v2::resolve_detector(
-                document.definitions,
+                definitions,
+                Value::make_mapping({{"use", Value::make_scalar(definition.name)}})
+            )
+        );
+    }
+    for (const auto& definition : document.external_definitions.conditions) {
+        scan(
+            scan,
+            scenario::v2::resolve_condition(
+                document.external_definitions,
+                Value::make_mapping({{"use", Value::make_scalar(definition.name)}})
+            )
+        );
+    }
+    for (const auto& definition : document.external_definitions.detectors) {
+        scan(
+            scan,
+            scenario::v2::resolve_detector(
+                document.external_definitions,
                 Value::make_mapping({{"use", Value::make_scalar(definition.name)}})
             )
         );

@@ -76,6 +76,12 @@ std::string export_scenario_yaml(const ScenarioDocument& document) {
 
     Value root = Value::make_mapping();
     root.set("schema_version", Value::make_scalar("2"));
+    if (document.shared_definitions) {
+        root.set(
+            "shared_definitions",
+            Value::make_scalar(*document.shared_definitions)
+        );
+    }
     Value definitions = definitions_value(document);
     if (!definitions.mapping.empty()) {
         root.set("definitions", std::move(definitions));
