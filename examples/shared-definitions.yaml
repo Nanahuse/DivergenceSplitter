@@ -4,7 +4,7 @@ definitions:
   conditions:
     course_finish:
       parameters:
-        course_image: assets/default.png
+        course_image: Asset/reference.ppm
       condition:
         type: then
         conditions:

@@ -8,7 +8,10 @@ import {
   buildPropertyActions,
   parentDetectorActionsRequired,
 } from "../src/conditionPropertyActions.ts";
-import { exposureControl } from "../src/conditionSettingsUtils.ts";
+import {
+  exposureControl,
+  schemaFieldRemoveControl,
+} from "../src/conditionSettingsUtils.ts";
 import { isDefinitionReadOnly, pathKey } from "../src/model.ts";
 
 const schema = { conditionFields: {}, detectorFields: {} };
@@ -67,10 +70,10 @@ function makeDocument() {
   };
 }
 
-function makeContext(document, rootPath, sent) {
+function makeContext(document, rootPath, sent, fieldSchema = schema) {
   return {
     document,
-    schema,
+    schema: fieldSchema,
     workspace: null,
     rootPath,
     sendCommand: (command) => sent.push(command),
@@ -779,4 +782,139 @@ test("detector usage in an external condition definition remains read-only", () 
   assert.equal(actions.readOnly(["detector", "hash_size"]), true);
   actions.set(["detector", "hash_size"], 32);
   assert.deepEqual(sent, []);
+});
+
+test("present optional shared detector overrides get no dead remove control", () => {
+  const document = makeDocument();
+  addSharedDetector(document);
+  const sharedResolved = { type: "difference_hash_similarity", hash_size: 16 };
+  const optionalField = {
+    name: "hash_size",
+    kind: "integer",
+    required: false,
+    default: 16,
+  };
+  const detectorFieldSchema = {
+    conditionFields: {},
+    detectorFields: {
+      difference_hash_similarity: [optionalField],
+    },
+  };
+
+  document.start_condition = {
+    type: "detected",
+    minimum_score: 0.9,
+    detector: { use: "shared_det", with: { hash_size: 16 } },
+  };
+  document.start_condition_resolved = {
+    type: "detected",
+    minimum_score: 0.9,
+    detector: sharedResolved,
+  };
+  const inlineRoot = ["start_condition"];
+  const inlineRoots = conditionInspectorRoots(document, "inline", inlineRoot);
+  const inlineActions = buildPropertyActions(
+    makeContext(document, inlineRoot, [], detectorFieldSchema),
+    "inline",
+    [],
+    inlineRoots,
+  );
+  const inlineRouting = buildDetectorUsageActions(
+    inlineActions,
+    ["detector"],
+    inlineRoots.rawRoot.detector,
+    sharedResolved,
+    "shared_det",
+  );
+  const inlineTarget = inlineRouting.fieldActions(["hash_size"]);
+  assert.equal(typeof inlineActions.remove, "function");
+  assert.equal(inlineTarget.actions.remove, undefined);
+  assert.equal(inlineTarget.actions.readOnly(inlineTarget.path), false);
+  assert.equal(inlineTarget.actions.isExposed(inlineTarget.path), false);
+  assert.equal(
+    schemaFieldRemoveControl(inlineTarget.actions, optionalField, inlineTarget.path),
+    undefined,
+  );
+
+  document.definitions.conditions.push({
+    name: "optional_detector_override_cond",
+    read_only: false,
+    external: false,
+    parameters: [],
+    condition: {
+      type: "detected",
+      minimum_score: 0.9,
+      detector: { use: "shared_det", with: { hash_size: 16 } },
+    },
+    condition_resolved: {
+      type: "detected",
+      minimum_score: 0.9,
+      detector: sharedResolved,
+    },
+  });
+  const definitionRoot = [
+    "definitions",
+    "conditions",
+    "optional_detector_override_cond",
+  ];
+  const definitionRoots = conditionInspectorRoots(
+    document,
+    "definition-condition",
+    definitionRoot,
+  );
+  const definitionActions = buildPropertyActions(
+    makeContext(document, definitionRoot, [], detectorFieldSchema),
+    "definition-condition",
+    [],
+    definitionRoots,
+  );
+  const definitionRouting = buildDetectorUsageActions(
+    definitionActions,
+    ["detector"],
+    definitionRoots.rawRoot.detector,
+    sharedResolved,
+    "shared_det",
+  );
+  const definitionTarget = definitionRouting.fieldActions(["hash_size"]);
+  assert.equal(typeof definitionActions.remove, "function");
+  assert.equal(definitionTarget.actions, definitionRouting.nested);
+  assert.equal(definitionTarget.actions.remove, undefined);
+  assert.equal(definitionTarget.actions.readOnly(definitionTarget.path), false);
+  assert.equal(definitionTarget.actions.isExposed(definitionTarget.path), false);
+  assert.equal(
+    schemaFieldRemoveControl(
+      definitionTarget.actions,
+      optionalField,
+      definitionTarget.path,
+    ),
+    undefined,
+  );
+
+  document.start_condition = {
+    type: "detected",
+    minimum_score: 0.9,
+    detector: { type: "difference_hash_similarity", hash_size: 16 },
+  };
+  document.start_condition_resolved = {
+    type: "detected",
+    minimum_score: 0.9,
+    detector: sharedResolved,
+  };
+  const directRoots = conditionInspectorRoots(document, "inline", inlineRoot);
+  const directSent = [];
+  const directActions = buildPropertyActions(
+    makeContext(document, inlineRoot, directSent, detectorFieldSchema),
+    "inline",
+    [],
+    directRoots,
+  );
+  const directPath = ["detector", "hash_size"];
+  const remove = schemaFieldRemoveControl(directActions, optionalField, directPath);
+  assert.equal(typeof remove, "function");
+  remove();
+  assert.deepEqual(directSent, [{
+    type: "remove_setting",
+    path: ["start_condition", "detector"],
+    key: "hash_size",
+  }]);
 });

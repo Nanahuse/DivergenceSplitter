@@ -10,11 +10,11 @@ splits:
       - condition:
           use: course_finish
           with:
-            course_image: assets/YI1.png
+            course_image: Asset/reference.ppm
         action: split
   - rules:
       - condition:
           use: course_finish
           with:
-            course_image: assets/DPC.png
+            course_image: Asset/reference.ppm
         action: split

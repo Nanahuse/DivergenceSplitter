@@ -12,7 +12,7 @@ import {
   AssetSelect,
   RoiFieldsEditor,
 } from "./ConditionInputs";
-import { exposureControl } from "./conditionSettingsUtils";
+import { exposureControl, schemaFieldRemoveControl } from "./conditionSettingsUtils";
 import type { PropertyActions } from "./conditionPropertyActions";
 
 export function MissingOptionalFields({
@@ -131,11 +131,7 @@ export function LeafSchemaFieldEditor({
 }) {
   const overridden = actions.overrides.has(pathKey(path));
   const readOnly = actions.readOnly(path);
-  const nested = isNestedExposurePath(actions.exposure, path);
-  const exposed = actions.isExposed(path);
-  const remove = field.required || readOnly || nested || exposed
-    ? undefined
-    : () => actions.remove?.(path);
+  const remove = schemaFieldRemoveControl(actions, field, path);
   const reset = actions.reset && overridden && !readOnly
     ? () => actions.reset?.(path)
     : undefined;
