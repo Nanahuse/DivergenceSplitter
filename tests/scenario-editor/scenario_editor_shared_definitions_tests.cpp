@@ -901,6 +901,14 @@ definitions:
     write_text(scenario_file, R"(
 schema_version: 2
 shared_definitions: shared.yaml
+definitions:
+  conditions:
+    checks_reference:
+      condition:
+        type: detected
+        minimum_score: 0.5
+        detector:
+          use: reference_detector
 start_condition: {type: elapsed, duration: 1s}
 splits: []
 )");
@@ -908,8 +916,14 @@ splits: []
     apply_editor_command(session, nlohmann::json{
         {"type", "set_value"},
         {"path", path({"start_condition", "duration"})},
+        {"value", "2s"},
+    });
+    apply_editor_command(session, nlohmann::json{
+        {"type", "set_value"},
+        {"path", path({"start_condition", "duration"})},
         {"value", "3s"},
     });
+    apply_editor_command(session, nlohmann::json{{"type", "undo"}});
     ASSERT_TRUE(session.dirty);
 
     write_text(shared_file, R"(
@@ -924,12 +938,81 @@ definitions:
 
     EXPECT_NO_THROW(save_editor_session(session, scenario_file));
     EXPECT_FALSE(session.dirty);
+
+    const auto expect_repaired_reference = [&]() {
+        const auto resolved = resolved_detector(
+            session.document,
+            Value::make_mapping({{"use", Value::make_scalar("reference_detector")}})
+        );
+        EXPECT_EQ(scalar_setting(resolved, "reference"), "Asset/ok.png");
+        const auto state = editor_state_json(session);
+        const auto detector = find_definition(state, "detectors", "reference_detector");
+        EXPECT_EQ(detector["detector_resolved"]["reference"], "Asset/ok.png");
+        const auto condition = find_definition(state, "conditions", "checks_reference");
+        EXPECT_EQ(
+            condition["condition_resolved"]["detector"]["reference"],
+            "Asset/ok.png"
+        );
+    };
+    expect_repaired_reference();
+
+    apply_editor_command(session, nlohmann::json{{"type", "undo"}});
+    ASSERT_TRUE(session.document.start_condition.has_value());
+    EXPECT_EQ(
+        scalar_setting(
+            resolved_condition(session.document, session.document.start_condition->value),
+            "duration"
+        ),
+        "1s"
+    );
+    expect_repaired_reference();
+    apply_editor_command(session, nlohmann::json{{"type", "redo"}});
+    EXPECT_EQ(
+        scalar_setting(
+            resolved_condition(session.document, session.document.start_condition->value),
+            "duration"
+        ),
+        "2s"
+    );
+    expect_repaired_reference();
+    apply_editor_command(session, nlohmann::json{{"type", "redo"}});
+    EXPECT_EQ(
+        scalar_setting(
+            resolved_condition(session.document, session.document.start_condition->value),
+            "duration"
+        ),
+        "3s"
+    );
+    expect_repaired_reference();
+
+    apply_editor_command(session, nlohmann::json{
+        {"type", "inline_detector"},
+        {"path", path({"definitions", "conditions", "checks_reference", "detector"})},
+    });
+    ASSERT_EQ(session.document.definitions.conditions.size(), 1U);
+    const auto* inlined = session.document.definitions.conditions[0].condition.find("detector");
+    ASSERT_NE(inlined, nullptr);
+    ASSERT_TRUE(inlined->is_mapping());
+    EXPECT_EQ(scalar_setting(*inlined, "reference"), "Asset/ok.png");
+    EXPECT_EQ(inlined->find("use"), nullptr);
+    EXPECT_TRUE(session.dirty);
+
+    EXPECT_NO_THROW(save_editor_session(session, scenario_file));
+    EXPECT_FALSE(session.dirty);
     const auto saved = load_scenario_document(scenario_file);
     ASSERT_TRUE(saved.start_condition.has_value());
     EXPECT_EQ(
         scalar_setting(resolved_condition(saved, saved.start_condition->value), "duration"),
         "3s"
     );
+    const auto saved_condition = resolved_condition(
+        saved,
+        Value::make_mapping({{"use", Value::make_scalar("checks_reference")}})
+    );
+    const auto* saved_detector = saved_condition.find("detector");
+    ASSERT_NE(saved_detector, nullptr);
+    ASSERT_TRUE(saved_detector->is_mapping());
+    EXPECT_EQ(scalar_setting(*saved_detector, "reference"), "Asset/ok.png");
 }
 
 TEST(ScenarioEditorSharedDefinitions, RejectsSavingOverSharedDefinitionsThroughEquivalentPath) {

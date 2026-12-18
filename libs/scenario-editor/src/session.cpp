@@ -14,6 +14,14 @@ namespace {
 
 constexpr std::size_t max_undo_steps = 256;
 
+void apply_refreshed_shared_definitions(
+    ScenarioDocument& document,
+    const ScenarioDocument& refreshed
+) {
+    document.shared_definitions = refreshed.shared_definitions;
+    document.external_definitions = refreshed.external_definitions;
+}
+
 void validate_asset_references(
     const ScenarioDocument& document,
     const ScenarioWorkspace& workspace
@@ -199,6 +207,13 @@ void save_editor_session(EditorSession& session, const std::filesystem::path& pa
         validate_asset_references(current, *workspace);
     }
     detail::save_prepared_scenario_document(current, path);
+    session.document = current;
+    for (auto& document : session.undo_stack) {
+        apply_refreshed_shared_definitions(document, current);
+    }
+    for (auto& document : session.redo_stack) {
+        apply_refreshed_shared_definitions(document, current);
+    }
     session.path = path;
     session.dirty = false;
 }
