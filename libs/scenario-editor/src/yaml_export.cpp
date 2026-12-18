@@ -140,7 +140,9 @@ void save_scenario_document(
     save_scenario_document(document, path, {});
 }
 
-void save_scenario_document(
+namespace detail {
+
+ScenarioDocument prepare_scenario_document_for_save(
     const ScenarioDocument& document,
     const std::filesystem::path& path,
     const std::filesystem::path& shared_definitions_directory
@@ -182,7 +184,14 @@ void save_scenario_document(
             path.parent_path()
         );
     }
-    const std::string text = export_scenario_yaml(current);
+    return current;
+}
+
+void save_prepared_scenario_document(
+    const ScenarioDocument& document,
+    const std::filesystem::path& path
+) {
+    const std::string text = export_scenario_yaml(document);
 
     static std::size_t sequence = 0;
     const auto unique = std::chrono::steady_clock::now().time_since_epoch().count();
@@ -242,6 +251,21 @@ void save_scenario_document(
         std::filesystem::remove(temporary, ignored);
         throw;
     }
+}
+
+}  // namespace detail
+
+void save_scenario_document(
+    const ScenarioDocument& document,
+    const std::filesystem::path& path,
+    const std::filesystem::path& shared_definitions_directory
+) {
+    const ScenarioDocument current = detail::prepare_scenario_document_for_save(
+        document,
+        path,
+        shared_definitions_directory
+    );
+    detail::save_prepared_scenario_document(current, path);
 }
 
 std::string path_to_utf8(const std::filesystem::path& path) {

@@ -808,8 +808,9 @@ TEST(ScenarioEditorSharedDefinitions, ValidatesAssetReferencesInReferencedDefini
     ScenarioWorkspace workspace;
     workspace.open(directory.path());
     write_image(workspace.asset_directory() / "ok.png");
+    write_image(workspace.asset_directory() / "repaired.png");
     const auto shared_file = directory.path() / "shared.yaml";
-    write_text(shared_file, R"(
+    const std::string ok_shared_text = R"(
 schema_version: 2
 definitions:
   detectors:
@@ -817,17 +818,76 @@ definitions:
       detector:
         type: template_match
         reference: Asset/ok.png
-)");
+)";
+    const std::string missing_shared_text = R"(
+schema_version: 2
+definitions:
+  detectors:
+    reference_detector:
+      detector:
+        type: template_match
+        reference: Asset/missing.png
+)";
+    const std::string repaired_shared_text = R"(
+schema_version: 2
+definitions:
+  detectors:
+    reference_detector:
+      detector:
+        type: template_match
+        reference: Asset/repaired.png
+)";
+    write_text(shared_file, ok_shared_text);
     const auto scenario_file = directory.path() / "scenario.yaml";
-    write_text(scenario_file, R"(
+    const std::string scenario_text = R"(
 schema_version: 2
 shared_definitions: shared.yaml
 start_condition: {type: elapsed, duration: 1s}
 splits: []
-)");
+)";
+    write_text(scenario_file, scenario_text);
     auto session = open_editor_session(scenario_file, workspace.root());
-    EXPECT_NO_THROW(save_editor_session(session, scenario_file));
+    apply_editor_command(session, nlohmann::json{
+        {"type", "set_value"},
+        {"path", path({"start_condition", "duration"})},
+        {"value", "2s"},
+    });
+    const auto original_path = session.path;
+    ASSERT_TRUE(session.dirty);
 
+    write_text(shared_file, missing_shared_text);
+    try {
+        save_editor_session(session, scenario_file);
+        FAIL() << "expected invalid external asset reference error";
+    } catch (const ScenarioEditorError& error) {
+        EXPECT_NE(
+            std::string_view{error.what()}.find("Asset/missing.png"),
+            std::string_view::npos
+        ) << error.what();
+    }
+    EXPECT_EQ(read_text(scenario_file), scenario_text);
+    EXPECT_EQ(session.path, original_path);
+    EXPECT_TRUE(session.dirty);
+
+    write_text(shared_file, repaired_shared_text);
+    EXPECT_NO_THROW(save_editor_session(session, scenario_file));
+    EXPECT_FALSE(session.dirty);
+    EXPECT_EQ(read_text(shared_file), repaired_shared_text);
+    const auto saved = load_scenario_document(scenario_file);
+    ASSERT_TRUE(saved.start_condition.has_value());
+    EXPECT_EQ(
+        scalar_setting(resolved_condition(saved, saved.start_condition->value), "duration"),
+        "2s"
+    );
+}
+
+TEST(ScenarioEditorSharedDefinitions, SavesWorkspaceSessionAfterReferencedAssetIsRepaired)
+{
+    TemporaryDirectory directory;
+    ScenarioWorkspace workspace;
+    workspace.open(directory.path());
+    write_image(workspace.asset_directory() / "ok.png");
+    const auto shared_file = directory.path() / "shared.yaml";
     write_text(shared_file, R"(
 schema_version: 2
 definitions:
@@ -837,16 +897,39 @@ definitions:
         type: template_match
         reference: Asset/missing.png
 )");
-    auto invalid = open_editor_session(scenario_file, workspace.root());
-    try {
-        save_editor_session(invalid, scenario_file);
-        FAIL() << "expected invalid external asset reference error";
-    } catch (const ScenarioEditorError& error) {
-        EXPECT_NE(
-            std::string_view{error.what()}.find("Asset/missing.png"),
-            std::string_view::npos
-        ) << error.what();
-    }
+    const auto scenario_file = directory.path() / "scenario.yaml";
+    write_text(scenario_file, R"(
+schema_version: 2
+shared_definitions: shared.yaml
+start_condition: {type: elapsed, duration: 1s}
+splits: []
+)");
+    auto session = open_editor_session(scenario_file, workspace.root());
+    apply_editor_command(session, nlohmann::json{
+        {"type", "set_value"},
+        {"path", path({"start_condition", "duration"})},
+        {"value", "3s"},
+    });
+    ASSERT_TRUE(session.dirty);
+
+    write_text(shared_file, R"(
+schema_version: 2
+definitions:
+  detectors:
+    reference_detector:
+      detector:
+        type: template_match
+        reference: Asset/ok.png
+)");
+
+    EXPECT_NO_THROW(save_editor_session(session, scenario_file));
+    EXPECT_FALSE(session.dirty);
+    const auto saved = load_scenario_document(scenario_file);
+    ASSERT_TRUE(saved.start_condition.has_value());
+    EXPECT_EQ(
+        scalar_setting(resolved_condition(saved, saved.start_condition->value), "duration"),
+        "3s"
+    );
 }
 
 TEST(ScenarioEditorSharedDefinitions, RejectsSavingOverSharedDefinitionsThroughEquivalentPath) {

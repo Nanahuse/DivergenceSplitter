@@ -13,4 +13,19 @@ namespace divergencesplitter::scenario_editor::detail {
     const std::filesystem::path& scenario_directory
 );
 
+// Applies save-time shared-definition safety checks and returns a copy with
+// external definitions refreshed from disk. Callers must use the returned
+// document for both workspace asset validation and export.
+[[nodiscard]] ScenarioDocument prepare_scenario_document_for_save(
+    const ScenarioDocument& document,
+    const std::filesystem::path& path,
+    const std::filesystem::path& shared_definitions_directory
+);
+
+// Writes a prepared document atomically after validating the exported YAML.
+void save_prepared_scenario_document(
+    const ScenarioDocument& document,
+    const std::filesystem::path& path
+);
+
 }  // namespace divergencesplitter::scenario_editor::detail
