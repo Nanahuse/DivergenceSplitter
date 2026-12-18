@@ -152,6 +152,17 @@ class ClassificationTests(unittest.TestCase):
             standalone_ci=True,
         )
 
+    def test_release_promotion_with_ci_changes_requires_both_build_routes(self):
+        self.assert_routes(
+            [
+                "CHANGELOG.md",
+                ".github/workflows/ci.yml",
+            ],
+            full_ci=True,
+            scenario_only=False,
+            standalone_ci=True,
+        )
+
     def test_mixed_scenario_and_shared_changes_use_full_ci(self):
         self.assert_routes(
             [
