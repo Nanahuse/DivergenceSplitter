@@ -10,7 +10,11 @@ import {
   type SplitDefinition,
   type WorkspaceInfo,
 } from "./model";
-import type { Selection, SpecialCondition } from "./selection";
+import {
+  selectedSplitIndex,
+  type Selection,
+  type SpecialCondition,
+} from "./selection";
 
 type RunCommand = (command: Record<string, unknown>) => void;
 type ChooseSelection = (selection: Selection) => void;
@@ -115,6 +119,7 @@ function SplitList({
 }) {
   const [draggedSplit, setDraggedSplit] = useState<number | null>(null);
   const [dropTarget, setDropTarget] = useState<{ index: number; after: boolean } | null>(null);
+  const activeSplitIndex = selectedSplitIndex(selection);
   const moveSplit = (from: number, to: number) => {
     if (from !== to) {
       runCommand({ type: "move_split", from, to });
@@ -146,9 +151,7 @@ function SplitList({
             <li
               key={index}
               className={[
-                selection?.kind === "split" && selection.index === index
-                  ? "active"
-                  : "",
+                activeSplitIndex === index ? "active" : "",
                 drop === false ? "drop-before" : "",
                 drop === true ? "drop-after" : "",
               ].filter(Boolean).join(" ")}

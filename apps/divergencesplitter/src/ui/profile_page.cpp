@@ -5,17 +5,14 @@
 #include "profile_source_ui.hpp"
 
 #include <algorithm>
-#include <chrono>
-#include <cmath>
-#include <cstdio>
 #include <filesystem>
 #include <optional>
 #include <string>
+#include <utility>
 #include <variant>
 
 #include "app.hpp"
 #include "divergencesplitter/capture/ndi.hpp"
-#include "divergencesplitter/scenario/scenario.hpp"
 #include "divergencesplitter/text.hpp"
 #include "theme.hpp"
 #include "ui_helpers.hpp"
@@ -33,73 +30,43 @@ constexpr FileDialogFilter kScenarioFilters[] = {
     {L"All files", L"*.*"},
 };
 
-std::string backend_name(CameraBackend backend) {
-    return backend == CameraBackend::direct_show ? "DirectShow" : "Media Foundation";
+TransformConfiguration source_transform(const SourceConfiguration& source) {
+    return std::visit([](const auto& value) { return value.transform; }, source);
 }
 
-std::string camera_device_label(const CameraDeviceInfo& device) {
-    return device.name + " [" + backend_name(device.backend) + "]";
-}
-
-std::string camera_mode_label(const CameraModeInfo& mode) {
-    char fps[32]{};
-    std::snprintf(fps, sizeof(fps), "%.3f", mode.fps);
-    return std::to_string(mode.width) + "x" + std::to_string(mode.height) + " @ " + fps +
-           " " + mode.format + " (" + (mode.subtype_selectable ? "exact subtype" : "size/FPS") +
-           ")";
-}
-
-void draw_ndi_runtime_help() {
-    text_muted(ndi_runtime_status().message);
-    ImGui::TextUnformatted("Install NDI Runtime from");
-    ImGui::SameLine();
-    ImGui::TextLinkOpenURL("ndi.video", "https://ndi.video/");
-    ImGui::SameLine();
-    ImGui::TextUnformatted("and restart DivergenceSplitter.");
-}
-
-bool source_ready_for_preview(const SourceConfiguration& source) {
-    if (std::holds_alternative<CameraSourceConfiguration>(source)) {
-        const auto& camera = std::get<CameraSourceConfiguration>(source);
-        return !camera.device.name.empty() && camera.mode.width > 0 &&
-               camera.mode.height > 0 && camera.mode.fps > 0.0;
-    }
-    if (std::holds_alternative<VideoSourceConfiguration>(source)) {
-        return !std::get<VideoSourceConfiguration>(source).path.empty();
-    }
-    return ndi_enabled() && !std::get<NdiSourceConfiguration>(source).name.empty();
+std::string selected_ndi_name(const SourceConfiguration& source) {
+    return std::holds_alternative<NdiSourceConfiguration>(source)
+        ? std::get<NdiSourceConfiguration>(source).name
+        : std::string{};
 }
 
 }  // namespace
 
 ProfilePage::ProfilePage(App* app, NdiDiscovery ndi_discovery)
     : app_(app),
-      ndi_discovery_(std::move(ndi_discovery)),
-      ndi_worker_([this] { return ndi_discovery_(); }) {
-    ndi_discovery_available_ = ndi_enabled() || static_cast<bool>(ndi_discovery_);
-    if (!ndi_discovery_) {
-        ndi_discovery_ = [] { return discover_ndi_sources(); };
-    }
+      source_discovery_(ndi_enabled(), std::move(ndi_discovery)),
+      camera_source_editor_(source_discovery_),
+      video_source_editor_(
+          [this](const std::string& current) { return browse_video(current); }
+      ),
+      ndi_source_editor_(source_discovery_),
+      instance_list_editor_(
+          [this](const std::string& current) { return browse_scenario(current); }
+      ) {
     load_draft(app_->document().draft);
 }
 
-ProfilePage::~ProfilePage() {
-    stop_preview();
-    ndi_worker_.stop();
-}
+ProfilePage::~ProfilePage() = default;
 
 Profile ProfilePage::draft_profile() const {
     return app_->document().draft;
 }
 
 void ProfilePage::load_draft(const Profile& profile) {
-    stop_preview();
+    preview_.load_draft();
+    preview_display_.reset();
     app_->document().draft = profile;
-    camera_devices_loaded_ = false;
-    camera_devices_.clear();
-    camera_modes_.clear();
-    camera_note_.clear();
-    next_preview_ = 0.0;
+    source_discovery_.reset_cameras();
 }
 
 void ProfilePage::reload_draft() {
@@ -107,187 +74,66 @@ void ProfilePage::reload_draft() {
 }
 
 void ProfilePage::suspend_preview() {
-    preview_suspended_ = true;
-    stop_preview();
-    preview_status_ = "Preview paused while the Session starts.";
+    preview_.suspend();
 }
 
 void ProfilePage::resume_preview() {
-    preview_suspended_ = false;
-    next_preview_ = 0.0;
+    preview_.resume();
 }
 
 void ProfilePage::update(bool visible, double now) {
     if (!visible) {
-        if (visible_) {
-            stop_preview();
-        }
-        visible_ = false;
+        preview_.update(app_->document().draft.source, false, false, now);
+        preview_display_.reset();
         return;
     }
-    if (!visible_) {
-        visible_ = true;
-        next_preview_ = 0.0;
-    }
-    poll_ndi_discovery();
-    if (std::holds_alternative<CameraSourceConfiguration>(app_->document().draft.source) &&
-        !camera_devices_loaded_) {
-        refresh_camera_devices();
-    }
-    if (now >= next_preview_) {
-        next_preview_ = now + 0.1;
-        refresh_preview();
-    }
-    if (std::holds_alternative<NdiSourceConfiguration>(app_->document().draft.source) &&
-        ndi_discovery_available_ && !ndi_worker_.busy() && now - ndi_last_search_ >= 5.0) {
-        refresh_ndi_sources();
-    }
-}
 
-void ProfilePage::stop_preview() {
-    preview_worker_.stop();
-    preview_texture_.clear();
-    preview_status_ = "Preview stopped.";
-}
-
-void ProfilePage::refresh_preview() {
-    const auto& session = app_->controller().session();
-    if (!visible_ || !preview_enabled_ || preview_suspended_ || session.running()) {
-        stop_preview();
-        if (session.running() || preview_suspended_) {
-            preview_status_ =
-                "Preview stopped while a Session is active. Stop the Session to preview "
-                "draft settings.";
-        }
-        return;
+    const auto& source = app_->document().draft.source;
+    source_discovery_.poll_ndi_discovery(selected_ndi_name(source));
+    if (std::holds_alternative<CameraSourceConfiguration>(source) &&
+        !source_discovery_.camera_devices_loaded()) {
+        source_discovery_.ensure_camera_devices(
+            std::get<CameraSourceConfiguration>(source)
+        );
     }
-    if (!source_ready_for_preview(app_->document().draft.source)) {
-        stop_preview();
-        preview_status_ = "Select an input source to preview.";
-        return;
-    }
-    preview_worker_.configure(app_->document().draft.source);
-    const auto snapshot = preview_worker_.snapshot();
-    if (!snapshot.error.empty()) {
-        preview_texture_.clear();
-        preview_status_ = "Preview: " + snapshot.error +
-                          ". Edit the source or toggle Preview input to retry.";
-        return;
-    }
-    if (snapshot.image.empty()) {
-        preview_texture_.clear();
-        preview_status_ = "Opening input / waiting for a frame...";
-        return;
-    }
-    if (!preview_texture_.update(app_->device(), app_->context(), snapshot.image)) {
-        preview_status_ = "Could not upload the preview image.";
-        return;
-    }
-    char text[256]{};
-    std::snprintf(
-        text,
-        sizeof(text),
-        "Opened input: %d x %d, %.2f fps reported | %.1f fps received | Output: %d x %d",
-        snapshot.input.width,
-        snapshot.input.height,
-        snapshot.input.fps,
-        snapshot.measured_fps,
-        snapshot.image.cols,
-        snapshot.image.rows
+    preview_.update(source, true, app_->controller().session().running(), now);
+    preview_display_.update(
+        preview_.snapshot(),
+        app_->device(),
+        app_->context()
     );
-    preview_status_ = text;
-}
-
-void ProfilePage::ensure_camera_devices() {
-    if (!camera_devices_loaded_) {
-        refresh_camera_devices();
+    if (std::holds_alternative<NdiSourceConfiguration>(source) &&
+        source_discovery_.ndi_available() && !source_discovery_.ndi_search_busy() &&
+        now - source_discovery_.ndi_last_search() >= 5.0) {
+        source_discovery_.refresh_ndi_sources(now);
     }
 }
 
-void ProfilePage::refresh_camera_devices() {
-    try {
-        camera_devices_ = list_camera_devices();
-        camera_devices_loaded_ = true;
-    } catch (const std::exception& error) {
-        camera_devices_.clear();
-        camera_modes_.clear();
-        camera_devices_loaded_ = true;
-        camera_note_ = std::string{"Could not enumerate cameras: "} + error.what();
+void ProfilePage::commit_source(SourceConfiguration source) {
+    if (app_->document().draft.source == source) {
         return;
     }
-    if (camera_devices_.empty()) {
-        camera_modes_.clear();
-        camera_note_ = "No camera devices were found.";
-        return;
-    }
-    if (!std::holds_alternative<CameraSourceConfiguration>(app_->document().draft.source)) {
-        return;
-    }
-    const auto& camera = std::get<CameraSourceConfiguration>(app_->document().draft.source);
-    const auto resolved = resolve_camera_device(camera.device, camera_devices_);
-    if (!resolved.has_value()) {
-        camera_modes_.clear();
-        camera_note_ = "The configured camera is not connected.";
-        return;
-    }
-    populate_camera_modes(resolved->modes, camera.mode);
+    app_->document().draft.source = std::move(source);
+    preview_.source_edited();
 }
 
-void ProfilePage::populate_camera_modes(
-    const std::vector<CameraModeInfo>& modes,
-    const std::optional<CameraModeConfiguration>& configured
-) {
-    camera_modes_ = modes;
-    camera_note_.clear();
-    if (modes.empty()) {
-        camera_note_ = "The selected camera reports no capture modes.";
+void ProfilePage::commit_transform(TransformConfiguration transform) {
+    auto& current = std::visit(
+        [](auto& source) -> TransformConfiguration& { return source.transform; },
+        app_->document().draft.source
+    );
+    if (current == transform) {
         return;
     }
-    if (configured.has_value()) {
-        const auto resolved = try_resolve_camera_mode(*configured, modes);
-        if (!resolved.has_value()) {
-            camera_note_ = "The configured capture mode is unavailable.";
-            return;
-        }
-        camera_note_ = resolved->subtype_selectable
-            ? "The capture backend can select and verify this exact subtype."
-            : "This mode verifies width/height/FPS only; OpenCV does not expose exact "
-              "subtype selection for this backend.";
-    }
+    current = std::move(transform);
+    preview_.source_edited();
 }
 
-void ProfilePage::select_camera_device(int index) {
-    if (index < 0 || index >= static_cast<int>(camera_devices_.size())) {
+void ProfilePage::commit_instances(std::vector<InstanceConfiguration> instances) {
+    if (app_->document().draft.instances == instances) {
         return;
     }
-    auto& camera = std::get<CameraSourceConfiguration>(app_->document().draft.source);
-    const auto& device = camera_devices_[static_cast<std::size_t>(index)];
-    camera.device.name = device.name;
-    camera.device.index = device.index;
-    camera.device.backend = device.backend;
-    populate_camera_modes(device.modes, camera.mode);
-    if (!try_resolve_camera_mode(camera.mode, device.modes).has_value() &&
-        !device.modes.empty()) {
-        select_camera_mode(0);
-    }
-    next_preview_ = 0.0;
-}
-
-void ProfilePage::select_camera_mode(int index) {
-    if (index < 0 || index >= static_cast<int>(camera_modes_.size())) {
-        return;
-    }
-    auto& camera = std::get<CameraSourceConfiguration>(app_->document().draft.source);
-    const auto& mode = camera_modes_[static_cast<std::size_t>(index)];
-    camera.mode.width = mode.width;
-    camera.mode.height = mode.height;
-    camera.mode.fps = mode.fps;
-    camera.mode.subtype_guid = mode.subtype_guid;
-    camera_note_ = mode.subtype_selectable
-        ? "The capture backend can select and verify this exact subtype."
-        : "This mode verifies width/height/FPS only; OpenCV does not expose exact subtype "
-          "selection for this backend.";
-    next_preview_ = 0.0;
+    app_->document().draft.instances = std::move(instances);
 }
 
 void ProfilePage::draw() {
@@ -382,17 +228,23 @@ void ProfilePage::draw_input_tab() {
     ImGui::Unindent(8.0f * scale);
     ImGui::EndChild();
 
-    draw_transform_controls();
+    if (auto transform = transform_editor_.draw(
+            source_transform(app_->document().draft.source),
+            scale
+        )) {
+        commit_transform(std::move(*transform));
+    }
     ImGui::Unindent(12.0f * scale);
     ImGui::EndChild();
 }
 
 void ProfilePage::draw_source_controls() {
     ImGui::SeparatorText("Input source");
-    const int type = draw_source_type_radio(
-        app_->document().draft,
-        ndi_enabled()
-    );
+    Profile source_scope;
+    source_scope.source = app_->document().draft.source;
+    const int type = draw_source_type_radio(source_scope, ndi_enabled());
+    SourceConfiguration source = std::move(source_scope.source);
+
     ImGui::Dummy(ImVec2(0.0f, 4.0f * app_->dpi_scale()));
     if (!ndi_enabled() && type != 2) {
         ImGui::PushTextWrapPos(ImGui::GetContentRegionAvail().x);
@@ -400,319 +252,60 @@ void ProfilePage::draw_source_controls() {
         ImGui::PopTextWrapPos();
         ImGui::Dummy(ImVec2(0.0f, 4.0f * app_->dpi_scale()));
     }
+    const float scale = app_->dpi_scale();
     switch (type) {
         case 0:
-            draw_camera_source();
+            if (auto edited = camera_source_editor_.draw(
+                    std::get<CameraSourceConfiguration>(source),
+                    scale
+                )) {
+                source = std::move(*edited);
+            }
             break;
         case 1:
-            draw_video_source();
+            if (auto edited = video_source_editor_.draw(
+                    std::get<VideoSourceConfiguration>(source),
+                    scale
+                )) {
+                source = std::move(*edited);
+            }
             break;
         default:
-            draw_ndi_source();
+            if (auto edited = ndi_source_editor_.draw(
+                    std::get<NdiSourceConfiguration>(source),
+                    ndi_enabled(),
+                    scale
+                )) {
+                source = std::move(*edited);
+            }
             break;
     }
-}
-
-void ProfilePage::draw_camera_source() {
-    auto& camera = std::get<CameraSourceConfiguration>(app_->document().draft.source);
-    ensure_camera_devices();
-
-    int selected_device = -1;
-    const auto resolved = resolve_camera_device(camera.device, camera_devices_);
-    if (resolved.has_value()) {
-        for (std::size_t index = 0; index < camera_devices_.size(); ++index) {
-            if (camera_devices_[index].backend == resolved->backend &&
-                camera_devices_[index].index == resolved->index) {
-                selected_device = static_cast<int>(index);
-                break;
-            }
-        }
-    }
-    const std::string device_label = selected_device >= 0
-        ? camera_device_label(camera_devices_[static_cast<std::size_t>(selected_device)])
-        : "Select a camera";
-    const float detect_width =
-        ImGui::CalcTextSize("Detect cameras").x + ImGui::GetStyle().FramePadding.x * 2.0f;
-    ImGui::SetNextItemWidth(
-        std::max(
-            160.0f * app_->dpi_scale(),
-            ImGui::GetContentRegionAvail().x - detect_width -
-                ImGui::GetStyle().ItemSpacing.x
-        )
-    );
-    if (ImGui::BeginCombo("Device", device_label.c_str())) {
-        for (int index = 0; index < static_cast<int>(camera_devices_.size()); ++index) {
-            const bool selected = index == selected_device;
-            const std::string label = camera_device_label(
-                camera_devices_[static_cast<std::size_t>(index)]
-            );
-            if (ImGui::Selectable(label.c_str(), selected)) {
-                select_camera_device(index);
-            }
-            if (selected) {
-                ImGui::SetItemDefaultFocus();
-            }
-        }
-        ImGui::EndCombo();
-    }
-    if (ImGui::Button("Detect cameras")) {
-        refresh_camera_devices();
-    }
-
-    input_text("Device name", camera.device.name);
-
-    int selected_mode = -1;
-    const auto resolved_mode = try_resolve_camera_mode(camera.mode, camera_modes_);
-    if (resolved_mode.has_value()) {
-        for (std::size_t index = 0; index < camera_modes_.size(); ++index) {
-            if (camera_modes_[index] == *resolved_mode) {
-                selected_mode = static_cast<int>(index);
-                break;
-            }
-        }
-    }
-    const std::string mode_label = selected_mode >= 0
-        ? camera_mode_label(camera_modes_[static_cast<std::size_t>(selected_mode)])
-        : "Select a mode";
-    if (ImGui::BeginCombo("Mode", mode_label.c_str())) {
-        for (int index = 0; index < static_cast<int>(camera_modes_.size()); ++index) {
-            const bool selected = index == selected_mode;
-            const std::string label = camera_mode_label(
-                camera_modes_[static_cast<std::size_t>(index)]
-            );
-            if (ImGui::Selectable(label.c_str(), selected)) {
-                select_camera_mode(index);
-            }
-            if (selected) {
-                ImGui::SetItemDefaultFocus();
-            }
-        }
-        ImGui::EndCombo();
-    }
-
-    const int backend_index = camera.device.backend == CameraBackend::direct_show ? 1 : 0;
-    const char* backends[] = {"Media Foundation", "DirectShow"};
-    if (ImGui::BeginCombo("Backend", backends[backend_index])) {
-        for (int index = 0; index < 2; ++index) {
-            const bool selected = index == backend_index;
-            if (ImGui::Selectable(backends[index], selected)) {
-                camera.device.backend = index == 1 ? CameraBackend::direct_show
-                                                   : CameraBackend::media_foundation;
-                next_preview_ = 0.0;
-            }
-            if (selected) {
-                ImGui::SetItemDefaultFocus();
-            }
-        }
-        ImGui::EndCombo();
-    }
-
-    ImGui::SetNextItemWidth(120.0f * app_->dpi_scale());
-    ImGui::InputInt("Device index", &camera.device.index);
-    camera.device.index = std::max(0, camera.device.index);
-
-    ImGui::SetNextItemWidth(120.0f * app_->dpi_scale());
-    ImGui::InputInt("Width", &camera.mode.width);
-    camera.mode.width = std::max(1, camera.mode.width);
-    ImGui::SameLine();
-    ImGui::SetNextItemWidth(120.0f * app_->dpi_scale());
-    ImGui::InputInt("Height", &camera.mode.height);
-    camera.mode.height = std::max(1, camera.mode.height);
-
-    ImGui::SetNextItemWidth(120.0f * app_->dpi_scale());
-    ImGui::InputDouble("FPS", &camera.mode.fps, 1.0, 10.0, "%.3f");
-    camera.mode.fps = std::max(0.1, camera.mode.fps);
-
-    input_text("Subtype GUID", camera.mode.subtype_guid);
-    ImGui::Checkbox("Request 60 fps", &camera.request_60_fps);
-
-    if (!camera_note_.empty()) {
-        ImGui::PushTextWrapPos(ImGui::GetContentRegionAvail().x);
-        text_muted(camera_note_);
-        ImGui::PopTextWrapPos();
-    }
-}
-
-void ProfilePage::draw_video_source() {
-    auto& video = std::get<VideoSourceConfiguration>(app_->document().draft.source);
-    ImGui::SetNextItemWidth(
-        std::max(180.0f * app_->dpi_scale(), ImGui::GetContentRegionAvail().x - 90.0f * app_->dpi_scale())
-    );
-    if (input_text("##video_path", video.path, 0, "Absolute path to a video file")) {
-        next_preview_ = 0.0;
-    }
-    ImGui::SameLine();
-    if (ImGui::Button("Browse...")) {
-        browse_video();
-    }
-}
-
-void ProfilePage::draw_ndi_source() {
-    auto& ndi = std::get<NdiSourceConfiguration>(app_->document().draft.source);
-    ImGui::SetNextItemWidth(
-        std::max(220.0f * app_->dpi_scale(), ImGui::GetContentRegionAvail().x - 110.0f * app_->dpi_scale())
-    );
-    if (input_text(
-            "##ndi_name",
-            ndi.name,
-            0,
-            "Advertised source name (kept when offline)"
-        )) {
-        next_preview_ = 0.0;
-    }
-    ImGui::SameLine();
-    ImGui::BeginDisabled(!ndi_discovery_available_ || ndi_worker_.busy());
-    if (ImGui::Button("Search again")) {
-        refresh_ndi_sources();
-    }
-    ImGui::EndDisabled();
-
-    if (!ndi_enabled()) {
-        ImGui::PushTextWrapPos(ImGui::GetContentRegionAvail().x);
-        draw_ndi_runtime_help();
-        ImGui::PopTextWrapPos();
-    } else if (!ndi_notice_.empty()) {
-        ImGui::PushTextWrapPos(ImGui::GetContentRegionAvail().x);
-        text_muted(ndi_notice_);
-        ImGui::PopTextWrapPos();
-    } else {
-        text_muted("Select a source or enter its saved name.");
-    }
-
-    if (!ndi_sources_.empty()) {
-        ImGui::BeginChild("##ndi_sources", ImVec2(0.0f, 120.0f * app_->dpi_scale()), true);
-        for (const auto& name : ndi_sources_) {
-            const bool selected = ndi.name == name;
-            if (ImGui::Selectable(name.c_str(), selected)) {
-                ndi.name = name;
-                next_preview_ = 0.0;
-            }
-        }
-        ImGui::EndChild();
-    }
-
-    ImGui::PushTextWrapPos(ImGui::GetContentRegionAvail().x);
-    text_muted(
-        "NDI® is a registered trademark of Vizrt NDI AB. The NDI runtime is not "
-        "bundled and is separately licensed. See licenses/NDI-TERMS.txt in the "
-        "distribution for its use terms."
-    );
-    ImGui::PopTextWrapPos();
-}
-
-void ProfilePage::draw_transform_controls() {
-    ImGui::SeparatorText("Frame Processing");
-    auto& transform = std::visit(
-        [](auto& source) -> TransformConfiguration& { return source.transform; },
-        app_->document().draft.source
-    );
-
-    bool crop = transform.crop.has_value();
-    if (ImGui::Checkbox("Crop margins", &crop)) {
-        if (crop) {
-            transform.crop = CropConfiguration{};
-        } else {
-            transform.crop.reset();
-        }
-        next_preview_ = 0.0;
-    }
-    if (transform.crop.has_value()) {
-        ImGui::SameLine();
-        const float width = 80.0f * app_->dpi_scale();
-        ImGui::TextUnformatted("L");
-        ImGui::SameLine();
-        ImGui::SetNextItemWidth(width);
-        ImGui::InputInt("##crop_left", &transform.crop->left, 0, 0);
-        ImGui::SameLine();
-        ImGui::TextUnformatted("R");
-        ImGui::SameLine();
-        ImGui::SetNextItemWidth(width);
-        ImGui::InputInt("##crop_right", &transform.crop->right, 0, 0);
-        ImGui::SameLine();
-        ImGui::TextUnformatted("T");
-        ImGui::SameLine();
-        ImGui::SetNextItemWidth(width);
-        ImGui::InputInt("##crop_top", &transform.crop->top, 0, 0);
-        ImGui::SameLine();
-        ImGui::TextUnformatted("B");
-        ImGui::SameLine();
-        ImGui::SetNextItemWidth(width);
-        ImGui::InputInt("##crop_bottom", &transform.crop->bottom, 0, 0);
-        transform.crop->left = std::max(0, transform.crop->left);
-        transform.crop->right = std::max(0, transform.crop->right);
-        transform.crop->top = std::max(0, transform.crop->top);
-        transform.crop->bottom = std::max(0, transform.crop->bottom);
-        next_preview_ = 0.0;
-    }
-
-    bool resize = transform.resize.has_value();
-    if (ImGui::Checkbox("Resize", &resize)) {
-        if (resize) {
-            transform.resize = ResizeConfiguration{1280, 720};
-        } else {
-            transform.resize.reset();
-        }
-        next_preview_ = 0.0;
-    }
-    if (transform.resize.has_value()) {
-        ImGui::SameLine();
-        ImGui::TextUnformatted("W");
-        ImGui::SameLine();
-        ImGui::SetNextItemWidth(90.0f * app_->dpi_scale());
-        ImGui::InputInt("##resize_width", &transform.resize->width, 0, 0);
-        ImGui::SameLine();
-        ImGui::TextUnformatted("H");
-        ImGui::SameLine();
-        ImGui::SetNextItemWidth(90.0f * app_->dpi_scale());
-        ImGui::InputInt("##resize_height", &transform.resize->height, 0, 0);
-        transform.resize->width = std::max(1, transform.resize->width);
-        transform.resize->height = std::max(1, transform.resize->height);
-
-        ImGui::SameLine();
-        const char* interpolations[] = {"area", "nearest", "linear", "cubic", "lanczos4"};
-        const int current = std::clamp(
-            static_cast<int>(transform.resize->interpolation),
-            0,
-            4
-        );
-        if (ImGui::BeginCombo("Interpolation", interpolations[current])) {
-            for (int index = 0; index < 5; ++index) {
-                const bool selected = index == current;
-                if (ImGui::Selectable(interpolations[index], selected)) {
-                    transform.resize->interpolation =
-                        static_cast<ResizeInterpolation>(index);
-                    next_preview_ = 0.0;
-                }
-                if (selected) {
-                    ImGui::SetItemDefaultFocus();
-                }
-            }
-            ImGui::EndCombo();
-        }
-        if (ImGui::Checkbox(
-                "Resize reference images",
-                &transform.resize->resize_references
-            )) {
-            next_preview_ = 0.0;
-        }
-    }
+    commit_source(std::move(source));
 }
 
 void ProfilePage::draw_preview() {
     ImGui::SeparatorText("Input Preview");
-    if (ImGui::Checkbox("Preview input", &preview_enabled_)) {
-        next_preview_ = 0.0;
+    bool preview_enabled = preview_.enabled();
+    if (ImGui::Checkbox("Preview input", &preview_enabled)) {
+        preview_.set_enabled(preview_enabled);
     }
-    image_fit(preview_texture_, 270.0f * app_->dpi_scale(), "No input");
-    if (!preview_status_.empty()) {
+    image_fit(
+        preview_display_.texture(),
+        270.0f * app_->dpi_scale(),
+        "No input"
+    );
+    const std::string& upload_status = preview_display_.upload_status();
+    const std::string& preview_status =
+        upload_status.empty() ? preview_.status() : upload_status;
+    if (!preview_status.empty()) {
         ImGui::PushTextWrapPos(ImGui::GetContentRegionAvail().x);
-        text_muted(preview_status_);
+        text_muted(preview_status);
         ImGui::PopTextWrapPos();
     }
     if (app_->controller().session().running()) {
         if (ImGui::Button("Stop Session and preview draft")) {
             app_->controller().stop();
-            next_preview_ = 0.0;
+            preview_.resume();
             app_->notify("Session stopped.");
         }
     }
@@ -723,56 +316,12 @@ void ProfilePage::draw_scenarios_tab() {
     ImGui::Indent(12.0f * app_->dpi_scale());
     ImGui::SeparatorText("LiveSplit Instances");
 
-    auto& instances = app_->document().draft.instances;
-    int remove_index = -1;
-    if (ImGui::BeginTable(
-            "##instances",
-            4,
-            ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg |
-                ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_Resizable
-        )) {
-        ImGui::TableSetupColumn("Bridge port", ImGuiTableColumnFlags_WidthFixed, 110.0f);
-        ImGui::TableSetupColumn("Scenario YAML", ImGuiTableColumnFlags_WidthStretch);
-        ImGui::TableSetupColumn("Browse", ImGuiTableColumnFlags_WidthFixed, 80.0f);
-        ImGui::TableSetupColumn("Remove", ImGuiTableColumnFlags_WidthFixed, 80.0f);
-        ImGui::TableHeadersRow();
-        for (std::size_t index = 0; index < instances.size(); ++index) {
-            ImGui::TableNextRow();
-            ImGui::TableNextColumn();
-            ImGui::SetNextItemWidth(-1.0f);
-            ImGui::InputInt(
-                ("##port_" + std::to_string(index)).c_str(),
-                &instances[index].connection.port
-            );
-            ImGui::TableNextColumn();
-            ImGui::SetNextItemWidth(-1.0f);
-            input_text(
-                ("##scenario_" + std::to_string(index)).c_str(),
-                instances[index].scenario,
-                0,
-                "Absolute path to scenario YAML"
-            );
-            ImGui::TableNextColumn();
-            if (ImGui::Button(("Browse##" + std::to_string(index)).c_str())) {
-                browse_scenario(index);
-            }
-            ImGui::TableNextColumn();
-            if (ImGui::Button(("Remove##" + std::to_string(index)).c_str())) {
-                remove_index = static_cast<int>(index);
-            }
-        }
-        ImGui::EndTable();
-    }
-    if (remove_index >= 0 && remove_index < static_cast<int>(instances.size())) {
-        instances.erase(instances.begin() + remove_index);
-    }
-    if (ImGui::Button("Add instance")) {
-        InstanceConfiguration instance;
-        instance.connection.port = 54000 + static_cast<int>(instances.size());
-        instances.push_back(std::move(instance));
-    }
+    auto instances = instance_list_editor_.draw(app_->document().draft.instances);
     ImGui::Unindent(12.0f * app_->dpi_scale());
     ImGui::EndChild();
+    if (instances) {
+        commit_instances(std::move(*instances));
+    }
 }
 
 void ProfilePage::draw_actions() {
@@ -809,142 +358,50 @@ void ProfilePage::apply() {
         app_->notify(message, true);
     };
 
-    if (std::holds_alternative<CameraSourceConfiguration>(profile.source)) {
-        const auto& camera = std::get<CameraSourceConfiguration>(profile.source);
-        if (camera.device.name.empty()) {
-            fail("A camera device name is required. Use Detect cameras to select one.");
-            return;
-        }
-        if (camera.mode.width <= 0 || camera.mode.height <= 0 || camera.mode.fps <= 0.0) {
-            fail("A camera capture mode is required. Use Detect cameras to select one.");
-            return;
-        }
-        if (camera.mode.subtype_guid.empty()) {
-            fail("A camera subtype GUID is required. Use Detect cameras to select a mode.");
-            return;
-        }
-    }
-    if (std::holds_alternative<NdiSourceConfiguration>(profile.source)) {
-        if (!ndi_enabled()) {
-            fail("NDI Runtime is unavailable: " + ndi_runtime_status().message);
-            return;
-        }
-        if (std::get<NdiSourceConfiguration>(profile.source).name.empty()) {
-            fail("An NDI source name is required.");
-            return;
-        }
-    }
-    if (std::holds_alternative<VideoSourceConfiguration>(profile.source)) {
-        const auto& video = std::get<VideoSourceConfiguration>(profile.source);
-        if (video.path.empty()) {
-            fail("A video file path is required.");
-            return;
-        }
-        if (!path_from_utf8(video.path).is_absolute()) {
-            fail("The video file path must be absolute.");
-            return;
-        }
-    }
-
-    if (profile.instances.empty()) {
-        fail("Add at least one LiveSplit instance.");
+    ProfileValidationEnvironment environment;
+    environment.ndi_available = ndi_enabled();
+    environment.ndi_unavailable_message = ndi_runtime_status().message;
+    const auto validation = validator_.validate(profile, environment);
+    if (!validation) {
+        fail(validation.message);
         return;
     }
-    for (const auto& instance : profile.instances) {
-        if (instance.connection.port < 1 || instance.connection.port > 65535) {
-            fail("Bridge ports must be between 1 and 65535.");
-            return;
-        }
-        const std::filesystem::path scenario = path_from_utf8(instance.scenario);
-        if (instance.scenario.empty() || !scenario.is_absolute()) {
-            fail("Every scenario path must be absolute.");
-            return;
-        }
-        if (scenario.extension() == ".py") {
-            fail("Python scenario modules are not supported: " + instance.scenario);
-            return;
-        }
-        try {
-            (void)load_profile_scenario(scenario, profile.source);
-        } catch (const std::exception& error) {
-            fail(std::string{"Scenario validation failed: "} + error.what());
-            return;
-        }
-    }
 
-    stop_preview();
-    preview_suspended_ = false;
+    preview_.stop();
+    preview_.resume();
     std::string error;
     if (!app_->controller().apply_profile(profile, &error)) {
         fail("Could not apply profile: " + error);
-        next_preview_ = 0.0;
+        preview_.source_edited();
         return;
     }
     status_ = "Profile applied.";
     app_->notify("Profile applied.");
-    next_preview_ = 0.0;
+    preview_.source_edited();
 }
 
-void ProfilePage::browse_video() {
-    auto& video = std::get<VideoSourceConfiguration>(app_->document().draft.source);
+std::optional<std::string> ProfilePage::browse_video(const std::string& current) {
     std::optional<std::filesystem::path> initial;
-    if (!video.path.empty()) {
-        initial = path_from_utf8(video.path);
+    if (!current.empty()) {
+        initial = path_from_utf8(current);
     }
     const auto path = app_->pick_open_file(L"Select video", kVideoFilters, initial);
-    if (path.has_value()) {
-        video.path = path_to_utf8(*path);
-        next_preview_ = 0.0;
+    if (!path.has_value()) {
+        return std::nullopt;
     }
+    return path_to_utf8(*path);
 }
 
-void ProfilePage::browse_scenario(std::size_t index) {
-    auto& instances = app_->document().draft.instances;
-    if (index >= instances.size()) {
-        return;
-    }
+std::optional<std::string> ProfilePage::browse_scenario(const std::string& current) {
     std::optional<std::filesystem::path> initial;
-    if (!instances[index].scenario.empty()) {
-        initial = path_from_utf8(instances[index].scenario);
+    if (!current.empty()) {
+        initial = path_from_utf8(current);
     }
     const auto path = app_->pick_open_file(L"Select scenario", kScenarioFilters, initial);
-    if (path.has_value()) {
-        instances[index].scenario = path_to_utf8(*path);
+    if (!path.has_value()) {
+        return std::nullopt;
     }
-}
-
-void ProfilePage::refresh_ndi_sources() {
-    if (!ndi_discovery_available_ || ndi_worker_.busy()) {
-        return;
-    }
-    ndi_last_search_ = ImGui::GetTime();
-    ndi_notice_ = "Searching for NDI sources...";
-    ndi_worker_.start();
-}
-
-void ProfilePage::poll_ndi_discovery() {
-    auto result = ndi_worker_.take_result();
-    if (!result.has_value()) {
-        return;
-    }
-    ndi_sources_ = std::move(result->sources);
-    if (!result->error.empty()) {
-        ndi_notice_ = "NDI discovery failed: " + result->error;
-        return;
-    }
-    const auto& draft = app_->document().draft;
-    const std::string selected = std::holds_alternative<NdiSourceConfiguration>(draft.source)
-        ? std::get<NdiSourceConfiguration>(draft.source).name
-        : std::string{};
-    if (ndi_sources_.empty()) {
-        ndi_notice_ = "No NDI sources found. The saved name is retained.";
-    } else if (!selected.empty() &&
-               std::find(ndi_sources_.begin(), ndi_sources_.end(), selected) ==
-                   ndi_sources_.end()) {
-        ndi_notice_ = "Saved source is currently offline: " + selected;
-    } else {
-        ndi_notice_ = std::to_string(ndi_sources_.size()) + " NDI source(s) found.";
-    }
+    return path_to_utf8(*path);
 }
 
 }  // namespace divergencesplitter::ui

@@ -6,7 +6,10 @@ add_library(divergencesplitter_runtime STATIC
     src/livesplit_client.cpp
     src/session.cpp
     src/configuration.cpp
+    src/configuration_codec.cpp
+    src/environment.cpp
     src/logging.cpp
+    src/profile_migration.cpp
 )
 
 add_library(divergencesplitter::runtime ALIAS divergencesplitter_runtime)

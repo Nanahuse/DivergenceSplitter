@@ -1,16 +1,20 @@
 #pragma once
 
 #include <functional>
-#include <mutex>
+#include <optional>
 #include <string>
-#include <thread>
 #include <vector>
 
-#include "divergencesplitter/capture/camera_devices.hpp"
+#include "camera_source_editor.hpp"
 #include "divergencesplitter/configuration/configuration.hpp"
-#include "image_texture.hpp"
-#include "ndi_discovery.hpp"
-#include "profile_preview.hpp"
+#include "instance_list_editor.hpp"
+#include "ndi_source_editor.hpp"
+#include "profile_draft_validator.hpp"
+#include "profile_preview_controller.hpp"
+#include "profile_preview_display.hpp"
+#include "source_discovery_state.hpp"
+#include "transform_editor.hpp"
+#include "video_source_editor.hpp"
 
 namespace divergencesplitter::ui {
 
@@ -38,51 +42,27 @@ private:
     void draw_toolbar();
     void draw_input_tab();
     void draw_source_controls();
-    void draw_camera_source();
-    void draw_video_source();
-    void draw_ndi_source();
-    void draw_transform_controls();
     void draw_preview();
     void draw_scenarios_tab();
     void draw_actions();
     void apply();
 
-    void refresh_preview();
-    void stop_preview();
-    void ensure_camera_devices();
-    void refresh_camera_devices();
-    void populate_camera_modes(
-        const std::vector<CameraModeInfo>& modes,
-        const std::optional<CameraModeConfiguration>& configured
-    );
-    void select_camera_device(int index);
-    void select_camera_mode(int index);
-    void refresh_ndi_sources();
-    void poll_ndi_discovery();
-    void browse_scenario(std::size_t index);
-    void browse_video();
+    void commit_source(SourceConfiguration source);
+    void commit_transform(TransformConfiguration transform);
+    void commit_instances(std::vector<InstanceConfiguration> instances);
+    [[nodiscard]] std::optional<std::string> browse_scenario(const std::string& current);
+    [[nodiscard]] std::optional<std::string> browse_video(const std::string& current);
 
     App* app_;
-    ProfilePreview preview_worker_;
-    ImageTexture preview_texture_;
-    bool preview_enabled_{true};
-    bool preview_suspended_{};
-    std::string preview_status_;
-    double next_preview_{};
-    bool visible_{};
-
-    std::vector<CameraDeviceInfo> camera_devices_;
-    std::vector<CameraModeInfo> camera_modes_;
-    bool camera_devices_loaded_{};
-    std::string camera_note_;
-
-    NdiDiscovery ndi_discovery_;
-    bool ndi_discovery_available_{};
-    std::vector<std::string> ndi_sources_;
-    std::string ndi_notice_;
-    double ndi_last_search_{};
-    NdiDiscoveryWorker ndi_worker_;
-
+    ProfileDraftValidator validator_;
+    SourceDiscoveryState source_discovery_;
+    CameraSourceEditor camera_source_editor_;
+    VideoSourceEditor video_source_editor_;
+    NdiSourceEditor ndi_source_editor_;
+    TransformEditor transform_editor_;
+    InstanceListEditor instance_list_editor_;
+    ProfilePreviewController preview_;
+    ProfilePreviewDisplay preview_display_;
     std::string status_;
 };
 

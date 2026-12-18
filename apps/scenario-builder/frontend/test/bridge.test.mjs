@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { listenToHost } from "../src/bridge.ts";
+import { isStatePublicationError } from "../src/hostError.ts";
 
 function webviewMessages(t) {
   const webview = new EventTarget();
@@ -63,4 +64,61 @@ test("preview messages reach the matching callback when their data is usable", (
     ["input", image],
     ["reference", "Asset/start.png", "https://app.local/start.png"],
   ]);
+});
+
+test("state publication errors preserve the following asset acknowledgment", (t) => {
+  const send = webviewMessages(t);
+  const applied = [];
+  let pendingAsset = null;
+  const detach = listenToHost({
+    onState() {},
+    onError(error) {
+      if (!isStatePublicationError(error)) {
+        pendingAsset = null;
+      }
+    },
+    onAssetAdded(asset) {
+      const apply = pendingAsset;
+      pendingAsset = null;
+      apply?.(asset);
+    },
+    onInputImage() {},
+    onReferenceImage() {},
+  });
+  t.after(detach);
+
+  pendingAsset = (asset) => applied.push(asset);
+  send({ type: "error", message: "could not list workspace scenarios", scope: "state" });
+  send({ type: "assetAdded", asset: "Asset/source.png" });
+
+  assert.deepEqual(applied, ["Asset/source.png"]);
+});
+
+test("import errors cancel the pending asset action", (t) => {
+  const send = webviewMessages(t);
+  let applied = false;
+  let pendingAsset = () => {
+    applied = true;
+  };
+  const detach = listenToHost({
+    onState() {},
+    onError(error) {
+      if (!isStatePublicationError(error)) {
+        pendingAsset = null;
+      }
+    },
+    onAssetAdded(asset) {
+      const apply = pendingAsset;
+      pendingAsset = null;
+      apply?.(asset);
+    },
+    onInputImage() {},
+    onReferenceImage() {},
+  });
+  t.after(detach);
+
+  send({ type: "error", message: "could not import image" });
+  send({ type: "assetAdded", asset: "Asset/source.png" });
+
+  assert.equal(applied, false);
 });

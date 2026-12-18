@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "divergencesplitter/capture/source_configuration.hpp"
+#include "divergencesplitter/configuration/environment.hpp"
 
 namespace divergencesplitter {
 
@@ -49,11 +50,6 @@ struct AppSettings {
 
 [[nodiscard]] AppSettings load_app_settings(const std::filesystem::path& path);
 void save_app_settings(const std::filesystem::path& path, const AppSettings& settings);
-
-[[nodiscard]] std::filesystem::path application_data_directory();
-[[nodiscard]] std::filesystem::path default_settings_path();
-[[nodiscard]] std::filesystem::path default_log_path();
-[[nodiscard]] std::string current_timestamp();
 
 [[nodiscard]] std::optional<CameraBackend> parse_camera_backend_string(std::string_view value);
 [[nodiscard]] ResizeInterpolation parse_interpolation_string(std::string_view value);

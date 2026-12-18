@@ -8,6 +8,8 @@
 #include <utility>
 #include <vector>
 
+#include "divergencesplitter/scenario/limits.hpp"
+
 namespace divergencesplitter::scenario::v2 {
 namespace {
 
@@ -15,6 +17,13 @@ using Bindings = std::map<std::string, Value>;
 
 [[noreturn]] void v2_error(const std::string& message) {
     throw std::runtime_error("scenario v2: " + message);
+}
+
+void check_budget(TraversalBudget& budget, std::size_t depth, std::string_view subject) {
+    const auto status = budget.consume(depth);
+    if (status != TraversalBudget::Status::within_limits) {
+        v2_error(limit_message(status, subject));
+    }
 }
 
 struct Context {
@@ -46,22 +55,42 @@ Bindings make_bindings(
     const Context& caller,
     const std::vector<ParameterDefinition>& parameters,
     const Value* with,
-    const std::string& owner
+    const std::string& owner,
+    TraversalBudget& budget,
+    std::size_t depth
 );
 
-Value resolve_value(const Value& value, const Context& context);
+Value resolve_value(
+    const Value& value,
+    const Context& context,
+    TraversalBudget& budget,
+    std::size_t depth
+);
 
-Value resolve_condition_node(const Value& value, const Context& context);
-Value resolve_detector_node(const Value& value, const Context& context);
+Value resolve_condition_node(
+    const Value& value,
+    const Context& context,
+    TraversalBudget& budget,
+    std::size_t depth
+);
+Value resolve_detector_node(
+    const Value& value,
+    const Context& context,
+    TraversalBudget& budget,
+    std::size_t depth
+);
 
 Bindings make_bindings(
     const Context& caller,
     const std::vector<ParameterDefinition>& parameters,
     const Value* with,
-    const std::string& owner
+    const std::string& owner,
+    TraversalBudget& budget,
+    std::size_t depth
 ) {
     Bindings bindings;
     for (const auto& parameter : parameters) {
+        check_budget(budget, depth, "scenario v2 parameter bindings");
         if (parameter.name.empty()) {
             v2_error("parameter names must not be empty");
         }
@@ -76,15 +105,22 @@ Bindings make_bindings(
         v2_error(owner + ".with must be a mapping");
     }
     for (const auto& [name, value] : with->mapping) {
+        check_budget(budget, depth, "scenario v2 parameter bindings");
         if (!bindings.contains(name)) {
             v2_error(owner + ".with contains an unknown parameter: " + name);
         }
-        bindings[name] = resolve_value(value, caller);
+        bindings[name] = resolve_value(value, caller, budget, depth + 1);
     }
     return bindings;
 }
 
-Value resolve_value(const Value& value, const Context& context) {
+Value resolve_value(
+    const Value& value,
+    const Context& context,
+    TraversalBudget& budget,
+    std::size_t depth
+) {
+    check_budget(budget, depth, "scenario v2 value");
     switch (value.kind) {
     case ValueKind::parameter_reference: {
         if (context.bindings == nullptr) {
@@ -99,14 +135,14 @@ Value resolve_value(const Value& value, const Context& context) {
         if (!nested.parameter_stack.insert(key).second) {
             v2_error("cyclic parameter reference: " + value.scalar);
         }
-        Value resolved = resolve_value(found->second, nested);
+        Value resolved = resolve_value(found->second, nested, budget, depth + 1);
         return resolved;
     }
     case ValueKind::sequence: {
         Value result = Value::make_sequence();
         result.sequence.reserve(value.sequence.size());
         for (const auto& item : value.sequence) {
-            result.sequence.push_back(resolve_value(item, context));
+            result.sequence.push_back(resolve_value(item, context, budget, depth + 1));
         }
         return result;
     }
@@ -114,7 +150,10 @@ Value resolve_value(const Value& value, const Context& context) {
         Value result = Value::make_mapping();
         result.mapping.reserve(value.mapping.size());
         for (const auto& [key, item] : value.mapping) {
-            result.mapping.emplace_back(key, resolve_value(item, context));
+            result.mapping.emplace_back(
+                key,
+                resolve_value(item, context, budget, depth + 1)
+            );
         }
         return result;
     }
@@ -127,7 +166,13 @@ Value resolve_value(const Value& value, const Context& context) {
     v2_error("unsupported value");
 }
 
-Value resolve_condition_node(const Value& value, const Context& context) {
+Value resolve_condition_node(
+    const Value& value,
+    const Context& context,
+    TraversalBudget& budget,
+    std::size_t depth
+) {
+    check_budget(budget, depth, "scenario v2 condition");
     if (!value.is_mapping()) {
         if (value.is_parameter_reference()) {
             v2_error("conditions cannot be passed as parameters");
@@ -152,20 +197,31 @@ Value resolve_condition_node(const Value& value, const Context& context) {
             context,
             definition->parameters,
             value.find("with"),
-            "condition " + name
+            "condition " + name,
+            budget,
+            depth + 1
         );
         Context nested = context;
         nested.bindings = &bindings;
         nested.owner = key;
         nested.definition_stack.insert(key);
-        return resolve_condition_node(definition->condition, nested);
+        return resolve_condition_node(
+            definition->condition,
+            nested,
+            budget,
+            depth + 1
+        );
     }
 
     Value result = Value::make_mapping();
     result.mapping.reserve(value.mapping.size());
     for (const auto& [key, item] : value.mapping) {
+        check_budget(budget, depth, "scenario v2 condition");
         if (key == "condition" || key == "reset_condition") {
-            result.mapping.emplace_back(key, resolve_condition_node(item, context));
+            result.mapping.emplace_back(
+                key,
+                resolve_condition_node(item, context, budget, depth + 1)
+            );
         } else if (key == "conditions") {
             if (!item.is_sequence()) {
                 v2_error("conditions must be a list");
@@ -173,13 +229,18 @@ Value resolve_condition_node(const Value& value, const Context& context) {
             Value conditions = Value::make_sequence();
             conditions.sequence.reserve(item.sequence.size());
             for (const auto& child : item.sequence) {
-                conditions.sequence.push_back(resolve_condition_node(child, context));
+                conditions.sequence.push_back(
+                    resolve_condition_node(child, context, budget, depth + 1)
+                );
             }
             result.mapping.emplace_back(key, std::move(conditions));
         } else if (key == "detector") {
-            result.mapping.emplace_back(key, resolve_detector_node(item, context));
+            result.mapping.emplace_back(
+                key,
+                resolve_detector_node(item, context, budget, depth + 1)
+            );
         } else {
-            const Value resolved = resolve_value(item, context);
+            const Value resolved = resolve_value(item, context, budget, depth + 1);
             if (item.is_parameter_reference() && resolved.is_null()) {
                 continue;
             }
@@ -189,7 +250,13 @@ Value resolve_condition_node(const Value& value, const Context& context) {
     return result;
 }
 
-Value resolve_detector_node(const Value& value, const Context& context) {
+Value resolve_detector_node(
+    const Value& value,
+    const Context& context,
+    TraversalBudget& budget,
+    std::size_t depth
+) {
+    check_budget(budget, depth, "scenario v2 detector");
     if (!value.is_mapping()) {
         v2_error("detector must be a mapping");
     }
@@ -211,19 +278,22 @@ Value resolve_detector_node(const Value& value, const Context& context) {
             context,
             definition->parameters,
             value.find("with"),
-            "detector " + name
+            "detector " + name,
+            budget,
+            depth + 1
         );
         Context nested = context;
         nested.bindings = &bindings;
         nested.owner = key;
         nested.definition_stack.insert(key);
-        return resolve_detector_node(definition->detector, nested);
+        return resolve_detector_node(definition->detector, nested, budget, depth + 1);
     }
 
     Value result = Value::make_mapping();
     result.mapping.reserve(value.mapping.size());
     for (const auto& [key, item] : value.mapping) {
-        const Value resolved = resolve_value(item, context);
+        check_budget(budget, depth, "scenario v2 detector");
+        const Value resolved = resolve_value(item, context, budget, depth + 1);
         if (item.is_parameter_reference() && resolved.is_null()) {
             continue;
         }
@@ -238,6 +308,7 @@ Value normalize_splits(const Definitions& definitions, const Value& splits) {
     }
     const Bindings empty;
     const Context context{definitions, &empty, "", {}, {}};
+    TraversalBudget budget;
     Value result = Value::make_sequence();
     result.sequence.reserve(splits.sequence.size());
     for (const auto& split : splits.sequence) {
@@ -275,7 +346,7 @@ Value normalize_splits(const Definitions& definitions, const Value& splits) {
                     if (condition == nullptr) {
                         v2_error("rule condition is missing");
                     }
-                    *condition = resolve_condition_node(*condition, context);
+                    *condition = resolve_condition_node(*condition, context, budget, 0);
                     steps.sequence.push_back(std::move(normalized_step));
                 }
                 *sequence = std::move(steps);
@@ -284,7 +355,7 @@ Value normalize_splits(const Definitions& definitions, const Value& splits) {
                 if (condition == nullptr) {
                     v2_error("rule condition is missing");
                 }
-                *condition = resolve_condition_node(*condition, context);
+                *condition = resolve_condition_node(*condition, context, budget, 0);
             }
             normalized_rules.sequence.push_back(std::move(normalized_rule));
         }
@@ -462,13 +533,15 @@ Document parse_document(const Value& root) {
 Value resolve_condition(const Definitions& definitions, const Value& usage) {
     const Bindings empty;
     const Context context{definitions, &empty, "", {}, {}};
-    return resolve_condition_node(usage, context);
+    TraversalBudget budget;
+    return resolve_condition_node(usage, context, budget, 0);
 }
 
 Value resolve_detector(const Definitions& definitions, const Value& usage) {
     const Bindings empty;
     const Context context{definitions, &empty, "", {}, {}};
-    return resolve_detector_node(usage, context);
+    TraversalBudget budget;
+    return resolve_detector_node(usage, context, budget, 0);
 }
 
 Value normalize_scenario(const Document& document) {

@@ -6,6 +6,7 @@ add_library(divergencesplitter_capture STATIC
     src/ndi.cpp
     src/ndi_sdk.cpp
     src/source_configuration.cpp
+    src/source_readiness.cpp
 )
 
 add_library(divergencesplitter::capture ALIAS divergencesplitter_capture)

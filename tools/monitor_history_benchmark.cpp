@@ -10,7 +10,8 @@
 
 #include "divergencesplitter/condition/conditions.hpp"
 #include "divergencesplitter/runtime/scenario_runtime.hpp"
-#include "history_plot.hpp"
+#include "history_plot_model.hpp"
+#include "history_plot_renderer.hpp"
 #include "monitor_model.hpp"
 
 using namespace divergencesplitter;
@@ -138,13 +139,14 @@ void render_benchmark() {
         }
         std::vector<double> preparation, refresh, scroll;
         SharedHistoryChart chart;
+        SharedPlotRenderCache render_cache;
         int vertices = 0;
         for (int frame = 0; frame < 66; ++frame) {
             auto started = std::chrono::steady_clock::now();
             const bool refresh_frame = frame % 6 == 0;
             const MonotonicTime now{60'000'000'000 + static_cast<std::int64_t>(frame) * 1'000'000'000 / 60};
             if (refresh_frame) {
-                chart = prepare_shared_chart(sources, now, 60s, {}, std::move(chart));
+                chart = prepare_shared_chart(sources, now, 60s, {});
                 if (frame >= 6) preparation.push_back(ms(started));
             }
             started = std::chrono::steady_clock::now();
@@ -152,7 +154,7 @@ void render_benchmark() {
             ImGui::SetNextWindowPos(ImVec2(0, 0));
             ImGui::SetNextWindowSize(ImVec2(500, 160));
             ImGui::Begin("Shared plot benchmark", nullptr, ImGuiWindowFlags_NoTitleBar);
-            draw_shared_chart("shared", chart, now.nanoseconds / 1e9, 60, {460, 112}, palette, 1);
+            draw_shared_chart("shared", chart, now.nanoseconds / 1e9, 60, {460, 112}, palette, 1, &render_cache);
             ImGui::End();
             ImGui::Render();
             if (frame >= 6) (refresh_frame ? refresh : scroll).push_back(ms(started));

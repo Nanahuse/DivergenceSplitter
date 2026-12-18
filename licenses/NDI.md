@@ -1,4 +1,4 @@
-# NDI®ランタイムの通知
+# NDI®の利用について
 
 NDI®はVizrt NDI ABの登録商標です。NDI公式サイトは https://ndi.video/ です。
 
@@ -8,7 +8,6 @@ DivergenceSplitterのソースコードはMITライセンスです。NDI入力�
 - NDI RuntimeはNDI公式サイトから利用者がインストールします。アプリはインストール済みRuntimeを起動時に検出します。
 - Runtimeが見つからない場合、NDI入力だけが利用できません。Camera・Video入力とその他の機能は通常どおり動作します。
 - Runtimeのライセンス条件と第三者の通知は、インストールしたRuntimeに含まれるものを確認してください。
-- [NDI-TERMS.txt](NDI-TERMS.txt) は、NDI Runtimeを別途利用する場合に適用される条件の説明です。
 
 SDK契約書PDF、SDKヘッダー、インポートライブラリ、インストーラー、サンプル、NDI Toolsは配布ZIPに含めません。契約条件は[公式NDI SDK License Agreement](https://ndi.link/ndisdk_license)を参照してください。
 

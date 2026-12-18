@@ -243,6 +243,16 @@ class LicenseTests(unittest.TestCase):
                     collect_licenses.collect(standalone, share, None, None, cache, **builder_args)
                 notice.write_text(port, encoding="utf-8")
 
+    def test_inventory_lists_only_components_included_in_distribution(self):
+        inventory = collect_licenses.load_inventory()
+        names = {component["name"] for component in inventory["components"]}
+        self.assertNotIn("NDI Runtime", names)
+        self.assertNotIn("Microsoft Edge WebView2 Runtime", names)
+        self.assertFalse(
+            [component for component in inventory["components"]
+             if component["source"] == "external"]
+        )
+
 
 class PackageTests(unittest.TestCase):
     def setUp(self):
@@ -258,7 +268,6 @@ class PackageTests(unittest.TestCase):
             "LICENSE.txt",
             "DISTRIBUTION-NOTICE.txt",
             "licenses/ndi-headers.txt",
-            "licenses/NDI-TERMS.txt",
         ]
         names += [
             f"licenses/{name}.txt"
@@ -359,11 +368,6 @@ class PackageTests(unittest.TestCase):
             with self.subTest(contents=contents), self.assertRaisesRegex(RuntimeError, "missing or empty"):
                 verify_windows_zip.verify_contents(self.root, self.lock)
 
-    def test_combined_package_requires_the_notice_for_the_external_ndi_runtime(self):
-        (self.root / "licenses/NDI-TERMS.txt").unlink()
-        with self.assertRaisesRegex(RuntimeError, "NDI-TERMS.txt"):
-            verify_windows_zip.verify_contents(self.root, self.lock)
-
     def test_transitive_license_notice_is_required(self):
         file = self.root / "licenses/vcpkg/zlib.txt"
         file.unlink()
@@ -372,7 +376,7 @@ class PackageTests(unittest.TestCase):
 
     def test_builder_accepts_its_own_notices_and_requires_each_dependency_license(self):
         self.write_inventory("scenario-builder", self.ports)
-        for name in ("imgui.txt", "implot.txt", "boost.txt", "ndi-headers.txt", "NDI-TERMS.txt"):
+        for name in ("imgui.txt", "implot.txt", "boost.txt", "ndi-headers.txt"):
             (self.root / "licenses" / name).unlink()
         verify_windows_zip.verify_contents(self.root, self.lock, builder_only=True)
 

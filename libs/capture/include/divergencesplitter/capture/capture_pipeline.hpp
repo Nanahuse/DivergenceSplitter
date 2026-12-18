@@ -30,13 +30,15 @@ class CapturePipeline {
 public:
     using FrameSink = std::function<void(std::shared_ptr<SharedFrameEvaluation>)>;
     using ErrorSink = std::function<void(std::string)>;
+    using ThreadLauncher = std::function<std::thread(std::function<void()>)>;
 
     CapturePipeline(
         std::unique_ptr<FrameSource> source,
         FrameNormalizer normalizer,
         FrameSink frame_sink,
         ErrorSink error_sink,
-        std::shared_ptr<TimeProvider> time_provider = nullptr
+        std::shared_ptr<TimeProvider> time_provider = nullptr,
+        ThreadLauncher thread_launcher = nullptr
     );
     ~CapturePipeline();
 
@@ -52,6 +54,7 @@ public:
 
 private:
     void run();
+    std::thread launch_worker(std::function<void()> entry);
     void publish_error(const std::string& message);
 
     std::unique_ptr<FrameSource> source_;
@@ -59,9 +62,14 @@ private:
     FrameSink frame_sink_;
     ErrorSink error_sink_;
     std::shared_ptr<TimeProvider> time_provider_;
+    ThreadLauncher thread_launcher_;
 
     mutable std::mutex mutex_;
+    std::mutex lifecycle_mutex_;
     std::condition_variable cv_;
+    std::uint64_t stop_generation_{};
+    bool restart_requested_{false};
+    bool stopping_{false};
     bool stop_requested_{false};
     bool running_{false};
     std::shared_ptr<const cv::Mat> latest_preview_;
@@ -71,6 +79,7 @@ private:
     double measured_fps_{};
 
     std::thread thread_;
+    std::thread::id worker_thread_id_{};
 };
 
 }  // namespace divergencesplitter

@@ -27,19 +27,12 @@ Third-party components:
   this project. See licenses/windows-capture-device-list.txt.
 - NDI SDK Headers - MIT (per header). See licenses/ndi-headers.txt. The headers
   are used to build the dynamically loaded NDI adapter.
-- NDI Runtime - External dependency; NDI license applies. The runtime is not
-  bundled. Install it separately to use NDI input. See
-  https://ndi.link/ndisdk_license and licenses/NDI-TERMS.txt.
 
 NDI® is a registered trademark of Vizrt NDI AB. NDI website:
-https://ndi.video/. The NDI runtime is separately licensed by NDI, Inc. /
-Vizrt NDI AB and is not covered by DivergenceSplitter's MIT License.
+https://ndi.video/.
 
 When the ZIP includes ScenarioBuilder.exe, its dependencies also include:
 
 - Microsoft WebView2 SDK - BSD-3-Clause. See licenses/webview2.txt.
 - React, React DOM, and Scheduler - MIT. See licenses/react.txt,
   licenses/react-dom.txt, and licenses/scheduler.txt.
-- Microsoft Edge WebView2 Runtime - External dependency; Microsoft license
-  applies. The runtime is not bundled. See
-  https://developer.microsoft.com/microsoft-edge/webview2/.

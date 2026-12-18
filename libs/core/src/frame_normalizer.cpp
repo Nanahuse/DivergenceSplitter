@@ -2,6 +2,7 @@
 
 #include <opencv2/imgproc.hpp>
 
+#include <cstdint>
 #include <stdexcept>
 
 namespace divergencesplitter {
@@ -91,12 +92,20 @@ cv::Mat FrameNormalizer::normalize(const cv::Mat& image) const {
     const cv::Mat* current = &image;
     if (crop_margins_.has_value()) {
         const auto& margins = *crop_margins_;
-        if (margins.left + margins.right >= image.cols ||
-            margins.top + margins.bottom >= image.rows) {
+        const std::int64_t horizontal_margin =
+            static_cast<std::int64_t>(margins.left) + margins.right;
+        const std::int64_t vertical_margin =
+            static_cast<std::int64_t>(margins.top) + margins.bottom;
+        if (horizontal_margin >= image.cols ||
+            vertical_margin >= image.rows) {
             throw FrameNormalizationError("crop margins do not fit in image");
         }
-        const int width = image.cols - margins.left - margins.right;
-        const int height = image.rows - margins.top - margins.bottom;
+        const int width = static_cast<int>(
+            static_cast<std::int64_t>(image.cols) - horizontal_margin
+        );
+        const int height = static_cast<int>(
+            static_cast<std::int64_t>(image.rows) - vertical_margin
+        );
         cropped = image(cv::Rect{margins.left, margins.top, width, height}).clone();
         current = &cropped;
     }

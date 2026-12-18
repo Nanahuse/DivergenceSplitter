@@ -12,7 +12,8 @@ import {
   type ScenarioDocument,
   type WorkspaceInfo,
 } from "./model";
-import { ExposedParametersPanel, SettingsEditor } from "./ConditionSettings";
+import { SettingsEditor } from "./ConditionSettings";
+import { ExposedParametersPanel } from "./ExposedParametersPanel";
 import { ConditionUsageToolbar } from "./ConditionUsageToolbar";
 import {
   conditionExposurePanel,

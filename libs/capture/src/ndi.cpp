@@ -75,7 +75,7 @@ cv::Mat ndi_video_to_bgr(const NdiVideoView& video) {
 
 struct NdiFrameSource::Impl {
     std::shared_ptr<NdiRuntime> runtime;
-    NdiApi::Handle receiver{};
+    NdiApi::Receiver receiver;
 };
 
 NdiFrameSource::NdiFrameSource(NdiSourceOptions options, std::shared_ptr<NdiRuntime> runtime)
@@ -105,9 +105,8 @@ cv::Mat NdiFrameSource::read(MonotonicTime& captured_at) {
 }
 
 void NdiFrameSource::close() noexcept {
-    if (impl_ && impl_->receiver) {
-        impl_->runtime->api().destroy_receiver(std::exchange(impl_->receiver, nullptr));
-    }
+    // Frame leases retain the receiver until their SDK buffers are released.
+    if (impl_) impl_->receiver.reset();
 }
 
 std::string NdiFrameSource::describe() const { return options_.name; }

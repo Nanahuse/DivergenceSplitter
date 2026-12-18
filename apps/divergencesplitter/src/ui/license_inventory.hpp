@@ -28,5 +28,6 @@ struct LicenseInventory {
     const LicenseInventory* inventory
 );
 [[nodiscard]] bool open_file(std::string_view relative_path);
+[[nodiscard]] bool open_url(std::string_view url);
 
 }  // namespace divergencesplitter::ui

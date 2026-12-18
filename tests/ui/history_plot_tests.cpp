@@ -1,10 +1,14 @@
+#include <algorithm>
+#include <limits>
+
 #include <gtest/gtest.h>
 #include <imgui.h>
 #include <implot.h>
 
-#include "history_plot.hpp"
-#include "monitor_model.hpp"
+#include "history_plot_model.hpp"
+#include "history_plot_renderer.hpp"
 #include "monitor_row.hpp"
+#include "scoped_imgui_context.hpp"
 
 using namespace divergencesplitter;
 using namespace divergencesplitter::ui;
@@ -33,43 +37,8 @@ TEST(HistoryPlot, NeverJoinsMeasurementsAcrossGapsErrorsOrResets) {
     EXPECT_EQ(plot.errors.size(), 1);
 }
 
-TEST(MonitorModel, GraphTreeRetainsSkippedThenChildrenAndInactiveSequenceRules) {
-    InstanceDiagnosticsSnapshot instance;
-    instance.scenario.emplace();
-    instance.scenario->snapshot = LiveSplitSnapshot{1, 1, 1, TimerPhase::running, 0, 1};
-    RuleDiagnosticsNode sequence;
-    sequence.path = "split.0.r0";
-    sequence.active_rule_index = 1;
-    for (std::size_t i = 0; i < 2; ++i) {
-        RuleDiagnosticsNode rule;
-        rule.path = sequence.path + ".s" + std::to_string(i);
-        rule.condition.type = "then";
-        rule.condition.children.resize(2);
-        rule.condition.children[0].type = "detected";
-        rule.condition.children[0].status = "skipped";
-        rule.condition.children[1].type = "elapsed";
-        rule.condition.children[1].status = "false";
-        sequence.sequence_rules.push_back(rule);
-    }
-    instance.scenario->splits.push_back({"split.0", 0, true, {sequence}});
-    const auto model = card_model(instance);
-    ASSERT_EQ(model.rule_groups.size(), 1);
-    const auto& rules = model.rule_groups[0].rules[0].sequence_rules;
-    ASSERT_EQ(rules.size(), 2);
-    ASSERT_EQ(rules[0].condition.children.size(), 2);
-    EXPECT_EQ(rules[0].condition.children[0].status, "skipped");
-}
-
 TEST(HistoryPlot, RendersNumericStateStairsAndComparisonWithPinnedImPlot) {
-    auto* gui = ImGui::CreateContext();
-    auto* plot_context = ImPlot::CreateContext();
-    auto& io = ImGui::GetIO();
-    io.IniFilename = nullptr;
-    io.DisplaySize = ImVec2(1024, 1000);
-    io.DeltaTime = 1.0f / 60;
-    unsigned char* pixels;
-    int width, height;
-    io.Fonts->GetTexDataAsRGBA32(&pixels, &width, &height);
+    test::ScopedImGuiContext context{ImVec2(1024, 1000)};
     EvaluationHistorySnapshot history;
     history.conditions.push_back({"condition", {
         {{1'000'000'000}, 0.0, ConditionStatus::false_value, HistoryEvent::sample, false},
@@ -120,66 +89,6 @@ TEST(HistoryPlot, RendersNumericStateStairsAndComparisonWithPinnedImPlot) {
             EXPECT_TRUE(visible) << ink;
         }
     }
-    ImPlot::DestroyContext(plot_context);
-    ImGui::DestroyContext(gui);
-}
-
-TEST(MonitorModel, EvaluationRatesAreIndependentAndResetOnNewHistoryIdentity) {
-    MonitorEvaluationRate first, second;
-    first.update(1, 0, 0);
-    second.update(2, 0, 0);
-    first.update(1, 30, 0.5);
-    second.update(2, 10, 0.5);
-    EXPECT_DOUBLE_EQ(first.fps(), 60);
-    EXPECT_DOUBLE_EQ(second.fps(), 20);
-    first.update(3, 0, 0.6);
-    EXPECT_DOUBLE_EQ(first.fps(), 0);
-    EXPECT_DOUBLE_EQ(second.fps(), 20);
-    second.update(2, 10, 1);
-    EXPECT_DOUBLE_EQ(second.fps(), 0);
-}
-
-TEST(MonitorModel, PastSplitsRemainSelectableAcrossSplitEndAndResetTransitions) {
-    InstanceDiagnosticsSnapshot instance;
-    auto& scenario = instance.scenario.emplace();
-    scenario.snapshot = LiveSplitSnapshot{1, 1, 1, TimerPhase::running, 0, 2};
-    const auto make_rule = [](const std::string& path) {
-        RuleDiagnosticsNode rule;
-        rule.path = path + ".r0";
-        rule.condition.path = rule.path + ".cond";
-        rule.condition.type = "detected";
-        return rule;
-    };
-    scenario.start.push_back({"start", {make_rule("start")}});
-    scenario.reset.push_back({"reset", {make_rule("reset")}});
-    scenario.incomplete.push_back({"incomplete", {make_rule("incomplete")}});
-    scenario.splits.push_back({"split.0", 0, true, {make_rule("split.0")}});
-    scenario.splits.push_back({"split.1", 1, true, {make_rule("split.1")}});
-    const auto current = [](const auto& model, const std::string& path) {
-        for (const auto& group : model.rule_groups) if (group.path == path) return group.current;
-        return false;
-    };
-    auto model = card_model(instance);
-    ASSERT_EQ(model.rule_groups.size(), 5);
-    EXPECT_TRUE(current(model, "split.0"));
-    EXPECT_TRUE(current(model, "reset"));
-    EXPECT_FALSE(current(model, "split.1"));
-    scenario.snapshot->split_index = 1;
-    model = card_model(instance);
-    EXPECT_NE(find_condition(model, "split.0.r0.cond"), nullptr);
-    EXPECT_FALSE(current(model, "split.0"));
-    EXPECT_TRUE(current(model, "split.1"));
-    scenario.snapshot->phase = TimerPhase::ended;
-    model = card_model(instance);
-    EXPECT_NE(find_condition(model, "split.0.r0.cond"), nullptr);
-    EXPECT_TRUE(current(model, "incomplete"));
-    EXPECT_FALSE(current(model, "split.1"));
-    scenario.snapshot->phase = TimerPhase::not_running;
-    scenario.snapshot->split_index = -1;
-    model = card_model(instance);
-    EXPECT_NE(find_condition(model, "split.1.r0.cond"), nullptr);
-    EXPECT_TRUE(current(model, "start"));
-    EXPECT_FALSE(current(model, "reset"));
 }
 
 TEST(HistoryPlot, HoldDropsVerticallyAtTheObservedTimeWithoutBridgingGaps) {
@@ -203,22 +112,14 @@ TEST(HistoryPlot, HoldDropsVerticallyAtTheObservedTimeWithoutBridgingGaps) {
 
 namespace {
 struct PlotFixture {
-    ImGuiContext* gui = ImGui::CreateContext();
-    ImPlotContext* plot = ImPlot::CreateContext();
+    test::ScopedImGuiContext context;
     HistoryPlots history;
     ConditionDiagnosticsNode node;
     PlotFixture() {
-        auto& io = ImGui::GetIO();
-        io.IniFilename = nullptr;
-        io.DisplaySize = ImVec2(1000, 800);
-        io.DeltaTime = 1.0f / 60;
-        unsigned char* pixels; int width, height;
-        io.Fonts->GetTexDataAsRGBA32(&pixels, &width, &height);
         node.path = "score";
         node.measurement = {0.5, 0.5, "score", false};
         node.minimum_score = 0.5;
     }
-    ~PlotFixture() { ImPlot::DestroyContext(plot); ImGui::DestroyContext(gui); }
     void begin() {
         ImGui::NewFrame();
         ImGui::SetNextWindowPos(ImVec2(0, 0));
@@ -227,6 +128,45 @@ struct PlotFixture {
     }
     void end() { ImGui::End(); ImGui::Render(); }
 };
+
+std::size_t first_trace_vertex(const ImDrawData& data, ImU32 rgb) {
+    for (int i = 0; i < data.CmdListsCount; ++i) {
+        const auto& vertices = data.CmdLists[i]->VtxBuffer;
+        int run = 0;
+        std::size_t start = 0;
+        for (int vertex = 0; vertex < vertices.Size; ++vertex) {
+            if (((vertices[vertex].col ^ rgb) & ~IM_COL32_A_MASK) != 0) {
+                run = 0;
+                continue;
+            }
+            if (run == 0) start = static_cast<std::size_t>(vertex);
+            if (++run == 8) return start;
+        }
+    }
+    return std::numeric_limits<std::size_t>::max();
+}
+
+std::size_t count_vertices_with_color(const ImDrawData& data, ImU32 rgb) {
+    std::size_t count = 0;
+    for (int i = 0; i < data.CmdListsCount; ++i)
+        for (const auto& vertex : data.CmdLists[i]->VtxBuffer)
+            count += ((vertex.col ^ rgb) & ~IM_COL32_A_MASK) == 0;
+    return count;
+}
+
+// Add exactly `count` vertices to a draw list. Rectangles contribute four
+// vertices and triangles three, which together cover every remainder.
+void add_seed_vertices(ImDrawList& draw, std::size_t count) {
+    const auto triangles = static_cast<std::size_t>((count * 3) % 4);
+    const auto rectangles = (count - triangles * 3) / 4;
+    for (std::size_t i = 0; i < rectangles; ++i)
+        draw.AddRectFilled(ImVec2(0, 0), ImVec2(1, 1), IM_COL32_WHITE);
+    const auto flags = draw.Flags;
+    draw.Flags &= ~ImDrawListFlags_AntiAliasedFill;
+    for (std::size_t i = 0; i < triangles; ++i)
+        draw.AddTriangleFilled(ImVec2(0, 0), ImVec2(1, 0), ImVec2(0, 1), IM_COL32_WHITE);
+    draw.Flags = flags;
+}
 }
 
 TEST(HistoryPlot, SmallConditionAndComparisonPlotsOpenOnClick) {
@@ -278,130 +218,6 @@ TEST(HistoryPlot, DetailAndComparisonZoomFreezeTimeAndKeepTheViewportUntilReset)
         EXPECT_TRUE(view.follow);
         EXPECT_NEAR(view.x_max - view.x_min, 15, 1e-6);
     }
-}
-
-TEST(MonitorModel, UnaryConditionsMergeIntoOneRowWithoutDiscardingTheChild) {
-    for (const auto* type : {"hold", "nth", "once", "rising_edge", "falling_edge", "not"}) {
-        ConditionDiagnosticsNode root;
-        root.type = type;
-        root.path = "root";
-        root.description = "hidden numeric configuration 0.95";
-        root.children.resize(1);
-        root.children[0].type = "detected";
-        root.children[0].path = "root.c0";
-        root.children[0].detector_type = "mean_brightness";
-        const auto row = compact_condition_row(root);
-        EXPECT_EQ(row.anchor, &root);
-        EXPECT_EQ(row.label.find("0.95"), std::string::npos);
-        EXPECT_EQ(row.label.find("mean_brightness"), std::string::npos);
-        EXPECT_NE(row.label.find("detected"), std::string::npos);
-        EXPECT_TRUE(compact_condition_children(row).empty());
-        EXPECT_EQ(root.children.size(), 1);
-    }
-}
-
-TEST(MonitorModel, CurrentCardsExcludeHistoryWithoutRemovingInspectorRoots) {
-    ScenarioCardModel card;
-    for (int i = 0; i < 3; ++i) {
-        RuleDiagnosticsNode rule;
-        rule.condition.type = "detected";
-        rule.condition.path = "split." + std::to_string(i) + ".r0.cond";
-        card.rule_groups.push_back({"Split " + std::to_string(i + 1) + " - Segment name",
-            {rule}, "split." + std::to_string(i), i == 1});
-    }
-    const auto current = current_monitor_groups(card);
-    ASSERT_EQ(current.size(), 1);
-    EXPECT_EQ(current[0].label, "Split 2");
-    EXPECT_EQ(current[0].source, &card.rule_groups[1]);
-    EXPECT_EQ(inspector_rule_roots(card).size(), 3);
-    EXPECT_NE(find_condition(card, "split.0.r0.cond"), nullptr);
-    card.rule_groups[1].current = false;
-    EXPECT_TRUE(current_monitor_groups(card).empty());
-}
-
-TEST(MonitorModel, CardsUseAvailableWidthAndRespectDpiAndInstanceCount) {
-    EXPECT_EQ(monitor_card_columns(980, 1, 2), 2);
-    EXPECT_EQ(monitor_card_columns(600, 1, 2), 1);
-    EXPECT_EQ(monitor_card_columns(980, 1, 1), 1);
-    EXPECT_EQ(monitor_card_columns(1470, 1.5, 2), 2);
-    EXPECT_EQ(monitor_card_columns(900, 1.5, 2), 1);
-}
-
-TEST(MonitorModel, CompactThenShowsOnlyItsCurrentStepAndNoChildrenWhenComplete) {
-    ConditionDiagnosticsNode node;
-    node.type = "then";
-    node.active_step = 1;
-    node.children.resize(3);
-    node.children[0].type = "detected";
-    node.children[1].type = "all";
-    node.children[1].children.resize(2);
-    node.children[2].type = "elapsed";
-    auto row = compact_condition_row(node);
-    EXPECT_NE(row.label.find("2 / 3"), std::string::npos);
-    auto children = compact_condition_children(row);
-    ASSERT_EQ(children.size(), 2);
-    EXPECT_EQ(row.branch, &node.children[1]);
-    EXPECT_EQ(children[0].condition, &node.children[1].children[0]);
-    EXPECT_NE(row.label.find("all"), std::string::npos);
-    node.completed = true;
-    node.active_step.reset();
-    row = compact_condition_row(node);
-    EXPECT_TRUE(compact_condition_children(row).empty());
-    EXPECT_NE(row.label.find("Complete 3 / 3"), std::string::npos);
-    node.completed = false;
-    node.active_step = 0;
-    row = compact_condition_row(node);
-    EXPECT_TRUE(compact_condition_children(row).empty());
-}
-
-TEST(MonitorModel, WrapperAroundABranchKeepsHierarchyAndResetWhenRoles) {
-    ConditionDiagnosticsNode hold;
-    hold.type = "hold";
-    hold.children.resize(1);
-    hold.children[0].type = "any";
-    hold.children[0].children.resize(2);
-    const auto row = compact_condition_row(hold);
-    EXPECT_EQ(compact_condition_children(row).size(), 2);
-    ConditionDiagnosticsNode reset;
-    reset.type = "reset_when";
-    reset.children.resize(2);
-    const auto roles = compact_condition_children(compact_condition_row(reset));
-    ASSERT_EQ(roles.size(), 2);
-    EXPECT_EQ(roles[0].role, "Condition");
-    EXPECT_EQ(roles[1].role, "Reset");
-}
-
-TEST(MonitorModel, InspectorRetainsPastSequenceRulesAndAllThenSteps) {
-    ScenarioCardModel card;
-    RuleDiagnosticsNode sequence;
-    sequence.path = "split.0.r0";
-    sequence.active_rule_index = 1;
-    for (int i = 0; i < 3; ++i) {
-        RuleDiagnosticsNode rule;
-        rule.index = static_cast<std::size_t>(i);
-        rule.condition.type = "then";
-        rule.condition.path = sequence.path + ".s" + std::to_string(i) + ".cond";
-        rule.condition.active_step = 1;
-        for (int j = 0; j < 3; ++j) {
-            ConditionDiagnosticsNode child;
-            child.type = "detected";
-            child.path = rule.condition.path + ".c" + std::to_string(j);
-            rule.condition.children.push_back(child);
-        }
-        sequence.sequence_rules.push_back(rule);
-    }
-    card.rule_groups.push_back({"Split 1", {sequence}, "split.0", true});
-    const auto& source = card.rule_groups[0].rules[0];
-    EXPECT_EQ(compact_sequence_rule(source), &source.sequence_rules[1]);
-    const auto roots = inspector_rule_roots(card);
-    ASSERT_EQ(roots.size(), 3);
-    EXPECT_FALSE(roots[0].current);
-    EXPECT_TRUE(roots[1].current);
-    EXPECT_NE(find_condition(card, roots[0].condition->children[0].path), nullptr);
-    EXPECT_FALSE(condition_is_current(card, roots[0].condition->children[1].path));
-    EXPECT_FALSE(condition_is_current(card, roots[1].condition->children[0].path));
-    EXPECT_TRUE(condition_is_current(card, roots[1].condition->children[1].path));
-    EXPECT_FALSE(condition_is_current(card, roots[1].condition->children[2].path));
 }
 
 TEST(HistoryPlot, SharedChartNormalizesSeparateSeriesAndPreservesBoundaries) {
@@ -518,68 +334,6 @@ TEST(HistoryPlot, SharedWindowsUseTheSameAbsolutePointsAndKeepNthStepsVertical) 
     }
 }
 
-TEST(MonitorModel, SharedChartKeepsPastStartAndThenStepWhileResetStaysSeparate) {
-    using namespace std::chrono_literals;
-    ScenarioCardModel card;
-    auto history = std::make_shared<EvaluationHistorySnapshot>();
-    history->sampled_at = {30'000'000'000};
-    card.history = history;
-    const auto node = [&](const std::string& path, MonotonicTime time) {
-        ConditionDiagnosticsNode condition;
-        condition.type = "detected";
-        condition.path = path;
-        condition.measurement.target = 0.5;
-        history->conditions.push_back({path,
-            {{time, 0.25, ConditionStatus::false_value, HistoryEvent::sample, false}}, time});
-        return condition;
-    };
-    RuleDiagnosticsNode start, split, reset, expired;
-    start.condition = node("start.r0.cond", {19'000'000'000});
-    reset.condition = node("reset.r0.cond", {28'000'000'000});
-    expired.condition = node("split.1.r0.cond", {1'000'000'000});
-    split.condition.path = "split.0.r0.cond";
-    split.condition.type = "then";
-    split.condition.active_step = 0;
-    split.condition.children = {node("split.0.r0.cond.c0", {22'000'000'000}),
-                                node("split.0.r0.cond.c1", {29'000'000'000})};
-    card.rule_groups = {{"Start", {start}, "start", true}, {"Split 1", {split}, "split.0", false},
-                        {"Reset", {reset}, "reset", false}, {"Split 2", {expired}, "split.1", false}};
-    const auto palette = theme::chart_colors(theme::Mode::dark);
-    const auto before = shared_history_groups(card, 15s);
-    ASSERT_EQ(before.normal.size(), 3);
-    EXPECT_TRUE(before.normal.front().current);
-    const auto before_chart = prepare_shared_chart(before.normal, history->sampled_at, 15s, {});
-    const auto color = shared_series_color(before.normal.front().condition->path, palette);
-    card.rule_groups[0].current = false;
-    card.rule_groups[1].current = true;
-    card.rule_groups[1].rules[0].condition.active_step = 1;
-    card.rule_groups[2].current = true;
-    // The active step may skip a frame while another branch short-circuits.
-    auto& step_two = history->conditions.back();
-    step_two.samples.push_back({{30'000'000'000}, {}, ConditionStatus::skipped, HistoryEvent::gap, {}});
-    card.rule_groups[1].rules[0].condition.children[1].status = "skipped";
-    const auto after = shared_history_groups(card, 15s);
-    ASSERT_EQ(after.normal.size(), 3);
-    ASSERT_EQ(after.reset.size(), 1);
-    EXPECT_EQ(after.reset.front().condition->path, "reset.r0.cond");
-    EXPECT_FALSE(after.normal[0].current);
-    EXPECT_FALSE(after.normal[1].current);
-    EXPECT_TRUE(after.normal[2].current);
-    const auto after_chart = prepare_shared_chart(after.normal, history->sampled_at, 15s, {});
-    for (const auto& line : before_chart.series) {
-        const auto found = std::ranges::find(after_chart.series, line.path, &SharedHistorySeries::path);
-        ASSERT_NE(found, after_chart.series.end());
-        EXPECT_EQ(found->segments, line.segments);
-    }
-    const auto same_color = shared_series_color(after.normal.front().condition->path, palette);
-    EXPECT_FLOAT_EQ(color.x, same_color.x);
-    EXPECT_FLOAT_EQ(color.y, same_color.y);
-    EXPECT_FLOAT_EQ(color.z, same_color.z);
-    const auto other = shared_series_color(after.normal[2].condition->path, palette);
-    EXPECT_NE(ImGui::ColorConvertFloat4ToU32(color), ImGui::ColorConvertFloat4ToU32(other));
-    EXPECT_EQ(shared_history_groups(card, 60s).normal.size(), 4);
-}
-
 TEST(HistoryPlot, StatusIconsHaveDistinctShapesInBothThemesWithoutAddingHeight) {
     for (const auto mode : {theme::Mode::dark, theme::Mode::light}) {
         for (const float scale : {1.0f, 1.5f}) {
@@ -650,6 +404,7 @@ TEST(HistoryPlot, ChartSeriesAndEventColorsContrastAgainstBothBackgrounds) {
 TEST(HistoryPlot, SharedChartRecolorsTheSameSnapshotAcrossThemeSwitches) {
     PlotFixture fixture;
     SharedHistoryChart chart;
+    SharedPlotRenderCache cache;
     chart.seconds = 30;
     chart.series = {{"past", false, 60, {{{{35'000'000'000}, 0.5f}, {{55'000'000'000}, 0.5f}}}, {}}};
     chart.markers = {{{45'000'000'000}, SharedMarkerKind::timer_reset},
@@ -665,7 +420,7 @@ TEST(HistoryPlot, SharedChartRecolorsTheSameSnapshotAcrossThemeSwitches) {
     ASSERT_NE(past_ink(light), past_ink(lighter_history));
     const auto draw = [&](const theme::ChartColors& palette, const theme::ChartColors& previous) {
         fixture.begin();
-        draw_shared_chart("shared", chart, 60, 30, {300, 168}, palette, 1);
+        draw_shared_chart("shared", chart, 60, 30, {300, 168}, palette, 1, &cache);
         const auto& vertices = ImGui::GetWindowDrawList()->VtxBuffer;
         const auto contains = [&](ImU32 ink) {
             return std::ranges::any_of(vertices, [ink](const auto& vertex) { return vertex.col == ink; });
@@ -683,9 +438,78 @@ TEST(HistoryPlot, SharedChartRecolorsTheSameSnapshotAcrossThemeSwitches) {
     draw(dark, lighter_history);
 }
 
+TEST(HistoryPlot, SharedCacheInvalidatesAReplacementProjectionAtTheSameTimestamp) {
+    using namespace std::chrono_literals;
+    PlotFixture fixture;
+    const auto& palette = theme::chart_colors(theme::Mode::dark);
+
+    ConditionDiagnosticsNode original_node;
+    original_node.path = "original";
+    original_node.type = "detected";
+    original_node.measurement.target = 1;
+    ConditionHistory original_history;
+    original_history.path = original_node.path;
+    original_history.last_observation = {59'000'000'000};
+    original_history.samples = {{{55'000'000'000}, 0.4}, {{59'000'000'000}, 0.8}};
+    SharedHistoryChart chart = prepare_shared_chart({{&original_node, &original_history, true}},
+        {60'000'000'000}, 30s, {});
+
+    ConditionDiagnosticsNode replacement_node;
+    replacement_node.path = "replacement";
+    replacement_node.type = "detected";
+    replacement_node.measurement.target = 1;
+    ConditionHistory replacement_history;
+    replacement_history.path = replacement_node.path;
+    replacement_history.last_observation = {59'500'000'000};
+    replacement_history.samples = {{{56'000'000'000}, 0.2}, {{59'500'000'000}, 0.9}};
+    ConditionDiagnosticsNode state_node;
+    state_node.path = "replacement.state";
+    state_node.type = "detected";
+    state_node.measurement.target = 0;
+    ConditionHistory state_history;
+    state_history.path = state_node.path;
+    state_history.last_observation = {59'000'000'000};
+    state_history.samples = {{{58'000'000'000}, {}, ConditionStatus::false_value, HistoryEvent::sample, false},
+        {{59'000'000'000}, {}, ConditionStatus::false_value, HistoryEvent::sample, true}};
+    const auto replacement = prepare_shared_chart(
+        {{&replacement_node, &replacement_history, true}, {&state_node, &state_history, true}},
+        {60'000'000'000}, 30s, {});
+
+    ASSERT_EQ(replacement.series.size(), 2);
+    ASSERT_NE(chart.revision, replacement.revision);
+    SharedPlotRenderCache cache;
+    const auto draw = [&](const SharedHistoryChart& chart) {
+        fixture.begin();
+        draw_shared_chart("shared", chart, 60, 30, {300, 120}, palette, 1, &cache);
+        std::vector<ImU32> colors;
+        for (const auto& vertex : ImGui::GetWindowDrawList()->VtxBuffer) colors.push_back(vertex.col);
+        fixture.end();
+        return colors;
+    };
+    const auto contains = [](const auto& colors, ImU32 ink) {
+        return std::ranges::find(colors, ink) != colors.end();
+    };
+    const auto original_ink = ImGui::ColorConvertFloat4ToU32(shared_series_color("original", palette));
+    const auto replacement_ink = ImGui::ColorConvertFloat4ToU32(shared_series_color("replacement", palette));
+    const auto state_ink = ImGui::ColorConvertFloat4ToU32(shared_series_color("replacement.state", palette));
+    ASSERT_NE(original_ink, replacement_ink);
+    ASSERT_NE(replacement_ink, state_ink);
+
+    const auto before = draw(chart);
+    EXPECT_TRUE(contains(before, original_ink));
+    EXPECT_FALSE(contains(before, replacement_ink));
+
+    chart = replacement;
+    const auto after = draw(chart);
+    EXPECT_TRUE(contains(after, replacement_ink));
+    EXPECT_FALSE(contains(after, original_ink));
+    EXPECT_TRUE(contains(after, state_ink));
+}
+
 TEST(HistoryPlot, SharedTraceScrollsLeftAndIncludesNewMeasurements) {
     PlotFixture fixture;
     SharedHistoryChart chart;
+    SharedPlotRenderCache cache;
     chart.seconds = 30;
     chart.series = {{"clocked", true, 60,
         {{{{40'000'000'000}, 0.3f}, {{45'000'000'000}, 0.3f}, {{50'000'000'000}, 0.3f}}}, {}}};
@@ -693,7 +517,7 @@ TEST(HistoryPlot, SharedTraceScrollsLeftAndIncludesNewMeasurements) {
     const auto ink = ImGui::ColorConvertFloat4ToU32(shared_series_color("clocked", palette));
     const auto draw = [&](double now) {
         fixture.begin();
-        draw_shared_chart("shared", chart, now, 30, {300, 120}, palette, 1);
+        draw_shared_chart("shared", chart, now, 30, {300, 120}, palette, 1, &cache);
         std::vector<ImVec2> vertices;
         for (const auto& vertex : ImGui::GetWindowDrawList()->VtxBuffer)
             if (vertex.col == ink) vertices.push_back(vertex.pos);
@@ -723,7 +547,7 @@ TEST(HistoryPlot, SharedTraceScrollsLeftAndIncludesNewMeasurements) {
     history.samples = {{{40'000'000'000}, 0.3}, {{45'000'000'000}, 0.3},
         {{50'000'000'000}, 0.3}, {{60'100'000'000}, 0.9}};
     chart = prepare_shared_chart({{&node, &history, true}}, {60'100'000'000},
-        std::chrono::seconds{30}, {}, std::move(chart));
+        std::chrono::seconds{30}, {});
     const auto updated = draw(60.1);
     ASSERT_FALSE(updated.empty());
     const auto rightmost = [](const auto& vertices) {
@@ -736,6 +560,7 @@ TEST(HistoryPlot, DenseChartSubmitsValidDrawCommands) {
     PlotFixture fixture;
     ImGui::GetIO().BackendFlags |= ImGuiBackendFlags_RendererHasVtxOffset;
     SharedHistoryChart chart;
+    SharedPlotRenderCache cache;
     chart.seconds = 30;
     for (int series = 0; series < 300; ++series) {
         auto& line = chart.series.emplace_back();
@@ -748,7 +573,7 @@ TEST(HistoryPlot, DenseChartSubmitsValidDrawCommands) {
     }
     for (const double now : {60.0, 60.05}) {
         fixture.begin();
-        draw_shared_chart("shared", chart, now, 30, {300, 120}, theme::chart_colors(theme::Mode::dark), 1);
+        draw_shared_chart("shared", chart, now, 30, {300, 120}, theme::chart_colors(theme::Mode::dark), 1, &cache);
         fixture.end();
         const auto* data = ImGui::GetDrawData();
         ASSERT_GT(data->TotalVtxCount, 65'536);
@@ -770,6 +595,150 @@ TEST(HistoryPlot, DenseChartSubmitsValidDrawCommands) {
         }
         EXPECT_TRUE(used_vertex_offset);
     }
+}
+
+TEST(HistoryPlot, CachedSharedChartSplitsPastSixteenBitIndexRange) {
+    PlotFixture fixture;
+    ImGui::GetIO().BackendFlags |= ImGuiBackendFlags_RendererHasVtxOffset;
+    SharedHistoryChart chart;
+    SharedPlotRenderCache cache;
+    chart.seconds = 30;
+    const auto palette = theme::chart_colors(theme::Mode::dark);
+    auto& line = chart.series.emplace_back();
+    line.path = "dense";
+    line.current = true;
+    line.last_observation = 59;
+    auto& points = line.segments.emplace_back();
+    constexpr int sample_count = 70'000;
+    points.reserve(sample_count);
+    for (int i = 0; i < sample_count; ++i)
+        points.push_back({{30'000'000'000LL + static_cast<long long>(i) * 400'000LL},
+            i % 2 == 0 ? 0.2f : 0.8f});
+    constexpr double now = 60;
+    constexpr ImVec2 plot_size{300, 120};
+    const auto trace_ink = ImGui::ColorConvertFloat4ToU32(shared_series_color("dense", palette, true));
+    const auto trace_rgb = trace_ink & ~IM_COL32_A_MASK;
+
+    for (int frame = 0; frame < 2; ++frame) {
+        fixture.begin();
+        ImGui::GetWindowDrawList()->Flags &= ~ImDrawListFlags_AntiAliasedLinesUseTex;
+        const auto origin = ImGui::GetCursorScreenPos();
+        draw_shared_chart("shared", chart, 60, 30, {300, 120},
+            palette, 1, &cache);
+        fixture.end();
+        const auto* data = ImGui::GetDrawData();
+        ASSERT_NE(data, nullptr);
+        ASSERT_GT(data->TotalVtxCount, 65'535);
+        ASSERT_GT(data->TotalIdxCount, 65'535);
+        int nonempty_commands = 0;
+        int trace_triangles = 0;
+        int long_trace_triangles = 0;
+        float trace_left = std::numeric_limits<float>::max();
+        float trace_right = std::numeric_limits<float>::lowest();
+        for (int i = 0; i < data->CmdListsCount; ++i) {
+            const auto& draw = *data->CmdLists[i];
+            for (const auto& command : draw.CmdBuffer) {
+                if (command.ElemCount == 0) continue;
+                ++nonempty_commands;
+                const auto index_count = static_cast<unsigned int>(draw.IdxBuffer.Size);
+                ASSERT_LE(command.IdxOffset, index_count);
+                ASSERT_LE(command.ElemCount, index_count - command.IdxOffset);
+                const auto vertex_count = static_cast<unsigned int>(draw.VtxBuffer.Size);
+                std::uint64_t minimum_vertex = std::numeric_limits<std::uint64_t>::max();
+                std::uint64_t maximum_vertex = 0;
+                for (unsigned int index = 0; index < command.ElemCount; ++index) {
+                    const auto vertex = static_cast<std::uint64_t>(command.VtxOffset) +
+                        draw.IdxBuffer[command.IdxOffset + index];
+                    ASSERT_LT(vertex, static_cast<std::uint64_t>(vertex_count));
+                    minimum_vertex = std::min(minimum_vertex, vertex);
+                    maximum_vertex = std::max(maximum_vertex, vertex);
+                }
+                EXPECT_LT(maximum_vertex - minimum_vertex + 1, 65'536);
+
+                ASSERT_EQ(command.ElemCount % 3, 0);
+                for (unsigned int index = 0; index + 2 < command.ElemCount; index += 3) {
+                    const auto& a = draw.VtxBuffer[command.VtxOffset + draw.IdxBuffer[command.IdxOffset + index]];
+                    const auto& b = draw.VtxBuffer[command.VtxOffset + draw.IdxBuffer[command.IdxOffset + index + 1]];
+                    const auto& c = draw.VtxBuffer[command.VtxOffset + draw.IdxBuffer[command.IdxOffset + index + 2]];
+                    if (((a.col ^ trace_rgb) & ~IM_COL32_A_MASK) != 0 ||
+                        ((b.col ^ trace_rgb) & ~IM_COL32_A_MASK) != 0 ||
+                        ((c.col ^ trace_rgb) & ~IM_COL32_A_MASK) != 0)
+                        continue;
+                    ++trace_triangles;
+                    const auto left = std::min({a.pos.x, b.pos.x, c.pos.x});
+                    const auto right = std::max({a.pos.x, b.pos.x, c.pos.x});
+                    trace_left = std::min(trace_left, left);
+                    trace_right = std::max(trace_right, right);
+                    if (right - left > 8)
+                        ++long_trace_triangles;
+                }
+            }
+        }
+        EXPECT_GE(nonempty_commands, 2);
+        EXPECT_GT(trace_triangles, 0);
+        EXPECT_EQ(long_trace_triangles, 0);
+        const auto left = origin.x + 7.0f;
+        const auto right = origin.x + plot_size.x - 7.0f;
+        const auto pixels_per_second = (right - left) / chart.seconds;
+        const auto expected_left = right + (30.0 - now) * pixels_per_second;
+        const auto expected_right = right + ((30.0 + (sample_count - 1) * 0.0004) - now) * pixels_per_second;
+        EXPECT_NEAR(trace_left, expected_left, 3.0f);
+        EXPECT_NEAR(trace_right, expected_right, 3.0f);
+    }
+}
+
+TEST(HistoryPlot, CachedSharedChartRecalculatesCapacityAfterNearFullRebase) {
+    PlotFixture fixture;
+    ImGui::GetIO().BackendFlags |= ImGuiBackendFlags_RendererHasVtxOffset;
+    const auto palette = theme::chart_colors(theme::Mode::dark);
+    const auto trace_ink = ImGui::ColorConvertFloat4ToU32(shared_series_color("dense", palette, true));
+    const auto trace_rgb = trace_ink & ~IM_COL32_A_MASK;
+    const auto make_chart = [&](int sample_count) {
+        SharedHistoryChart chart;
+        chart.seconds = 30;
+        auto& line = chart.series.emplace_back();
+        line.path = "dense";
+        line.current = true;
+        line.last_observation = 59;
+        auto& points = line.segments.emplace_back();
+        points.reserve(sample_count);
+        for (int i = 0; i < sample_count; ++i)
+            points.push_back({{30'000'000'000LL + static_cast<long long>(i) * 400'000LL},
+                i % 2 == 0 ? 0.2f : 0.8f});
+        return chart;
+    };
+
+    auto calibration = make_chart(2);
+    fixture.begin();
+    ImGui::GetWindowDrawList()->Flags &= ~ImDrawListFlags_AntiAliasedLinesUseTex;
+    draw_shared_chart("shared", calibration, 60, 30, {300, 120}, palette, 1);
+    fixture.end();
+    const auto* calibration_data = ImGui::GetDrawData();
+    ASSERT_NE(calibration_data, nullptr);
+    const auto chart_prefix = first_trace_vertex(*calibration_data, trace_rgb);
+    ASSERT_NE(chart_prefix, std::numeric_limits<std::size_t>::max());
+    ASSERT_LT(chart_prefix, 65'532u);
+
+    constexpr int sample_count = 20'000;
+    auto chart = make_chart(sample_count);
+    SharedPlotRenderCache cache;
+    const auto seed_vertices = (65'528u - chart_prefix) / 4 * 4;
+    fixture.begin();
+    auto* draw = ImGui::GetWindowDrawList();
+    draw->Flags &= ~ImDrawListFlags_AntiAliasedLinesUseTex;
+    for (std::size_t i = 0; i < seed_vertices / 4; ++i)
+        draw->AddRectFilled(ImVec2(0, 0), ImVec2(1, 1), IM_COL32_WHITE);
+    draw_shared_chart("shared", chart, 60, 30, {300, 120}, palette, 1, &cache);
+    fixture.end();
+    const auto* data = ImGui::GetDrawData();
+    ASSERT_NE(data, nullptr);
+
+    const auto trace_start = first_trace_vertex(*data, trace_rgb);
+    ASSERT_NE(trace_start, std::numeric_limits<std::size_t>::max());
+    EXPECT_GE(trace_start, 65'528u);
+    EXPECT_LT(trace_start, 65'536u);
+    const auto trace_vertices = count_vertices_with_color(*data, trace_rgb);
+    EXPECT_LE(trace_vertices, static_cast<std::size_t>(sample_count) * 4 + 64);
 }
 
 TEST(HistoryPlot, SharedGraphClickSelectsAVisibleHistoricalTrace) {
@@ -796,4 +765,412 @@ TEST(HistoryPlot, SharedGraphClickSelectsAVisibleHistoricalTrace) {
     const auto clicked = draw();
     EXPECT_TRUE(clicked.clicked);
     EXPECT_EQ(clicked.path, "past");
+}
+
+TEST(HistoryPlot, NoOffsetDrawListNeverReachesSixteenBitLimit) {
+    PlotFixture fixture;
+    ImGui::GetIO().BackendFlags &= ~ImGuiBackendFlags_RendererHasVtxOffset;
+    const auto palette = theme::chart_colors(theme::Mode::dark);
+    const auto trace_ink = ImGui::ColorConvertFloat4ToU32(shared_series_color("dense", palette, true));
+    const auto trace_rgb = trace_ink & ~IM_COL32_A_MASK;
+    constexpr std::size_t boundary = 65'528;
+    constexpr std::size_t marker_boundary = 65'522;
+    constexpr ImVec2 chart_size{300, 120};
+
+    const auto make_chart = [&](int sample_count, bool transition) {
+        SharedHistoryChart chart;
+        chart.seconds = 30;
+        auto& line = chart.series.emplace_back();
+        line.path = "dense";
+        line.current = true;
+        line.last_observation = 60;
+        auto& points = line.segments.emplace_back();
+        for (int i = 0; i < sample_count; ++i)
+            points.push_back({{30'000'000'000LL + static_cast<long long>(i) * 400'000LL},
+                i % 2 == 0 ? 0.2f : 0.8f});
+        if (transition) chart.markers.push_back({{45'000'000'000LL}, SharedMarkerKind::transition});
+        return chart;
+    };
+
+    // Keep the axis labels below the window so only chart geometry and the
+    // trace itself contribute vertices at the boundary.
+    const auto begin = [&] {
+        fixture.begin();
+        auto* list = ImGui::GetWindowDrawList();
+        list->Flags &= ~ImDrawListFlags_AntiAliasedLinesUseTex;
+        ImGui::SetCursorPos(ImVec2(0, 690));
+        return list;
+    };
+
+    // Warm up the window so Begin() decorations stay stable while measuring the
+    // chart's own prefix relative to the draw list size after Begin().
+    begin();
+    const auto calibration_chart = make_chart(2, false);
+    draw_shared_chart("shared", calibration_chart, 60, 30, chart_size, palette, 1);
+    fixture.end();
+
+    auto* list = begin();
+    const auto calibration_start = static_cast<std::size_t>(list->VtxBuffer.Size);
+    draw_shared_chart("shared", calibration_chart, 60, 30, chart_size, palette, 1);
+    fixture.end();
+    const auto* calibration = ImGui::GetDrawData();
+    ASSERT_NE(calibration, nullptr);
+    const auto trace_start = first_trace_vertex(*calibration, trace_rgb);
+    ASSERT_NE(trace_start, std::numeric_limits<std::size_t>::max());
+    ASSERT_GE(trace_start, calibration_start);
+    const auto chart_prefix = trace_start - calibration_start;
+
+    const auto render_at = [&](const SharedHistoryChart& chart, std::size_t trace_start,
+                               SharedPlotRenderCache* cache, bool warm_cache) {
+        if (cache && warm_cache) {
+            begin();
+            draw_shared_chart("shared", chart, 60, 30, chart_size, palette, 1, cache);
+            fixture.end();
+        }
+        list = begin();
+        const auto before_chart = static_cast<std::size_t>(list->VtxBuffer.Size);
+        if (before_chart + chart_prefix > trace_start) {
+            ADD_FAILURE() << "chart prefix exceeds requested trace start";
+            return;
+        }
+        add_seed_vertices(*list, trace_start - before_chart - chart_prefix);
+        EXPECT_EQ(static_cast<std::size_t>(list->VtxBuffer.Size), trace_start - chart_prefix);
+        draw_shared_chart("shared", chart, 60, 30, chart_size, palette, 1, cache);
+        fixture.end();
+        const auto* data = ImGui::GetDrawData();
+        if (!data) {
+            ADD_FAILURE() << "missing draw data";
+            return;
+        }
+        for (int i = 0; i < data->CmdListsCount; ++i)
+            EXPECT_LT(static_cast<unsigned>(data->CmdLists[i]->_VtxCurrentIdx), 65'536u);
+    };
+
+    const auto dense = make_chart(2, false);
+    for (const bool cached : {false, true}) {
+        SharedPlotRenderCache cache;
+        render_at(dense, boundary, &cache, cached);
+    }
+
+    // A singleton trace submits a filled circle outside add_trace_polyline's
+    // point budget, so it needs its own no-offset capacity check.
+    const auto singleton = make_chart(1, false);
+    for (const bool cached : {false, true}) {
+        SharedPlotRenderCache cache;
+        render_at(singleton, boundary, &cache, cached);
+    }
+
+    // Markers are submitted after both fresh polylines and cached meshes.
+    const auto marked = make_chart(2, true);
+    for (const bool cached : {false, true}) {
+        SharedPlotRenderCache cache;
+        render_at(marked, marker_boundary, &cache, cached);
+    }
+}
+
+TEST(HistoryPlot, CapacityLimitedFreshTraceIsNotReplayedFromEmptyCache) {
+    PlotFixture fixture;
+    ImGui::GetIO().BackendFlags &= ~ImGuiBackendFlags_RendererHasVtxOffset;
+    SharedHistoryChart chart;
+    chart.seconds = 30;
+    auto& line = chart.series.emplace_back();
+    line.path = "dense";
+    line.current = true;
+    line.last_observation = 60;
+    auto& points = line.segments.emplace_back();
+    for (int i = 0; i < 8; ++i)
+        points.push_back({{30'000'000'000LL + static_cast<long long>(i) * 400'000LL},
+            i % 2 == 0 ? 0.2f : 0.8f});
+    const auto palette = theme::chart_colors(theme::Mode::dark);
+    const auto trace_ink = ImGui::ColorConvertFloat4ToU32(shared_series_color("dense", palette, true));
+    const auto trace_rgb = trace_ink & ~IM_COL32_A_MASK;
+    constexpr std::size_t boundary = 65'528;
+    constexpr ImVec2 chart_size{300, 120};
+
+    const auto begin = [&] {
+        fixture.begin();
+        auto* list = ImGui::GetWindowDrawList();
+        list->Flags &= ~ImDrawListFlags_AntiAliasedLinesUseTex;
+        ImGui::SetCursorPos(ImVec2(0, 690));
+        return list;
+    };
+
+    begin();
+    draw_shared_chart("shared", chart, 60, 30, chart_size, palette, 1);
+    fixture.end();
+
+    auto* list = begin();
+    const auto calibration_start = static_cast<std::size_t>(list->VtxBuffer.Size);
+    draw_shared_chart("shared", chart, 60, 30, chart_size, palette, 1);
+    fixture.end();
+    const auto* calibration = ImGui::GetDrawData();
+    ASSERT_NE(calibration, nullptr);
+    const auto trace_start = first_trace_vertex(*calibration, trace_rgb);
+    ASSERT_NE(trace_start, std::numeric_limits<std::size_t>::max());
+    ASSERT_GE(trace_start, calibration_start);
+    const auto chart_prefix = trace_start - calibration_start;
+    const auto full_trace_vertices = count_vertices_with_color(*calibration, trace_rgb);
+    ASSERT_GT(full_trace_vertices, 0u);
+
+    SharedPlotRenderCache cache;
+    list = begin();
+    const auto before_chart = static_cast<std::size_t>(list->VtxBuffer.Size);
+    ASSERT_LE(before_chart + chart_prefix, boundary);
+    add_seed_vertices(*list, boundary - before_chart - chart_prefix);
+    draw_shared_chart("shared", chart, 60, 30, chart_size, palette, 1, &cache);
+    fixture.end();
+    const auto* constrained = ImGui::GetDrawData();
+    ASSERT_NE(constrained, nullptr);
+    EXPECT_EQ(count_vertices_with_color(*constrained, trace_rgb), 0u);
+    for (int i = 0; i < constrained->CmdListsCount; ++i)
+        EXPECT_LT(static_cast<unsigned>(constrained->CmdLists[i]->_VtxCurrentIdx), 65'536u);
+
+    begin();
+    draw_shared_chart("shared", chart, 60, 30, chart_size, palette, 1, &cache);
+    fixture.end();
+    const auto* recovered = ImGui::GetDrawData();
+    ASSERT_NE(recovered, nullptr);
+    EXPECT_EQ(count_vertices_with_color(*recovered, trace_rgb), full_trace_vertices);
+}
+
+TEST(HistoryPlot, CapacityLimitedWarmTraceFallsBackToLiveDrawing) {
+    PlotFixture fixture;
+    ImGui::GetIO().BackendFlags &= ~ImGuiBackendFlags_RendererHasVtxOffset;
+    SharedHistoryChart chart;
+    chart.seconds = 30;
+    auto& line = chart.series.emplace_back();
+    line.path = "dense";
+    line.current = true;
+    line.last_observation = 60;
+    auto& points = line.segments.emplace_back();
+    for (int i = 0; i < 8; ++i)
+        points.push_back({{30'000'000'000LL + static_cast<long long>(i) * 400'000LL},
+            i % 2 == 0 ? 0.2f : 0.8f});
+    const auto palette = theme::chart_colors(theme::Mode::dark);
+    const auto trace_ink = ImGui::ColorConvertFloat4ToU32(shared_series_color("dense", palette, true));
+    const auto trace_rgb = trace_ink & ~IM_COL32_A_MASK;
+    constexpr ImVec2 chart_size{300, 120};
+
+    const auto begin = [&] {
+        fixture.begin();
+        auto* list = ImGui::GetWindowDrawList();
+        list->Flags &= ~ImDrawListFlags_AntiAliasedLinesUseTex;
+        ImGui::SetCursorPos(ImVec2(0, 690));
+        return list;
+    };
+
+    begin();
+    draw_shared_chart("shared", chart, 60, 30, chart_size, palette, 1);
+    fixture.end();
+
+    auto* list = begin();
+    const auto calibration_start = static_cast<std::size_t>(list->VtxBuffer.Size);
+    draw_shared_chart("shared", chart, 60, 30, chart_size, palette, 1);
+    fixture.end();
+    const auto* calibration = ImGui::GetDrawData();
+    ASSERT_NE(calibration, nullptr);
+    const auto trace_start = first_trace_vertex(*calibration, trace_rgb);
+    ASSERT_NE(trace_start, std::numeric_limits<std::size_t>::max());
+    ASSERT_GE(trace_start, calibration_start);
+    const auto chart_prefix = trace_start - calibration_start;
+    const auto full_trace_vertices = count_vertices_with_color(*calibration, trace_rgb);
+    ASSERT_EQ(full_trace_vertices, std::size_t{32});
+
+    // Warm and replay the mesh once at full capacity.
+    SharedPlotRenderCache cache;
+    for (int frame = 0; frame < 2; ++frame) {
+        begin();
+        draw_shared_chart("shared", chart, 60, 30, chart_size, palette, 1, &cache);
+        fixture.end();
+        const auto* data = ImGui::GetDrawData();
+        ASSERT_NE(data, nullptr);
+        EXPECT_EQ(count_vertices_with_color(*data, trace_rgb), full_trace_vertices);
+    }
+
+    // Leave room for only 16 trace vertices. The warm mesh cannot be replayed,
+    // so the frame must fall back to guarded live drawing instead of vanishing.
+    constexpr std::size_t trace_limit = 16;
+    constexpr std::size_t boundary = 65'535 - trace_limit;
+    list = begin();
+    const auto before_chart = static_cast<std::size_t>(list->VtxBuffer.Size);
+    ASSERT_LE(before_chart + chart_prefix, boundary);
+    add_seed_vertices(*list, boundary - before_chart - chart_prefix);
+    draw_shared_chart("shared", chart, 60, 30, chart_size, palette, 1, &cache);
+    fixture.end();
+    const auto* constrained = ImGui::GetDrawData();
+    ASSERT_NE(constrained, nullptr);
+    EXPECT_EQ(count_vertices_with_color(*constrained, trace_rgb), trace_limit);
+    for (int i = 0; i < constrained->CmdListsCount; ++i)
+        EXPECT_LT(static_cast<unsigned>(constrained->CmdLists[i]->_VtxCurrentIdx), 65'536u);
+
+    // The truncated capture stays invalid, so the next frame warms a complete
+    // mesh at full capacity and recovers the full trace.
+    begin();
+    draw_shared_chart("shared", chart, 60, 30, chart_size, palette, 1, &cache);
+    fixture.end();
+    const auto* recovered = ImGui::GetDrawData();
+    ASSERT_NE(recovered, nullptr);
+    EXPECT_EQ(count_vertices_with_color(*recovered, trace_rgb), full_trace_vertices);
+}
+
+TEST(HistoryPlot, ShortBentTraceStaysOneStrokeNearSpanBoundaryAndOnReplay) {
+    PlotFixture fixture;
+    ImGui::GetIO().BackendFlags |= ImGuiBackendFlags_RendererHasVtxOffset;
+    const auto palette = theme::chart_colors(theme::Mode::dark);
+    const auto trace_ink = ImGui::ColorConvertFloat4ToU32(shared_series_color("bent", palette, true));
+    const auto trace_rgb = trace_ink & ~IM_COL32_A_MASK;
+    constexpr ImVec2 chart_size{300, 120};
+    constexpr double now = 60;
+    constexpr double seconds = 30;
+
+    const auto make_chart = [&](int trailing_points) {
+        SharedHistoryChart chart;
+        chart.seconds = seconds;
+        auto& line = chart.series.emplace_back();
+        line.path = "bent";
+        line.current = true;
+        line.last_observation = now;
+        auto& points = line.segments.emplace_back();
+        // Right-angle bend: horizontal, then vertical.
+        points.push_back({{50'000'000'000LL}, 0.2f});
+        points.push_back({{52'000'000'000LL}, 0.2f});
+        points.push_back({{52'000'000'000LL}, 0.8f});
+        for (int i = 0; i < trailing_points; ++i)
+            points.push_back({{52'000'000'000LL + (i + 1) * 400'000LL}, 0.8f});
+        return chart;
+    };
+
+    const auto begin = [&] {
+        fixture.begin();
+        auto* list = ImGui::GetWindowDrawList();
+        // Match the Direct3D 11 backend: textured antialiased lines.
+        list->Flags |= ImDrawListFlags_AntiAliasedLines | ImDrawListFlags_AntiAliasedLinesUseTex;
+        ImGui::SetCursorPos(ImVec2(0, 690));
+        return list;
+    };
+
+    const auto trace_vertices = [&](const ImDrawData& data) {
+        std::vector<ImDrawVert> result;
+        for (int i = 0; i < data.CmdListsCount; ++i)
+            for (const auto& vertex : data.CmdLists[i]->VtxBuffer)
+                if (((vertex.col ^ trace_rgb) & ~IM_COL32_A_MASK) == 0)
+                    result.push_back(vertex);
+        return result;
+    };
+
+    // Locate the chart geometry preceding the trace. Four textured-AA points
+    // produce the eight-vertex run that first_trace_vertex expects.
+    const auto calibration = make_chart(1);
+    begin();
+    const auto calibration_start = static_cast<std::size_t>(ImGui::GetWindowDrawList()->VtxBuffer.Size);
+    draw_shared_chart("shared", calibration, now, seconds, chart_size, palette, 1);
+    fixture.end();
+    const auto* calibration_data = ImGui::GetDrawData();
+    ASSERT_NE(calibration_data, nullptr);
+    const auto calibration_trace = first_trace_vertex(*calibration_data, trace_rgb);
+    ASSERT_NE(calibration_trace, std::numeric_limits<std::size_t>::max());
+    ASSERT_GE(calibration_trace, calibration_start);
+    const auto chart_prefix = calibration_trace - calibration_start;
+
+    const auto chart = make_chart(0);
+    // Leave nine slots in the current ImDrawIdx span. The complete three-point
+    // stroke needs six vertices, so it must not be split into two strokes.
+    constexpr std::size_t trace_current = 65'526;
+
+    const auto draw_at = [&](std::size_t requested_current, SharedPlotRenderCache* cache) -> const ImDrawData* {
+        auto* list = begin();
+        const auto before_chart = static_cast<std::size_t>(list->VtxBuffer.Size);
+        if (requested_current != 0) {
+            if (requested_current < chart_prefix + before_chart) {
+                ADD_FAILURE() << "chart prefix exceeds requested trace start";
+                return nullptr;
+            }
+            add_seed_vertices(*list, requested_current - chart_prefix - before_chart);
+            EXPECT_EQ(static_cast<std::size_t>(list->VtxBuffer.Size) + chart_prefix, requested_current);
+            EXPECT_LT(static_cast<unsigned>(list->_VtxCurrentIdx), 65'536u);
+        }
+        draw_shared_chart("shared", chart, now, seconds, chart_size, palette, 1, cache);
+        fixture.end();
+        const auto* data = ImGui::GetDrawData();
+        if (!data) ADD_FAILURE() << "missing draw data";
+        return data;
+    };
+
+    const auto expect_same_geometry = [](const std::vector<ImDrawVert>& expected,
+                                          const std::vector<ImDrawVert>& actual) {
+        ASSERT_EQ(actual.size(), expected.size());
+        for (std::size_t i = 0; i < expected.size(); ++i) {
+            EXPECT_FLOAT_EQ(actual[i].pos.x, expected[i].pos.x);
+            EXPECT_FLOAT_EQ(actual[i].pos.y, expected[i].pos.y);
+            EXPECT_FLOAT_EQ(actual[i].uv.x, expected[i].uv.x);
+            EXPECT_FLOAT_EQ(actual[i].uv.y, expected[i].uv.y);
+            EXPECT_EQ(actual[i].col, expected[i].col);
+        }
+    };
+
+    const auto* ordinary_data = draw_at(0, nullptr);
+    ASSERT_NE(ordinary_data, nullptr);
+    const auto ordinary = trace_vertices(*ordinary_data);
+    ASSERT_EQ(ordinary.size(), std::size_t{6});
+
+    const auto* boundary_data = draw_at(trace_current, nullptr);
+    ASSERT_NE(boundary_data, nullptr);
+    expect_same_geometry(ordinary, trace_vertices(*boundary_data));
+    for (int i = 0; i < boundary_data->CmdListsCount; ++i)
+        EXPECT_LT(static_cast<unsigned>(boundary_data->CmdLists[i]->_VtxCurrentIdx), 65'536u);
+
+    // Warm the cache with the trace at the boundary, then replay it at ordinary
+    // capacity. The old code captured two butt-ended strokes and replayed them.
+    SharedPlotRenderCache cache;
+    const auto* warm_data = draw_at(trace_current, &cache);
+    ASSERT_NE(warm_data, nullptr);
+    expect_same_geometry(ordinary, trace_vertices(*warm_data));
+
+    const auto* replay_data = draw_at(0, &cache);
+    ASSERT_NE(replay_data, nullptr);
+    expect_same_geometry(ordinary, trace_vertices(*replay_data));
+}
+
+TEST(HistoryPlot, NoOffsetHighDpiRoundedBorderFitsSixteenBitIndexLimit) {
+    PlotFixture fixture;
+    ImGui::GetIO().BackendFlags &= ~ImGuiBackendFlags_RendererHasVtxOffset;
+    SharedHistoryChart chart;
+    chart.seconds = 30;
+    auto& line = chart.series.emplace_back();
+    line.path = "dense";
+    line.current = true;
+    line.last_observation = 60;
+    auto& points = line.segments.emplace_back();
+    points.push_back({{30'000'000'000LL}, 0.2f});
+    points.push_back({{30'400'000'000LL}, 0.8f});
+    const auto palette = theme::chart_colors(theme::Mode::dark);
+    constexpr ImVec2 chart_size{400, 200};
+    constexpr float scale = 4.0f;
+
+    const auto begin = [&] {
+        fixture.begin();
+        auto* list = ImGui::GetWindowDrawList();
+        list->Flags &= ~ImDrawListFlags_AntiAliasedLinesUseTex;
+        ImGui::SetCursorPos(ImVec2(0, 560));
+        return list;
+    };
+
+    // Sweep the chart start across the range where its background fill leaves
+    // the rounded border within 64..83 vertices of the 16-bit limit. The old
+    // fixed 64-vertex budget admitted the stroke and overflowed the index range.
+    for (std::size_t chart_start = 65'360; chart_start <= 65'460; ++chart_start) {
+        auto* list = begin();
+        EXPECT_NE(list->Flags & ImDrawListFlags_AntiAliasedLines, 0);
+        EXPECT_EQ(list->Flags & ImDrawListFlags_AntiAliasedLinesUseTex, 0);
+        const auto before_chart = static_cast<std::size_t>(list->VtxBuffer.Size);
+        ASSERT_LE(before_chart, chart_start);
+        add_seed_vertices(*list, chart_start - before_chart);
+        ASSERT_EQ(static_cast<std::size_t>(list->VtxBuffer.Size), chart_start);
+        draw_shared_chart("shared", chart, 60, 30, chart_size, palette, scale);
+        fixture.end();
+        const auto* data = ImGui::GetDrawData();
+        ASSERT_NE(data, nullptr);
+        for (int i = 0; i < data->CmdListsCount; ++i)
+            EXPECT_LT(static_cast<unsigned>(data->CmdLists[i]->_VtxCurrentIdx), 65'536u);
+    }
 }

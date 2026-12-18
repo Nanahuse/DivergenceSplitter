@@ -72,13 +72,6 @@
       "source": "checked-in"
     },
     {
-      "name": "Microsoft Edge WebView2 Runtime",
-      "license": "External dependency; Microsoft license applies",
-      "url": "https://developer.microsoft.com/microsoft-edge/webview2/",
-      "product": "scenario-builder",
-      "source": "external"
-    },
-    {
       "name": "React",
       "license": "MIT",
       "license_file": "react.txt",
@@ -105,14 +98,6 @@
       "license_file": "ndi-headers.txt",
       "product": "divergencesplitter",
       "source": "checked-in"
-    },
-    {
-      "name": "NDI Runtime",
-      "license": "External dependency; NDI license applies",
-      "notice_file": "NDI-TERMS.txt",
-      "product": "divergencesplitter",
-      "url": "https://ndi.link/ndisdk_license",
-      "source": "external"
     }
   ]
 }

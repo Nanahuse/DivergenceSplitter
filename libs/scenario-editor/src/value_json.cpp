@@ -7,6 +7,8 @@
 #include <sstream>
 #include <string_view>
 
+#include "divergencesplitter/scenario/limits.hpp"
+
 namespace divergencesplitter::scenario_editor {
 namespace {
 
@@ -35,9 +37,23 @@ bool yaml_ambiguous_string(std::string_view text) {
     return false;
 }
 
-}  // namespace
+void check_budget(
+    scenario::TraversalBudget& budget,
+    std::size_t depth,
+    std::string_view subject
+) {
+    const auto status = budget.consume(depth);
+    if (status != scenario::TraversalBudget::Status::within_limits) {
+        throw ScenarioEditorError(scenario::limit_message(status, subject));
+    }
+}
 
-nlohmann::json value_to_json(const Value& value) {
+nlohmann::json value_to_json_impl(
+    const Value& value,
+    scenario::TraversalBudget& budget,
+    std::size_t depth
+) {
+    check_budget(budget, depth, "scenario editor JSON value");
     switch (value.kind) {
     case ValueKind::null_value:
         return nullptr;
@@ -50,14 +66,14 @@ nlohmann::json value_to_json(const Value& value) {
     case ValueKind::sequence: {
         nlohmann::json result = nlohmann::json::array();
         for (const auto& item : value.sequence) {
-            result.push_back(value_to_json(item));
+            result.push_back(value_to_json_impl(item, budget, depth + 1));
         }
         return result;
     }
     case ValueKind::mapping: {
         nlohmann::json result = nlohmann::json::object();
         for (const auto& [key, item] : value.mapping) {
-            result[key] = value_to_json(item);
+            result[key] = value_to_json_impl(item, budget, depth + 1);
         }
         return result;
     }
@@ -65,7 +81,12 @@ nlohmann::json value_to_json(const Value& value) {
     return nullptr;
 }
 
-Value value_from_json(const nlohmann::json& value) {
+Value value_from_json_impl(
+    const nlohmann::json& value,
+    scenario::TraversalBudget& budget,
+    std::size_t depth
+) {
+    check_budget(budget, depth, "scenario editor JSON value");
     if (value.is_null()) {
         return Value::make_null();
     }
@@ -84,7 +105,7 @@ Value value_from_json(const nlohmann::json& value) {
         Value result = Value::make_sequence();
         result.sequence.reserve(value.size());
         for (const auto& item : value) {
-            result.sequence.push_back(value_from_json(item));
+            result.sequence.push_back(value_from_json_impl(item, budget, depth + 1));
         }
         return result;
     }
@@ -97,11 +118,23 @@ Value value_from_json(const nlohmann::json& value) {
         }
         Value result = Value::make_mapping();
         for (const auto& [key, item] : value.items()) {
-            result.mapping.emplace_back(key, value_from_json(item));
+            result.mapping.emplace_back(key, value_from_json_impl(item, budget, depth + 1));
         }
         return result;
     }
     throw ScenarioEditorError("unsupported JSON value");
+}
+
+}  // namespace
+
+nlohmann::json value_to_json(const Value& value) {
+    scenario::TraversalBudget budget;
+    return value_to_json_impl(value, budget, 0);
+}
+
+Value value_from_json(const nlohmann::json& value) {
+    scenario::TraversalBudget budget;
+    return value_from_json_impl(value, budget, 0);
 }
 
 }  // namespace divergencesplitter::scenario_editor

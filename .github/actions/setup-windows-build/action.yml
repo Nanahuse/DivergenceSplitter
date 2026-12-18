@@ -1,0 +1,87 @@
+name: Set up Windows build
+description: Set up the shared Windows toolchain and caches used by full and Scenario Builder CI.
+
+inputs:
+  build-dir:
+    description: CMake binary directory whose _deps directory stores the WebView2 SDK.
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Set up Python
+      uses: actions/setup-python@v7
+      with:
+        python-version: "3.13"
+
+    - name: Set up Node.js
+      uses: actions/setup-node@v7
+      with:
+        node-version: "22"
+        cache: npm
+        cache-dependency-path: apps/scenario-builder/frontend/package-lock.json
+
+    - name: Set up MSVC
+      uses: TheMrMilchmann/setup-msvc-dev@v4
+      with:
+        arch: x64
+
+    - name: Configure build environment
+      shell: pwsh
+      run: |
+        "VCPKG_ROOT=C:\vcpkg" >> $env:GITHUB_ENV
+        "VCPKG_BINARY_SOURCES=clear;files,C:\vcpkg-cache,readwrite" >> $env:GITHUB_ENV
+        "SCCACHE_DIR=$env:GITHUB_WORKSPACE\.cache\sccache" >> $env:GITHUB_ENV
+        "SCCACHE_CACHE_SIZE=128M" >> $env:GITHUB_ENV
+        "SCCACHE_IGNORE_SERVER_IO_ERROR=1" >> $env:GITHUB_ENV
+
+    - name: Bootstrap vcpkg and identify the toolchain
+      id: toolchain
+      shell: pwsh
+      run: |
+        & "$env:VCPKG_ROOT\bootstrap-vcpkg.bat"
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        & "$env:VCPKG_ROOT\vcpkg.exe" version
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        $revision = git -C $env:VCPKG_ROOT rev-parse HEAD
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        Write-Host "vcpkg checkout: $revision"
+        Write-Host "MSVC toolset: $env:VCToolsVersion, Windows SDK: $env:WindowsSDKVersion"
+        "vcpkg=$revision" >> $env:GITHUB_OUTPUT
+        "msvc=$env:VCToolsVersion" >> $env:GITHUB_OUTPUT
+
+    - name: Cache vcpkg
+      uses: actions/cache@v6
+      with:
+        path: |
+          C:\vcpkg\downloads
+          C:\vcpkg-cache
+        # vcpkg still checks each package's ABI when an older archive is restored.
+        key: cpp23-vcpkg-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.msvc }}-${{ steps.toolchain.outputs.vcpkg }}-${{ hashFiles('vcpkg.json') }}
+        restore-keys: |
+          cpp23-vcpkg-v3-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.msvc }}-
+          cpp23-vcpkg-v3-${{ runner.os }}-${{ runner.arch }}-
+          cpp23-vcpkg-v2-${{ runner.os }}-${{ hashFiles('vcpkg.json') }}
+          cpp23-vcpkg-v2-${{ runner.os }}-
+          cpp23-vcpkg-${{ runner.os }}-
+
+    - name: Set up sccache
+      uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+      with:
+        version: v0.19.0
+        disable_annotations: true
+
+    - name: Cache sccache
+      uses: actions/cache@v6
+      with:
+        path: ${{ github.workspace }}\.cache\sccache
+        key: sccache-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.msvc }}-${{ hashFiles('.github/actions/setup-windows-build/action.yml', '.github/actions/windows-build/action.yml', '.github/workflows/ci.yml', '.github/workflows/scenario-builder.yml', 'CMakeLists.txt', 'CMakePresets.json', 'vcpkg.json', 'cmake/**', 'apps/**', 'libs/**', 'tests/**', 'third_party/**') }}
+        restore-keys: |
+          sccache-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.msvc }}-
+          sccache-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.msvc }}-
+
+    - name: Cache WebView2 SDK
+      uses: actions/cache@v6
+      with:
+        path: ${{ inputs.build-dir }}/_deps/webview2
+        key: webview2-sdk-1.0.2903.40-${{ runner.os }}-${{ runner.arch }}-${{ inputs.build-dir }}

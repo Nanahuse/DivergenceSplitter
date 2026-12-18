@@ -21,7 +21,7 @@ namespace {
 constexpr std::size_t max_asset_name_attempts = 4096;
 
 std::string lower_extension(const std::filesystem::path& path) {
-    std::string extension = path.extension().string();
+    std::string extension = path_to_utf8(path.extension());
     std::transform(extension.begin(), extension.end(), extension.begin(), [](unsigned char value) {
         return static_cast<char>(std::tolower(value));
     });
@@ -58,6 +58,25 @@ std::filesystem::path unique_import_temp(const std::filesystem::path& asset_dire
         / (".import-" + std::to_string(unique) + "-" + std::to_string(++sequence) + ".tmp");
 }
 
+bool is_within(const std::filesystem::path& root, const std::filesystem::path& path) {
+    std::error_code error;
+    auto canonical = std::filesystem::weakly_canonical(path, error);
+    if (error) {
+        error.clear();
+        const auto parent = std::filesystem::weakly_canonical(path.parent_path(), error);
+        if (error) {
+            return false;
+        }
+        canonical = parent / path.filename();
+    }
+    const auto relative = canonical.lexically_relative(root);
+    if (relative.empty() || relative.is_absolute()) {
+        return false;
+    }
+    const auto first = relative.begin();
+    return first == relative.end() || *first != "..";
+}
+
 }  // namespace
 
 void ScenarioWorkspace::open(const std::filesystem::path& directory) {
@@ -74,15 +93,15 @@ void ScenarioWorkspace::open(const std::filesystem::path& directory) {
             "workspace directory was not found: " + path_to_utf8(absolute)
         );
     }
-    root_ = std::filesystem::weakly_canonical(absolute, error);
+    const auto candidate = std::filesystem::weakly_canonical(absolute, error);
     if (error) {
         throw ScenarioEditorError("could not canonicalize workspace directory");
     }
 
-    const auto assets = root_ / "Asset";
+    const auto assets = candidate / "Asset";
     if (std::filesystem::exists(assets, error)) {
         if (error || !std::filesystem::is_directory(assets, error) || error
-            || !contains(assets)) {
+            || !is_within(candidate, assets)) {
             throw ScenarioEditorError("Asset must be a directory inside the workspace");
         }
     } else {
@@ -90,6 +109,7 @@ void ScenarioWorkspace::open(const std::filesystem::path& directory) {
             throw ScenarioEditorError("could not create the workspace Asset directory");
         }
     }
+    root_ = candidate;
 }
 
 std::filesystem::path ScenarioWorkspace::asset_directory() const {
@@ -109,12 +129,14 @@ std::vector<std::filesystem::path> ScenarioWorkspace::list_scenarios() const {
     }
     std::vector<std::filesystem::path> result;
     std::error_code error;
-    for (const auto& entry : std::filesystem::directory_iterator{root_, error}) {
-        if (error) {
-            throw ScenarioEditorError("could not list workspace scenarios");
-        }
+    std::filesystem::directory_iterator iterator{root_, error};
+    if (error) {
+        throw ScenarioEditorError("could not list workspace scenarios");
+    }
+    for (const auto& entry : iterator) {
         const auto status = entry.symlink_status(error);
         if (error || !std::filesystem::is_regular_file(status)) {
+            error.clear();
             continue;
         }
         const auto extension = lower_extension(entry.path());
@@ -132,12 +154,14 @@ std::vector<std::string> ScenarioWorkspace::list_assets() const {
     }
     std::vector<std::string> result;
     std::error_code error;
-    for (const auto& entry : std::filesystem::directory_iterator{asset_directory(), error}) {
-        if (error) {
-            throw ScenarioEditorError("could not list workspace assets");
-        }
+    std::filesystem::directory_iterator iterator{asset_directory(), error};
+    if (error) {
+        throw ScenarioEditorError("could not list workspace assets");
+    }
+    for (const auto& entry : iterator) {
         const auto status = entry.symlink_status(error);
         if (error || !std::filesystem::is_regular_file(status) || !supported_image(entry.path())) {
+            error.clear();
             continue;
         }
         result.push_back(asset_reference(path_to_utf8(entry.path().filename())));
@@ -333,17 +357,7 @@ std::filesystem::path ScenarioWorkspace::resolve_asset_reference(
 }
 
 bool ScenarioWorkspace::contains(const std::filesystem::path& path) const {
-    std::error_code error;
-    const auto canonical = std::filesystem::weakly_canonical(path, error);
-    if (error) {
-        return false;
-    }
-    const auto relative = std::filesystem::relative(canonical, root_, error);
-    if (error || relative.is_absolute()) {
-        return false;
-    }
-    const auto first = relative.begin();
-    return first == relative.end() || *first != "..";
+    return is_within(root_, path);
 }
 
 }  // namespace divergencesplitter::scenario_editor

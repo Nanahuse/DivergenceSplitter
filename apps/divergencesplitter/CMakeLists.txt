@@ -19,42 +19,73 @@ add_library(divergencesplitter_implot STATIC
 target_include_directories(divergencesplitter_implot SYSTEM PUBLIC "${implot_SOURCE_DIR}")
 target_link_libraries(divergencesplitter_implot PUBLIC divergencesplitter_imgui)
 
+add_library(divergencesplitter_history_plot_model STATIC
+    src/ui/history_plot_color.hpp
+    src/ui/history_plot_color.cpp
+    src/ui/history_plot_model.hpp
+    src/ui/history_plot_model.cpp
+)
+add_library(divergencesplitter::history_plot_model ALIAS divergencesplitter_history_plot_model)
+target_compile_features(divergencesplitter_history_plot_model PUBLIC cxx_std_23)
+target_include_directories(divergencesplitter_history_plot_model PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src/ui")
+target_link_libraries(divergencesplitter_history_plot_model PUBLIC divergencesplitter::runtime)
+
 add_library(divergencesplitter_ui STATIC
     src/ui/about_page.hpp
     src/ui/app.hpp
     src/ui/app_controller.hpp
+    src/ui/camera_source_editor.hpp
     src/ui/file_dialog.hpp
-    src/ui/history_plot.hpp
+    src/ui/history_plot_color.hpp
+    src/ui/history_plot_model.hpp
+    src/ui/history_plot_renderer.hpp
     src/ui/image_texture.hpp
+    src/ui/instance_list_editor.hpp
     src/ui/license_inventory.hpp
     src/ui/monitor_model.hpp
     src/ui/monitor_page.hpp
     src/ui/monitor_row.hpp
     src/ui/ndi_discovery.hpp
+    src/ui/ndi_source_editor.hpp
+    src/ui/profile_draft_validator.hpp
     src/ui/profile_document.hpp
     src/ui/profile_page.hpp
     src/ui/profile_preview.hpp
+    src/ui/profile_preview_controller.hpp
+    src/ui/profile_preview_display.hpp
     src/ui/profile_source_ui.hpp
     src/ui/settings_page.hpp
+    src/ui/source_discovery_state.hpp
     src/ui/theme.hpp
+    src/ui/transform_editor.hpp
     src/ui/ui_helpers.hpp
+    src/ui/video_source_editor.hpp
     src/ui/about_page.cpp
     src/ui/app.cpp
     src/ui/app_controller.cpp
+    src/ui/camera_source_editor.cpp
     src/ui/file_dialog.cpp
+    src/ui/history_plot_renderer.cpp
     src/ui/image_texture.cpp
+    src/ui/instance_list_editor.cpp
     src/ui/license_inventory.cpp
-    src/ui/history_plot.cpp
     src/ui/monitor_model.cpp
     src/ui/monitor_page.cpp
     src/ui/monitor_row.cpp
     src/ui/ndi_discovery.cpp
+    src/ui/ndi_source_editor.cpp
+    src/ui/profile_draft_validator.cpp
     src/ui/profile_page.cpp
     src/ui/profile_preview.cpp
+    src/ui/profile_preview_controller.cpp
+    src/ui/profile_preview_display.cpp
     src/ui/profile_source_ui.cpp
     src/ui/settings_page.cpp
+    src/ui/source_discovery_state.cpp
     src/ui/theme.cpp
+    src/ui/transform_editor.cpp
     src/ui/ui_helpers.cpp
+    src/ui/video_source_editor.cpp
 )
 add_library(divergencesplitter::ui ALIAS divergencesplitter_ui)
 
@@ -66,6 +97,7 @@ target_compile_definitions(divergencesplitter_ui
 target_link_libraries(divergencesplitter_ui
     PUBLIC
         divergencesplitter::runtime
+        divergencesplitter::history_plot_model
     PRIVATE
         divergencesplitter_imgui
         divergencesplitter_implot

@@ -21,7 +21,9 @@
 #include "divergencesplitter/condition/conditions.hpp"
 #include "divergencesplitter/detector/common.hpp"
 #include "divergencesplitter/detector/detectors.hpp"
+#include "divergencesplitter/scenario/limits.hpp"
 #include "divergencesplitter/scenario/v2.hpp"
+#include "divergencesplitter/scenario/yaml_limits.hpp"
 #include "divergencesplitter/scenario/yaml_value.hpp"
 #include "divergencesplitter/text.hpp"
 #include "scenario_inheritance.hpp"
@@ -45,14 +47,26 @@ struct LoadContext {
     std::optional<ReferenceResizeOptions> reference_resize;
     RmsDetectors& rms_detectors;
     const ResolvedCondition* inheritance = nullptr;
+    scenario::TraversalBudget* budget = nullptr;
 
     std::string setting_path(ryml::ConstNodeRef node, std::string path) const {
         return inheritance ? inheritance->setting_path(node, path) : std::move(path);
     }
 };
 
+void check_traversal_budget(
+    scenario::TraversalBudget& budget,
+    std::size_t depth,
+    std::string_view subject
+) {
+    const auto status = budget.consume(depth);
+    if (status != scenario::TraversalBudget::Status::within_limits) {
+        schema_error(scenario::limit_message(status, subject));
+    }
+}
+
 std::string lower_extension(const std::filesystem::path& path) {
-    std::string extension = path.extension().string();
+    std::string extension = path_to_utf8(path.extension());
     std::transform(extension.begin(), extension.end(), extension.begin(), [](unsigned char value) {
         return static_cast<char>(std::tolower(value));
     });
@@ -159,33 +173,68 @@ ryml::Callbacks yaml_callbacks() {
 // precedence remain entirely the library's responsibility. Raw duplicates must
 // also be rejected before resolution can hide them.
 void validate_yaml(ryml::Tree& tree, ryml::ConstNodeRef root) {
+    enum class AliasBinding {
+        key,
+        value,
+    };
     std::map<std::string, ryml::ConstNodeRef> anchors;
-    const auto visit = [&](auto&& self, ryml::ConstNodeRef node) -> void {
-        const auto target = [&](ryml::csubstr name) {
+    std::map<std::pair<ryml::id_type, AliasBinding>, ryml::ConstNodeRef> alias_targets;
+    scenario::TraversalBudget budget;
+    const auto visit = [&](auto&& self, ryml::ConstNodeRef node, std::size_t depth) -> void {
+        check_traversal_budget(budget, depth, "scenario YAML");
+        const auto target_for = [&](ryml::ConstNodeRef alias, ryml::csubstr name,
+                                    AliasBinding binding) {
+            const auto key = std::make_pair(alias.id(), binding);
+            const auto bound = alias_targets.find(key);
+            if (bound != alias_targets.end()) {
+                return bound->second;
+            }
             const auto found = anchors.find(copy_scalar(name));
             if (found == anchors.end()) {
                 yaml_error("anchor not found: " + copy_scalar(name));
             }
             const auto value = found->second;
-            if (!value.invalid() && (value.id() == node.id()
-                || node.tree()->is_ancestor(node.id(), value.id()))) {
+            if (!value.invalid() && (value.id() == alias.id()
+                || alias.tree()->is_ancestor(alias.id(), value.id()))) {
                 yaml_error("cyclic alias: " + copy_scalar(name));
             }
+            alias_targets.emplace(key, value);
             return value;
         };
+        const auto value_target_for = [&](ryml::ConstNodeRef alias, ryml::csubstr name) {
+            return target_for(alias, name, AliasBinding::value);
+        };
         if (node.is_key_ref()) {
-            const auto value = target(node.key_ref());
+            const auto value = target_for(node, node.key_ref(), AliasBinding::key);
             if (!value.invalid() && value.is_container()) {
                 schema_error("mapping keys must be strings");
             }
         }
         if (node.is_val_ref()) {
-            const auto value = target(node.val_ref());
+            const auto value = target_for(node, node.val_ref(), AliasBinding::value);
             const auto parent = node.parent();
             const bool merge = (node.has_key() && node.key() == "<<")
                 || (!parent.invalid() && parent.is_seq() && parent.has_key() && parent.key() == "<<");
             if (merge && (value.invalid() || !value.is_map())) {
                 yaml_error("merge aliases must refer to mappings");
+            }
+            const auto expansion_status = scenario::account_yaml_alias_expansion(
+                node,
+                depth,
+                budget,
+                value_target_for
+            );
+            if (expansion_status == scenario::YamlExpansionStatus::cyclic_alias) {
+                yaml_error("cyclic alias: " + copy_scalar(node.val_ref()));
+            }
+            if (expansion_status != scenario::YamlExpansionStatus::within_limits) {
+                const auto status = expansion_status == scenario::YamlExpansionStatus::depth_exceeded
+                    ? scenario::TraversalBudget::Status::depth_exceeded
+                    : scenario::TraversalBudget::Status::node_budget_exceeded;
+                schema_error(scenario::limit_message(
+                    status,
+                    "scenario YAML after alias expansion"
+                ));
             }
             scenario_yaml::mark_extends_alias(tree, node);
         }
@@ -221,10 +270,21 @@ void validate_yaml(ryml::Tree& tree, ryml::ConstNodeRef root) {
                     schema_error("duplicate scenario field: " + key);
                 }
             }
-            self(self, item);
+            self(self, item, depth + 1);
         }
     };
-    visit(visit, root);
+    visit(visit, root, 0);
+}
+
+void validate_resolved_yaml(ryml::ConstNodeRef root) {
+    scenario::TraversalBudget budget;
+    const auto visit = [&](auto&& self, ryml::ConstNodeRef node, std::size_t depth) -> void {
+        check_traversal_budget(budget, depth, "resolved scenario YAML");
+        for (const auto child : node.children()) {
+            self(self, child, depth + 1);
+        }
+    };
+    visit(visit, root, 0);
 }
 
 std::chrono::nanoseconds parse_duration(const ryml::ConstNodeRef& node, std::string_view field) {
@@ -277,18 +337,20 @@ cv::Mat read_reference(
     }
     std::ifstream stream{path, std::ios::binary};
     if (!stream) {
-        schema_error(std::string(field) + " could not be opened: " + path.string());
+        schema_error(std::string(field) + " could not be opened: " + path_to_utf8(path));
     }
     std::vector<unsigned char> bytes(
         (std::istreambuf_iterator<char>(stream)),
         std::istreambuf_iterator<char>()
     );
     if (bytes.empty()) {
-        schema_error(std::string(field) + " is empty: " + path.string());
+        schema_error(std::string(field) + " is empty: " + path_to_utf8(path));
     }
     cv::Mat image = cv::imdecode(bytes, cv::IMREAD_UNCHANGED);
     if (image.empty()) {
-        schema_error(std::string(field) + " could not be read as an image: " + path.string());
+        schema_error(
+            std::string(field) + " could not be read as an image: " + path_to_utf8(path)
+        );
     }
     if (context.reference_resize) {
         const auto& resize = *context.reference_resize;
@@ -307,7 +369,8 @@ DetectorPtr parse_detector(
 ConditionPtr parse_condition(
     const ryml::ConstNodeRef& node,
     const std::string& path,
-    const LoadContext& context
+    const LoadContext& context,
+    std::size_t depth
 );
 
 ConditionPtr load_condition(
@@ -316,23 +379,27 @@ ConditionPtr load_condition(
     const LoadContext& context
 ) {
     if (!scenario_yaml::uses_inheritance(node)) {
-        return parse_condition(node, path, context);
+        return parse_condition(node, path, context, 0);
     }
     const ResolvedCondition resolved{node, path};
     LoadContext inherited_context = context;
     inherited_context.inheritance = &resolved;
-    return parse_condition(resolved.root(), path, inherited_context);
+    return parse_condition(resolved.root(), path, inherited_context, 0);
 }
 
 std::vector<ConditionPtr> parse_condition_list(
     const ryml::ConstNodeRef& node,
     std::string_view field,
-    const LoadContext& context
+    const LoadContext& context,
+    std::size_t depth
 ) {
     std::vector<ConditionPtr> result;
     for (const auto& item : as_list(node, field)) {
         result.push_back(parse_condition(
-            item, std::string(field) + "[" + std::to_string(result.size()) + "]", context
+            item,
+            std::string(field) + "[" + std::to_string(result.size()) + "]",
+            context,
+            depth
         ));
     }
     return result;
@@ -448,8 +515,12 @@ DetectorPtr parse_detector(
 ConditionPtr parse_condition(
     const ryml::ConstNodeRef& node,
     const std::string& path,
-    const LoadContext& context
+    const LoadContext& context,
+    std::size_t depth
 ) try {
+    if (context.budget != nullptr) {
+        check_traversal_budget(*context.budget, depth, "scenario condition");
+    }
     const auto field = context.setting_path(node, path);
     const auto mapping = require_map(node, field);
     const auto path_for = [&](std::string_view key) {
@@ -472,7 +543,8 @@ ConditionPtr parse_condition(
             parse_condition_list(
                 child(mapping, "conditions"),
                 path + ".conditions",
-                context
+                context,
+                depth + 1
             )
         );
     }
@@ -482,32 +554,53 @@ ConditionPtr parse_condition(
             parse_condition_list(
                 child(mapping, "conditions"),
                 path + ".conditions",
-                context
+                context,
+                depth + 1
             )
         );
     }
     if (type == "not") {
         check_keys(mapping, field, {"type", "condition"});
         return std::make_shared<NotCondition>(
-            parse_condition(child(mapping, "condition"), path + ".condition", context)
+            parse_condition(
+                child(mapping, "condition"),
+                path + ".condition",
+                context,
+                depth + 1
+            )
         );
     }
     if (type == "rising_edge") {
         check_keys(mapping, field, {"type", "condition"});
         return std::make_shared<RisingEdgeCondition>(
-            parse_condition(child(mapping, "condition"), path + ".condition", context)
+            parse_condition(
+                child(mapping, "condition"),
+                path + ".condition",
+                context,
+                depth + 1
+            )
         );
     }
     if (type == "falling_edge") {
         check_keys(mapping, field, {"type", "condition"});
         return std::make_shared<FallingEdgeCondition>(
-            parse_condition(child(mapping, "condition"), path + ".condition", context)
+            parse_condition(
+                child(mapping, "condition"),
+                path + ".condition",
+                context,
+                depth + 1
+            )
         );
     }
     if (type == "once") {
         check_keys(mapping, field, {"type", "condition"});
         return std::make_shared<OnceCondition>(
-            parse_condition(child(mapping, "condition"), path + ".condition", context)
+            parse_condition(
+                child(mapping, "condition"),
+                path + ".condition",
+                context,
+                depth + 1
+            )
         );
     }
     if (type == "elapsed") {
@@ -519,25 +612,41 @@ ConditionPtr parse_condition(
     if (type == "hold") {
         check_keys(mapping, field, {"type", "duration", "condition"});
         return std::make_shared<HoldCondition>(
-            parse_condition(child(mapping, "condition"), path + ".condition", context),
+            parse_condition(
+                child(mapping, "condition"),
+                path + ".condition",
+                context,
+                depth + 1
+            ),
             parse_duration(child(mapping, "duration"), path_for("duration"))
         );
     }
     if (type == "nth") {
         check_keys(mapping, field, {"type", "count", "condition"});
         return std::make_shared<NthCondition>(
-            parse_condition(child(mapping, "condition"), path + ".condition", context),
+            parse_condition(
+                child(mapping, "condition"),
+                path + ".condition",
+                context,
+                depth + 1
+            ),
             as_integer(child(mapping, "count"), path_for("count"))
         );
     }
     if (type == "reset_when") {
         check_keys(mapping, field, {"type", "condition", "reset_condition"});
         return std::make_shared<ResetWhenCondition>(
-            parse_condition(child(mapping, "condition"), path + ".condition", context),
+            parse_condition(
+                child(mapping, "condition"),
+                path + ".condition",
+                context,
+                depth + 1
+            ),
             parse_condition(
                 child(mapping, "reset_condition"),
                 path + ".reset_condition",
-                context
+                context,
+                depth + 1
             )
         );
     }
@@ -551,7 +660,8 @@ ConditionPtr parse_condition(
             parse_condition_list(
                 child(mapping, "conditions"),
                 path + ".conditions",
-                context
+                context,
+                depth + 1
             ),
             within
         );
@@ -661,13 +771,13 @@ LoadedScenario load_scenario(
         throw ScenarioLoadError(
             ScenarioErrorKind::unsupported_python,
             "Python scenario modules are no longer supported. Convert this scenario to YAML: " +
-                path.string()
+                path_to_utf8(path)
         );
     }
     if (extension != ".yaml" && extension != ".yml") {
         throw ScenarioLoadError(
             ScenarioErrorKind::schema,
-            "scenario must be a .yaml or .yml file: " + path.string()
+            "scenario must be a .yaml or .yml file: " + path_to_utf8(path)
         );
     }
 
@@ -675,13 +785,16 @@ LoadedScenario load_scenario(
     if (!stream) {
         throw ScenarioLoadError(
             ScenarioErrorKind::io,
-            "could not open scenario file: " + path.string()
+            "could not open scenario file: " + path_to_utf8(path)
         );
     }
 
     std::string source{std::istreambuf_iterator<char>{stream}, std::istreambuf_iterator<char>{}};
     if (stream.bad()) {
-        throw ScenarioLoadError(ScenarioErrorKind::io, "could not read scenario file: " + path.string());
+        throw ScenarioLoadError(
+            ScenarioErrorKind::io,
+            "could not read scenario file: " + path_to_utf8(path)
+        );
     }
     if (source.size() >= 3
         && static_cast<unsigned char>(source[0]) == 0xEF
@@ -694,7 +807,7 @@ LoadedScenario load_scenario(
     ryml::Tree tree{callbacks};
     ryml::EventHandlerTree handler{callbacks};
     ryml::Parser parser{&handler};
-    const auto filename = path.string();
+    const auto filename = path_to_utf8(path);
     ryml::parse_in_arena(&parser, ryml::csubstr{filename.data(), filename.size()},
                         ryml::csubstr{source.data(), source.size()}, &tree);
     ryml::ConstNodeRef root = tree.crootref();
@@ -706,15 +819,23 @@ LoadedScenario load_scenario(
         }
         root = root.first_child();
         while (!root.next_sibling().invalid()) {
-            tree.remove(root.next_sibling().id());
+            scenario::remove_yaml_subtree_iteratively(tree, root.next_sibling().id());
         }
     }
     validate_yaml(tree, root);
     tree.resolve();
+    validate_resolved_yaml(root);
 
     try {
         RmsDetectors rms_detectors;
-        LoadContext context{path.parent_path(), reference_resize, rms_detectors};
+        scenario::TraversalBudget traversal_budget;
+        LoadContext context{
+            path.parent_path(),
+            reference_resize,
+            rms_detectors,
+            nullptr,
+            &traversal_budget,
+        };
         const auto schema_version = scenario_yaml::child(root, "schema_version");
         if (!schema_version.invalid()) {
             const auto version = as_string(schema_version, "schema_version");

@@ -241,6 +241,27 @@ TEST(Detectors, DifferenceHash) {
     EXPECT_LT(detector.detect(inverted_context).score, 0.1);
 }
 
+TEST(Detectors, DifferenceHashRejectsHashSizesOutsideTheSafeRange) {
+    const cv::Mat image = gradient(16, 16);
+    constexpr int maximum = std::numeric_limits<int>::max();
+    constexpr int maximum_safe = maximum - 1;
+    const std::array<int, 5> hash_sizes = {
+        maximum,
+        maximum_safe + 1,
+        0,
+        -1,
+        std::numeric_limits<int>::min(),
+    };
+
+    for (const int hash_size : hash_sizes) {
+        SCOPED_TRACE(hash_size);
+        EXPECT_THROW(
+            (void)DifferenceHashSimilarityDetector(image.clone(), hash_size),
+            std::invalid_argument
+        );
+    }
+}
+
 TEST(Detectors, PhaseCorrelation) {
     test::ManualTimeProvider clock;
     cv::Mat image = gradient(32, 32);
@@ -419,6 +440,28 @@ TEST(Detectors, ColorSimilaritiesRejectInvalidImagesMasksAndRegions) {
     for (const auto& detector : color_similarities(with_alpha(reference), Region{0, 0, 12, 11})) {
         auto context = test::make_context(reference, clock);
         EXPECT_THROW((void)detector->detect(context), std::invalid_argument);
+    }
+}
+
+TEST(Detectors, ColorSimilaritiesRejectRegionsThatOverflowImageBounds) {
+    const cv::Mat reference = color_texture();
+    test::ManualTimeProvider clock;
+    constexpr int maximum = std::numeric_limits<int>::max();
+    const std::array<Region, 7> regions = {{
+        {maximum, 0, 1, 1},
+        {0, maximum, 1, 1},
+        {1, 0, maximum, 1},
+        {0, 1, 1, maximum},
+        {maximum - 1, 0, 2, 1},
+        {0, maximum - 1, 1, 2},
+        {maximum, maximum, maximum, maximum},
+    }};
+
+    for (const Region& region : regions) {
+        for (const auto& detector : color_similarities(reference, region)) {
+            auto context = test::make_context(reference, clock);
+            EXPECT_THROW((void)detector->detect(context), std::invalid_argument);
+        }
     }
 }
 
