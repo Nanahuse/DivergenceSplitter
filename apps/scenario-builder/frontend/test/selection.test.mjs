@@ -4,10 +4,28 @@ import assert from "node:assert/strict";
 import {
   adjustSelectionForSplitMutation,
   inverseSplitMutation,
+  selectedSplitIndex,
 } from "../src/selection.ts";
 
 const rulePath = ["splits", 1, "rules", 0, "condition"];
 const splitPath = ["splits", 1];
+
+test("selected split is reported for split and nested rule selections", () => {
+  assert.equal(selectedSplitIndex(null), null);
+  assert.equal(
+    selectedSplitIndex({ kind: "condition-definition", name: "ready" }),
+    null,
+  );
+  assert.equal(selectedSplitIndex({ kind: "split", index: 2 }), 2);
+  assert.equal(
+    selectedSplitIndex({ kind: "rule", split: 1, rule: 0 }),
+    1,
+  );
+  assert.equal(
+    selectedSplitIndex({ kind: "sequence-rule", split: 3, rule: 2, step: 1 }),
+    3,
+  );
+});
 
 test("condition edits leave the selection unchanged", () => {
   const selection = { kind: "rule", split: 1, rule: 0 };
