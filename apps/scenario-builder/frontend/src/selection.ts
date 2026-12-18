@@ -19,6 +19,21 @@ export type SplitMutation =
   | { kind: "remove"; index: number }
   | { kind: "move"; from: number; to: number };
 
+export function selectedSplitIndex(selection: Selection): number | null {
+  if (!selection) {
+    return null;
+  }
+  switch (selection.kind) {
+    case "split":
+      return selection.index;
+    case "rule":
+    case "sequence-rule":
+      return selection.split;
+    default:
+      return null;
+  }
+}
+
 export function selectionPath(selection: Selection): Path | null {
   if (!selection) {
     return null;
