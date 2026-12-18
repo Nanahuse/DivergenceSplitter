@@ -268,7 +268,7 @@ class ClassificationTests(unittest.TestCase):
                         "pull_request",
                         "--base-sha",
                         "HEAD~1",
-                        "--head-sha",
+                        "--merge-sha",
                         "HEAD",
                     ],
                     cwd=repository,
@@ -318,7 +318,7 @@ class ClassificationTests(unittest.TestCase):
                     "pull_request",
                     "--base-sha",
                     "HEAD~1",
-                    "--head-sha",
+                    "--merge-sha",
                     "HEAD",
                 ],
                 cwd=repository,
@@ -481,7 +481,9 @@ class WorkflowEventTests(unittest.TestCase):
         self.assertNotIn("inputs.base_sha", self.classifier)
         self.assertNotIn("inputs.head_sha", self.classifier)
         self.assertIn("BASE_SHA: ${{ github.event.pull_request.base.sha }}", self.classifier)
-        self.assertIn("HEAD_SHA: ${{ github.event.pull_request.head.sha }}", self.classifier)
+        self.assertIn("MERGE_SHA: ${{ github.sha }}", self.classifier)
+        self.assertNotIn("github.event.pull_request.head.sha", self.classifier)
+        self.assertIn('--merge-sha "$MERGE_SHA"', self.classifier)
 
 
 class MergeRevisionTests(unittest.TestCase):
@@ -574,8 +576,8 @@ class MergeRevisionTests(unittest.TestCase):
                 "pull_request",
                 "--base-sha",
                 base_sha,
-                "--head-sha",
-                head_sha,
+                "--merge-sha",
+                merge_sha,
             )
             self.assertEqual(classified.returncode, 0, classified.stderr)
             outputs = dict(
@@ -627,7 +629,127 @@ class MergeRevisionTests(unittest.TestCase):
                 merge_sha,
             )
             self.assertNotEqual(stale_base.returncode, 0)
-            self.assertIn("does not contain the pull request base commit", stale_base.stderr)
+            self.assertIn("has pull request base parent", stale_base.stderr)
+            self.assertIn(f"expected {advanced_base_sha}", stale_base.stderr)
+
+            # Retargeting to an ancestor of the merge's original base parent
+            # must not accept the stale merge tree and its old destination changes.
+            ancestor_base = self._run_cli(
+                repository,
+                "verify-checkout",
+                "--base-sha",
+                root,
+                "--head-sha",
+                head_sha,
+                "--merge-sha",
+                merge_sha,
+            )
+            self.assertNotEqual(ancestor_base.returncode, 0)
+            self.assertIn("has pull request base parent", ancestor_base.stderr)
+            self.assertIn(f"expected {root}", ancestor_base.stderr)
+
+    def test_classification_uses_merge_tree_paths_after_destination_rename(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            repository = Path(temporary)
+            self._git(repository, "init", "-q")
+            self._git(repository, "config", "user.email", "ci@example.invalid")
+            self._git(repository, "config", "user.name", "CI")
+            self._git(repository, "config", "commit.gpgsign", "false")
+            self._git(repository, "config", "core.autocrlf", "false")
+
+            self._write(
+                repository,
+                "tests/scenario-editor/moved_tests.cpp",
+                "original\n",
+            )
+            self._write(
+                repository,
+                "tests/core/existing_tests.cpp",
+                "existing core test\n",
+            )
+            self._git(repository, "add", "--all")
+            self._git(repository, "commit", "-q", "-m", "root")
+            root = self._git(repository, "rev-parse", "HEAD")
+
+            self._git(repository, "checkout", "-q", "-B", "destination", root)
+            self._git(
+                repository,
+                "mv",
+                "tests/scenario-editor/moved_tests.cpp",
+                "tests/core/moved_tests.cpp",
+            )
+            self._git(repository, "commit", "-q", "-m", "destination renames test")
+            base_sha = self._git(repository, "rev-parse", "HEAD")
+
+            self._git(repository, "checkout", "-q", "-B", "feature", root)
+            self._write(
+                repository,
+                "tests/scenario-editor/moved_tests.cpp",
+                "pull request edit\n",
+            )
+            self._git(repository, "add", "--all")
+            self._git(repository, "commit", "-q", "-m", "pull request edits test")
+            head_sha = self._git(repository, "rev-parse", "HEAD")
+
+            self._git(repository, "checkout", "-q", "destination")
+            self._git(
+                repository,
+                "merge",
+                "-q",
+                "--no-ff",
+                "feature",
+                "-m",
+                "merge pull request",
+            )
+            merge_sha = self._git(repository, "rev-parse", "HEAD")
+            self.assertFalse(
+                (repository / "tests/scenario-editor/moved_tests.cpp").exists()
+            )
+            self.assertEqual(
+                (repository / "tests/core/moved_tests.cpp").read_text(encoding="utf-8"),
+                "pull request edit\n",
+            )
+
+            verified = self._run_cli(
+                repository,
+                "verify-checkout",
+                "--base-sha",
+                base_sha,
+                "--head-sha",
+                head_sha,
+                "--merge-sha",
+                merge_sha,
+            )
+            self.assertEqual(verified.returncode, 0, verified.stderr)
+
+            classified = self._run_cli(
+                repository,
+                "classify",
+                "--event-name",
+                "pull_request",
+                "--base-sha",
+                base_sha,
+                "--merge-sha",
+                merge_sha,
+            )
+            self.assertEqual(classified.returncode, 0, classified.stderr)
+            self.assertIn(
+                "Changed files:\n  tests/core/moved_tests.cpp",
+                classified.stdout,
+            )
+            outputs = dict(
+                line.split("=", 1)
+                for line in classified.stdout.splitlines()
+                if "=" in line
+            )
+            self.assertEqual(
+                outputs,
+                {
+                    "full_ci": "true",
+                    "scenario_only": "false",
+                    "standalone_ci": "false",
+                },
+            )
 
 
 if __name__ == "__main__":

@@ -175,7 +175,7 @@ def classify_changes(paths: Iterable[str], event_name: str) -> ChangeClassificat
     )
 
 
-def changed_paths(base_sha: str, head_sha: str) -> list[str]:
+def changed_paths(base_sha: str, merge_sha: str) -> list[str]:
     result = subprocess.run(
         [
             "git",
@@ -184,7 +184,8 @@ def changed_paths(base_sha: str, head_sha: str) -> list[str]:
             "diff",
             "--name-only",
             "--no-renames",
-            f"{base_sha}...{head_sha}",
+            base_sha,
+            merge_sha,
         ],
         check=True,
         capture_output=True,
@@ -211,25 +212,30 @@ def verify_merge_checkout(base_sha: str, head_sha: str, merge_sha: str) -> None:
             f"Checked-out revision {actual} does not match pull request merge revision {merge_sha}."
         )
 
-    for label, sha in (("base", base_sha), ("head", head_sha)):
-        result = subprocess.run(
-            ["git", "merge-base", "--is-ancestor", sha, actual],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
+    result = subprocess.run(
+        ["git", "rev-list", "--parents", "-n", "1", actual],
+        check=True,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    fields = result.stdout.split()
+    if len(fields) != 3:
+        raise RuntimeError(
+            f"Checked-out merge revision {actual} must have exactly two parents: base and head."
         )
-        if result.returncode == 1:
-            raise RuntimeError(
-                f"Checked-out merge revision {actual} does not contain the pull request {label} commit {sha}."
-            )
-        if result.returncode != 0:
-            raise RuntimeError(
-                result.stderr.strip()
-                or f"Cannot verify pull request {label} commit {sha} against {actual}."
-            )
+    actual_base, actual_head = fields[1], fields[2]
+    if actual_base != base_sha:
+        raise RuntimeError(
+            f"Checked-out merge revision {actual} has pull request base parent {actual_base}, expected {base_sha}."
+        )
+    if actual_head != head_sha:
+        raise RuntimeError(
+            f"Checked-out merge revision {actual} has pull request head parent {actual_head}, expected {head_sha}."
+        )
 
     print(
-        f"Verified pull request merge revision {actual} contains base {base_sha} and head {head_sha}."
+        f"Verified pull request merge revision {actual} has base parent {base_sha} and head parent {head_sha}."
     )
 
 
@@ -273,10 +279,10 @@ def _write_output(path: Path, pairs: Sequence[tuple[str, str]]) -> None:
 def _classify_command(args: argparse.Namespace) -> int:
     if args.event_name != "pull_request":
         paths: list[str] = []
-    elif not args.base_sha or not args.head_sha:
-        raise RuntimeError("Pull request classification requires base and head SHAs")
+    elif not args.base_sha or not args.merge_sha:
+        raise RuntimeError("Pull request classification requires base and merge SHAs")
     else:
-        paths = changed_paths(args.base_sha, args.head_sha)
+        paths = changed_paths(args.base_sha, args.merge_sha)
 
     classification = classify_changes(paths, args.event_name)
     if paths:
@@ -323,7 +329,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     classify_parser = subparsers.add_parser("classify", help="classify changed paths")
     classify_parser.add_argument("--event-name", default="")
     classify_parser.add_argument("--base-sha", default="")
-    classify_parser.add_argument("--head-sha", default="")
+    classify_parser.add_argument("--merge-sha", default="")
     classify_parser.add_argument("--github-output", type=Path)
     classify_parser.set_defaults(handle=_classify_command)
 
