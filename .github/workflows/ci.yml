@@ -2,10 +2,12 @@ name: CI
 
 on:
   # Run on every pull request so the required "Windows x64" check can report
-  # success. Scenario Builder-only PRs run the reusable Scenario Builder
-  # workflow below. Installer-input and shared build-definition changes run both
-  # routes so the combined and standalone ZIP behaviors remain covered.
+  # success. Base-branch edits also rerun CI. Scenario Builder-only PRs run the
+  # reusable Scenario Builder workflow below. Installer-input and shared
+  # build-definition changes run both routes so the combined and standalone ZIP
+  # behaviors remain covered.
   pull_request:
+    types: [opened, synchronize, reopened, edited]
   push:
     branches: [main]
   workflow_dispatch:
@@ -17,6 +19,7 @@ concurrency:
 jobs:
   changes:
     name: Classify changes
+    if: github.event.action != 'edited' || github.event.changes.base != null
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -175,7 +178,7 @@ jobs:
   windows-check:
     name: Windows x64
     needs: [changes, windows, scenario_builder]
-    if: always()
+    if: always() && (github.event.action != 'edited' || github.event.changes.base != null)
     runs-on: ubuntu-latest
     permissions:
       contents: read

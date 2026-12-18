@@ -32,7 +32,7 @@ Compress-Archive -Path "build/scenario-builder-dist/*" -DestinationPath "build/S
 
 ## リリース
 
-リリースPRは `develop` ではなく `main` をベースブランチにします。`main` との差分に対して、同梱版と Scenario Builder 単体版の両方の Windows CI ルートが実行され、`main` へのプッシュ時のみリリースが公開されます。
+リリースPRは `develop` ではなく `main` をベースブランチにします。`main` との差分に対して、同梱版と Scenario Builder 単体版の両方の Windows CI ルートが実行され、`main` へのプッシュ時のみリリースが公開されます。PR のベースブランチを変更した場合も CI が再実行され、新しいベースとの差分で両方のルートが検証されます。
 
 ## ソースの配置
 
