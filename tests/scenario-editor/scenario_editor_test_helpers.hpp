@@ -90,4 +90,3 @@ inline nlohmann::json path(std::initializer_list<nlohmann::json> parts) {
 }
 
 }  // namespace divergencesplitter::test::scenario_editor_helpers
-

@@ -1,22 +1,27 @@
 name: CI
 
 on:
-  # Run on every pull request so the required "Windows x64" check can report
-  # success. Scenario Builder-only PRs run the reusable Scenario Builder
-  # workflow below. Installer-input and shared build-definition changes run both
-  # routes so the combined and standalone ZIP behaviors remain covered.
+  # Run on pull request code changes, reopenings, and base-branch changes so
+  # the required "Windows x64" check is always reported by a pull_request run.
+  # Title/body-only edits get an isolated concurrency group and their skipped
+  # check uses a different name, so they never cancel or overwrite the required
+  # check. Scenario Builder-only PRs run the reusable Scenario Builder workflow
+  # below. Installer-input and shared build-definition changes run both routes
+  # so the combined and standalone ZIP behaviors remain covered.
   pull_request:
+    types: [opened, synchronize, reopened, edited]
   push:
     branches: [main]
   workflow_dispatch:
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ${{ github.workflow }}-${{ (github.event_name == 'pull_request' && (github.event.action != 'edited' || github.event.changes.base != null)) && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && (github.event.action != 'edited' || github.event.changes.base != null) }}
 
 jobs:
   changes:
     name: Classify changes
+    if: github.event.action != 'edited' || github.event.changes.base != null
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -27,7 +32,21 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
+          ref: ${{ github.sha }}
           fetch-depth: 0
+
+      - name: Verify pull request merge revision
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          MERGE_SHA: ${{ github.sha }}
+        shell: bash
+        run: >-
+          python tools/ci_routing.py verify-checkout
+          --base-sha "$BASE_SHA"
+          --head-sha "$HEAD_SHA"
+          --merge-sha "$MERGE_SHA"
 
       - name: Classify changed paths
         id: classify
@@ -51,6 +70,22 @@ jobs:
       TESTHOST_OUTPUT: .testhost/bin
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+
+      - name: Verify pull request merge revision
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          MERGE_SHA: ${{ github.sha }}
+        shell: bash
+        run: >-
+          python tools/ci_routing.py verify-checkout
+          --base-sha "$BASE_SHA"
+          --head-sha "$HEAD_SHA"
+          --merge-sha "$MERGE_SHA"
 
       - name: Set up Windows build
         uses: ./.github/actions/setup-windows-build
@@ -171,11 +206,12 @@ jobs:
     uses: ./.github/workflows/scenario-builder.yml
 
   # Keep this job name aligned with the required "Windows x64" status check.
-  # It reports the result of whichever Windows build ran for the change.
+  # Metadata-only edits use a different name so their skipped job cannot
+  # replace the required result for the pull request head.
   windows-check:
-    name: Windows x64
+    name: ${{ (github.event.action == 'edited' && github.event.changes.base == null) && 'Metadata-only PR edit' || 'Windows x64' }}
     needs: [changes, windows, scenario_builder]
-    if: always()
+    if: always() && (github.event.action != 'edited' || github.event.changes.base != null)
     runs-on: ubuntu-latest
     permissions:
       contents: read

@@ -175,7 +175,7 @@ def classify_changes(paths: Iterable[str], event_name: str) -> ChangeClassificat
     )
 
 
-def changed_paths(base_sha: str, head_sha: str) -> list[str]:
+def changed_paths(base_sha: str, merge_sha: str) -> list[str]:
     result = subprocess.run(
         [
             "git",
@@ -184,7 +184,8 @@ def changed_paths(base_sha: str, head_sha: str) -> list[str]:
             "diff",
             "--name-only",
             "--no-renames",
-            f"{base_sha}...{head_sha}",
+            base_sha,
+            merge_sha,
         ],
         check=True,
         capture_output=True,
@@ -192,6 +193,50 @@ def changed_paths(base_sha: str, head_sha: str) -> list[str]:
         encoding="utf-8",
     )
     return [line for line in result.stdout.splitlines() if line]
+
+
+def verify_merge_checkout(base_sha: str, head_sha: str, merge_sha: str) -> None:
+    if not base_sha or not head_sha or not merge_sha:
+        raise RuntimeError("Verifying a pull request merge requires base, head, and merge SHAs")
+
+    result = subprocess.run(
+        ["git", "rev-parse", "--verify", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    actual = result.stdout.strip()
+    if actual != merge_sha:
+        raise RuntimeError(
+            f"Checked-out revision {actual} does not match pull request merge revision {merge_sha}."
+        )
+
+    result = subprocess.run(
+        ["git", "rev-list", "--parents", "-n", "1", actual],
+        check=True,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    fields = result.stdout.split()
+    if len(fields) != 3:
+        raise RuntimeError(
+            f"Checked-out merge revision {actual} must have exactly two parents: base and head."
+        )
+    actual_base, actual_head = fields[1], fields[2]
+    if actual_base != base_sha:
+        raise RuntimeError(
+            f"Checked-out merge revision {actual} has pull request base parent {actual_base}, expected {base_sha}."
+        )
+    if actual_head != head_sha:
+        raise RuntimeError(
+            f"Checked-out merge revision {actual} has pull request head parent {actual_head}, expected {head_sha}."
+        )
+
+    print(
+        f"Verified pull request merge revision {actual} has base parent {base_sha} and head parent {head_sha}."
+    )
 
 
 def windows_check_error(
@@ -234,10 +279,10 @@ def _write_output(path: Path, pairs: Sequence[tuple[str, str]]) -> None:
 def _classify_command(args: argparse.Namespace) -> int:
     if args.event_name != "pull_request":
         paths: list[str] = []
-    elif not args.base_sha or not args.head_sha:
-        raise RuntimeError("Pull request classification requires base and head SHAs")
+    elif not args.base_sha or not args.merge_sha:
+        raise RuntimeError("Pull request classification requires base and merge SHAs")
     else:
-        paths = changed_paths(args.base_sha, args.head_sha)
+        paths = changed_paths(args.base_sha, args.merge_sha)
 
     classification = classify_changes(paths, args.event_name)
     if paths:
@@ -272,6 +317,11 @@ def _check_windows_command(args: argparse.Namespace) -> int:
     return 0
 
 
+def _verify_checkout_command(args: argparse.Namespace) -> int:
+    verify_merge_checkout(args.base_sha, args.head_sha, args.merge_sha)
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -279,7 +329,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     classify_parser = subparsers.add_parser("classify", help="classify changed paths")
     classify_parser.add_argument("--event-name", default="")
     classify_parser.add_argument("--base-sha", default="")
-    classify_parser.add_argument("--head-sha", default="")
+    classify_parser.add_argument("--merge-sha", default="")
     classify_parser.add_argument("--github-output", type=Path)
     classify_parser.set_defaults(handle=_classify_command)
 
@@ -291,6 +341,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     check_parser.add_argument("--windows-result", default="")
     check_parser.add_argument("--scenario-result", default="")
     check_parser.set_defaults(handle=_check_windows_command)
+
+    verify_parser = subparsers.add_parser("verify-checkout", help="verify the checked-out PR merge revision")
+    verify_parser.add_argument("--base-sha", required=True)
+    verify_parser.add_argument("--head-sha", required=True)
+    verify_parser.add_argument("--merge-sha", required=True)
+    verify_parser.set_defaults(handle=_verify_checkout_command)
 
     args = parser.parse_args(argv)
     try:

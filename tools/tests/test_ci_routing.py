@@ -10,6 +10,53 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import ci_routing
 
 
+REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _indent(line):
+    return len(line) - len(line.lstrip(" "))
+
+
+def _child_block(text, *path):
+    lines = text.splitlines()
+    parent_indent = -1
+    for key in path:
+        found = None
+        for index, line in enumerate(lines):
+            if line.strip() == f"{key}:" and _indent(line) > parent_indent:
+                found = (index, _indent(line))
+                break
+        if found is None:
+            return None
+
+        index, key_indent = found
+        block = []
+        for line in lines[index + 1 :]:
+            if line.strip() and _indent(line) <= key_indent:
+                break
+            block.append(line)
+        lines = block
+        parent_indent = key_indent
+    return "\n".join(lines)
+
+
+def _scalar(block, key):
+    for line in block.splitlines():
+        if line.strip().startswith(f"{key}:"):
+            return line.split(":", 1)[1].strip()
+    return None
+
+
+def _event_types(text, event):
+    block = _child_block(text, "on", event)
+    if block is None:
+        return None
+    types = _scalar(block, "types")
+    if types is None:
+        return []
+    return [value.strip() for value in types.strip("[]").split(",") if value.strip()]
+
+
 class ClassificationTests(unittest.TestCase):
     def assert_routes(self, paths, *, full_ci, scenario_only, standalone_ci, event_name="pull_request"):
         classification = ci_routing.classify_changes(paths, event_name)
@@ -221,7 +268,7 @@ class ClassificationTests(unittest.TestCase):
                         "pull_request",
                         "--base-sha",
                         "HEAD~1",
-                        "--head-sha",
+                        "--merge-sha",
                         "HEAD",
                     ],
                     cwd=repository,
@@ -271,7 +318,7 @@ class ClassificationTests(unittest.TestCase):
                     "pull_request",
                     "--base-sha",
                     "HEAD~1",
-                    "--head-sha",
+                    "--merge-sha",
                     "HEAD",
                 ],
                 cwd=repository,
@@ -364,6 +411,345 @@ class WindowsCheckTests(unittest.TestCase):
                 windows_result="skipped",
             )
         )
+
+
+class WorkflowEventTests(unittest.TestCase):
+    def setUp(self):
+        self.ci = (REPOSITORY_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        self.scenario_builder = (
+            REPOSITORY_ROOT / ".github/workflows/scenario-builder.yml"
+        ).read_text(encoding="utf-8")
+        self.classifier = (
+            REPOSITORY_ROOT / ".github/actions/classify-scenario-only/action.yml"
+        ).read_text(encoding="utf-8")
+
+    def test_base_edits_run_as_pull_request_checks_without_a_dispatch_refresh(self):
+        self.assertEqual(
+            _event_types(self.ci, "pull_request"),
+            ["opened", "synchronize", "reopened", "edited"],
+        )
+        self.assertFalse((REPOSITORY_ROOT / ".github/workflows/refresh-pr-base.yml").exists())
+        self.assertIsNone(_scalar(_child_block(self.ci, "on", "workflow_dispatch"), "inputs"))
+        self.assertNotIn("gh workflow run", self.ci)
+
+        changes_job = _child_block(self.ci, "jobs", "changes")
+        self.assertEqual(
+            _scalar(changes_job, "if"),
+            "github.event.action != 'edited' || github.event.changes.base != null",
+        )
+
+        windows_check_job = _child_block(self.ci, "jobs", "windows-check")
+        self.assertIsNotNone(windows_check_job)
+        self.assertIn("github.event.changes.base == null", _scalar(windows_check_job, "name"))
+        self.assertIn("'Metadata-only PR edit'", _scalar(windows_check_job, "name"))
+        self.assertIn("'Windows x64'", _scalar(windows_check_job, "name"))
+        self.assertEqual(
+            _scalar(windows_check_job, "if"),
+            "always() && (github.event.action != 'edited' || github.event.changes.base != null)",
+        )
+
+    def test_title_and_body_edits_are_isolated_from_pr_concurrency(self):
+        concurrency = _child_block(self.ci, "concurrency")
+        group = _scalar(concurrency, "group")
+        self.assertIn(
+            "(github.event_name == 'pull_request' && (github.event.action != 'edited' || github.event.changes.base != null))",
+            group,
+        )
+        self.assertIn("github.event.pull_request.number || github.run_id", group)
+        self.assertEqual(
+            _scalar(concurrency, "cancel-in-progress"),
+            "${{ github.event_name == 'pull_request' && (github.event.action != 'edited' || github.event.changes.base != null) }}",
+        )
+
+    def test_windows_jobs_pin_and_verify_the_pr_merge_revision(self):
+        jobs = (
+            ("ci changes", _child_block(self.ci, "jobs", "changes")),
+            ("ci windows", _child_block(self.ci, "jobs", "windows")),
+            ("scenario builder", _child_block(self.scenario_builder, "jobs", "scenario-builder")),
+        )
+        for name, job in jobs:
+            with self.subTest(job=name):
+                self.assertIsNotNone(job)
+                self.assertIn("ref: ${{ github.sha }}", job)
+                self.assertIn("fetch-depth: 0", job)
+                self.assertIn("if: github.event_name == 'pull_request'", job)
+                self.assertIn(
+                    "python tools/ci_routing.py verify-checkout",
+                    job,
+                )
+
+        self.assertNotIn("inputs.base_sha", self.classifier)
+        self.assertNotIn("inputs.head_sha", self.classifier)
+        self.assertIn("BASE_SHA: ${{ github.event.pull_request.base.sha }}", self.classifier)
+        self.assertIn("MERGE_SHA: ${{ github.sha }}", self.classifier)
+        self.assertNotIn("github.event.pull_request.head.sha", self.classifier)
+        self.assertIn('--merge-sha "$MERGE_SHA"', self.classifier)
+
+
+class MergeRevisionTests(unittest.TestCase):
+    def _git(self, repository, *arguments):
+        result = subprocess.run(
+            ["git", *arguments],
+            cwd=repository,
+            check=True,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+        return result.stdout.strip()
+
+    def _write(self, repository, path, content):
+        target = Path(repository) / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+
+    def _run_cli(self, repository, *arguments):
+        script = Path(__file__).resolve().parents[1] / "ci_routing.py"
+        return subprocess.run(
+            [sys.executable, str(script), *arguments],
+            cwd=repository,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+
+    def test_diverged_destination_base_builds_and_verifies_the_same_merge_revision(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            repository = Path(temporary)
+            self._git(repository, "init", "-q")
+            self._git(repository, "config", "user.email", "ci@example.invalid")
+            self._git(repository, "config", "user.name", "CI")
+            self._git(repository, "config", "commit.gpgsign", "false")
+            self._git(repository, "config", "core.autocrlf", "false")
+
+            self._write(repository, "README.md", "root\n")
+            self._git(repository, "add", "--all")
+            self._git(repository, "commit", "-q", "-m", "root")
+            root = self._git(repository, "rev-parse", "HEAD")
+
+            self._git(repository, "checkout", "-q", "-B", "destination", root)
+            self._write(repository, "docs/base-only.md", "destination base\n")
+            self._git(repository, "add", "--all")
+            self._git(repository, "commit", "-q", "-m", "destination base")
+            base_sha = self._git(repository, "rev-parse", "HEAD")
+
+            self._git(repository, "checkout", "-q", "-B", "feature", root)
+            self._write(
+                repository,
+                "apps/scenario-builder/frontend/src/app.tsx",
+                "pr head\n",
+            )
+            self._git(repository, "add", "--all")
+            self._git(repository, "commit", "-q", "-m", "pr head")
+            head_sha = self._git(repository, "rev-parse", "HEAD")
+
+            self.assertEqual(
+                self._git(repository, "merge-base", base_sha, head_sha),
+                root,
+            )
+
+            self._git(repository, "checkout", "-q", "-B", "destination", base_sha)
+            self._git(repository, "merge", "-q", "--no-ff", "feature", "-m", "merge pull request")
+            merge_sha = self._git(repository, "rev-parse", "HEAD")
+            self.assertTrue((repository / "docs/base-only.md").exists())
+            self.assertTrue(
+                (repository / "apps/scenario-builder/frontend/src/app.tsx").exists()
+            )
+
+            verified = self._run_cli(
+                repository,
+                "verify-checkout",
+                "--base-sha",
+                base_sha,
+                "--head-sha",
+                head_sha,
+                "--merge-sha",
+                merge_sha,
+            )
+            self.assertEqual(verified.returncode, 0, verified.stderr)
+            self.assertIn(f"merge revision {merge_sha}", verified.stdout)
+
+            classified = self._run_cli(
+                repository,
+                "classify",
+                "--event-name",
+                "pull_request",
+                "--base-sha",
+                base_sha,
+                "--merge-sha",
+                merge_sha,
+            )
+            self.assertEqual(classified.returncode, 0, classified.stderr)
+            outputs = dict(
+                line.split("=", 1)
+                for line in classified.stdout.splitlines()
+                if "=" in line
+            )
+            self.assertEqual(
+                outputs,
+                {
+                    "full_ci": "false",
+                    "scenario_only": "true",
+                    "standalone_ci": "false",
+                },
+            )
+
+            # A workflow that checks out only the head branch builds the wrong
+            # revision even though the classifier used the pull request SHAs.
+            self._git(repository, "checkout", "-q", "--detach", head_sha)
+            head_only = self._run_cli(
+                repository,
+                "verify-checkout",
+                "--base-sha",
+                base_sha,
+                "--head-sha",
+                head_sha,
+                "--merge-sha",
+                merge_sha,
+            )
+            self.assertNotEqual(head_only.returncode, 0)
+            self.assertIn("does not match pull request merge revision", head_only.stderr)
+
+            # If the destination moves again, the pinned merge revision is
+            # rejected instead of being reported as verified against the new base.
+            self._git(repository, "checkout", "-q", "-B", "destination", merge_sha)
+            self._write(repository, "docs/base-followup.md", "new destination base\n")
+            self._git(repository, "add", "--all")
+            self._git(repository, "commit", "-q", "-m", "destination advanced")
+            advanced_base_sha = self._git(repository, "rev-parse", "HEAD")
+            self._git(repository, "checkout", "-q", "--detach", merge_sha)
+            stale_base = self._run_cli(
+                repository,
+                "verify-checkout",
+                "--base-sha",
+                advanced_base_sha,
+                "--head-sha",
+                head_sha,
+                "--merge-sha",
+                merge_sha,
+            )
+            self.assertNotEqual(stale_base.returncode, 0)
+            self.assertIn("has pull request base parent", stale_base.stderr)
+            self.assertIn(f"expected {advanced_base_sha}", stale_base.stderr)
+
+            # Retargeting to an ancestor of the merge's original base parent
+            # must not accept the stale merge tree and its old destination changes.
+            ancestor_base = self._run_cli(
+                repository,
+                "verify-checkout",
+                "--base-sha",
+                root,
+                "--head-sha",
+                head_sha,
+                "--merge-sha",
+                merge_sha,
+            )
+            self.assertNotEqual(ancestor_base.returncode, 0)
+            self.assertIn("has pull request base parent", ancestor_base.stderr)
+            self.assertIn(f"expected {root}", ancestor_base.stderr)
+
+    def test_classification_uses_merge_tree_paths_after_destination_rename(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            repository = Path(temporary)
+            self._git(repository, "init", "-q")
+            self._git(repository, "config", "user.email", "ci@example.invalid")
+            self._git(repository, "config", "user.name", "CI")
+            self._git(repository, "config", "commit.gpgsign", "false")
+            self._git(repository, "config", "core.autocrlf", "false")
+
+            self._write(
+                repository,
+                "tests/scenario-editor/moved_tests.cpp",
+                "original\n",
+            )
+            self._write(
+                repository,
+                "tests/core/existing_tests.cpp",
+                "existing core test\n",
+            )
+            self._git(repository, "add", "--all")
+            self._git(repository, "commit", "-q", "-m", "root")
+            root = self._git(repository, "rev-parse", "HEAD")
+
+            self._git(repository, "checkout", "-q", "-B", "destination", root)
+            self._git(
+                repository,
+                "mv",
+                "tests/scenario-editor/moved_tests.cpp",
+                "tests/core/moved_tests.cpp",
+            )
+            self._git(repository, "commit", "-q", "-m", "destination renames test")
+            base_sha = self._git(repository, "rev-parse", "HEAD")
+
+            self._git(repository, "checkout", "-q", "-B", "feature", root)
+            self._write(
+                repository,
+                "tests/scenario-editor/moved_tests.cpp",
+                "pull request edit\n",
+            )
+            self._git(repository, "add", "--all")
+            self._git(repository, "commit", "-q", "-m", "pull request edits test")
+            head_sha = self._git(repository, "rev-parse", "HEAD")
+
+            self._git(repository, "checkout", "-q", "destination")
+            self._git(
+                repository,
+                "merge",
+                "-q",
+                "--no-ff",
+                "feature",
+                "-m",
+                "merge pull request",
+            )
+            merge_sha = self._git(repository, "rev-parse", "HEAD")
+            self.assertFalse(
+                (repository / "tests/scenario-editor/moved_tests.cpp").exists()
+            )
+            self.assertEqual(
+                (repository / "tests/core/moved_tests.cpp").read_text(encoding="utf-8"),
+                "pull request edit\n",
+            )
+
+            verified = self._run_cli(
+                repository,
+                "verify-checkout",
+                "--base-sha",
+                base_sha,
+                "--head-sha",
+                head_sha,
+                "--merge-sha",
+                merge_sha,
+            )
+            self.assertEqual(verified.returncode, 0, verified.stderr)
+
+            classified = self._run_cli(
+                repository,
+                "classify",
+                "--event-name",
+                "pull_request",
+                "--base-sha",
+                base_sha,
+                "--merge-sha",
+                merge_sha,
+            )
+            self.assertEqual(classified.returncode, 0, classified.stderr)
+            self.assertIn(
+                "Changed files:\n  tests/core/moved_tests.cpp",
+                classified.stdout,
+            )
+            outputs = dict(
+                line.split("=", 1)
+                for line in classified.stdout.splitlines()
+                if "=" in line
+            )
+            self.assertEqual(
+                outputs,
+                {
+                    "full_ci": "true",
+                    "scenario_only": "false",
+                    "standalone_ci": "false",
+                },
+            )
 
 
 if __name__ == "__main__":

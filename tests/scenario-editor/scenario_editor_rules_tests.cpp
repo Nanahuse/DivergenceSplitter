@@ -250,5 +250,3 @@ splits: []
     EXPECT_EQ(session.document.start_condition->value.find("within"), nullptr);
     EXPECT_EQ(session.document.start_condition->value.find("type")->scalar, "then");
 }
-
-

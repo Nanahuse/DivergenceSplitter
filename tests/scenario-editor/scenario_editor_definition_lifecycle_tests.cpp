@@ -238,5 +238,3 @@ TEST(ScenarioEditorV2, ExtractConditionDefinitionRejectsSharedAndParameterizedCo
         ScenarioEditorError
     );
 }
-
-

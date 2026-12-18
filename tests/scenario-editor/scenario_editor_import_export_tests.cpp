@@ -76,5 +76,3 @@ splits: []
     EXPECT_EQ(evaluate_at(2999ms), false);
     EXPECT_EQ(evaluate_at(3s), true);
 }
-
-
