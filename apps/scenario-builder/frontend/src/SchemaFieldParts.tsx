@@ -47,6 +47,7 @@ export function MissingOptionalFields({
             key={field.name}
             label={field.name}
             value={undefined}
+            expose={exposureControl(actions, [...path, field.name])}
             onCommit={(next) => actions.set([...path, field.name], next)}
           />
         ))}

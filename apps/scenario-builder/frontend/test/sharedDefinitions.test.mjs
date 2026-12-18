@@ -8,6 +8,7 @@ import {
   buildPropertyActions,
   parentDetectorActionsRequired,
 } from "../src/conditionPropertyActions.ts";
+import { exposureControl } from "../src/conditionSettingsUtils.ts";
 import { isDefinitionReadOnly, pathKey } from "../src/model.ts";
 
 const schema = { conditionFields: {}, detectorFields: {} };
@@ -309,6 +310,62 @@ test("local condition detector usage edits and resets its own literal override",
     path: [...rootPath, "detector"],
     setting_path: ["hash_size"],
   });
+  assert.equal(actions.inlineDetector !== undefined, true);
+  assert.equal(actions.structureEditable(["detector"]), false);
+  assert.equal(target.actions.inlineDetector, undefined);
+  assert.equal(target.actions.canExpose(target.path), true);
+  assert.equal(target.actions.isExposed(target.path), false);
+  const control = exposureControl(target.actions, target.path);
+  assert.equal(control?.exposed, false);
+  assert.equal(control?.disabled, false);
+  control?.onChange(true);
+  assert.deepEqual(sent.at(-1), {
+    type: "expose_parameter",
+    kind: "condition",
+    name: "local_detector_cond",
+    setting_path: ["detector", "hash_size"],
+  });
+});
+
+test("inline detector usage keeps its inline action available", () => {
+  const document = makeDocument();
+  addSharedDetector(document);
+  document.start_condition = {
+    type: "detected",
+    minimum_score: 0.9,
+    detector: { use: "shared_det", with: { hash_size: 16 } },
+  };
+  document.start_condition_resolved = {
+    type: "detected",
+    minimum_score: 0.9,
+    detector: { type: "difference_hash_similarity", hash_size: 16 },
+  };
+  const rootPath = ["start_condition"];
+  const sent = [];
+  const roots = conditionInspectorRoots(document, "inline", rootPath);
+  const actions = buildPropertyActions(
+    makeContext(document, rootPath, sent),
+    "inline",
+    [],
+    roots,
+  );
+  assert.equal(parentDetectorActionsRequired(actions), false);
+  const routing = buildDetectorUsageActions(
+    actions,
+    ["detector"],
+    roots.rawRoot.detector,
+    document.start_condition_resolved.detector,
+    "shared_det",
+  );
+  assert.equal(actions.structureEditable(["detector"]), true);
+  assert.equal(routing.nested.toggleExposure, undefined);
+  assert.equal(routing.nested.canExpose(["hash_size"]), false);
+  assert.equal(typeof routing.nested.inlineDetector, "function");
+  routing.nested.inlineDetector();
+  assert.deepEqual(sent, [{
+    type: "inline_detector",
+    path: ["start_condition", "detector"],
+  }]);
 });
 
 test("detector usage in a local condition keeps forwarded parameters on condition settings", () => {
@@ -358,6 +415,9 @@ test("detector usage in a local condition keeps forwarded parameters on conditio
   assert.equal(target.actions.readOnly(target.path), false);
   assert.equal(target.actions.isExposed(target.path), true);
   assert.equal(target.actions.reset, undefined);
+  const forwardedControl = exposureControl(target.actions, target.path);
+  assert.equal(forwardedControl?.exposed, true);
+  assert.equal(forwardedControl?.disabled, false);
 
   target.actions.set(target.path, 32);
   assert.deepEqual(sent, [{

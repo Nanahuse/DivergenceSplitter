@@ -105,7 +105,7 @@ export function DetectorFieldsEditor({
       <div className="nested-group">
         <div className="nested-title">
           共通Detector: {name}
-          {actions.inlineDetector ? (
+          {actions.inlineDetector && actions.structureEditable(path) ? (
             <button
               className="icon"
               title="インライン化"

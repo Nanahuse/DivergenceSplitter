@@ -145,17 +145,34 @@ void save_scenario_document(
     const std::filesystem::path& shared_definitions_directory
 ) {
     if (document.shared_definitions && !document.shared_definitions->empty()) {
-        std::filesystem::path shared_path = path_from_utf8(*document.shared_definitions);
-        if (shared_path.is_relative()) {
+        const std::filesystem::path reference =
+            path_from_utf8(*document.shared_definitions);
+        std::filesystem::path shared_path = reference;
+        std::filesystem::path destination_shared_path = reference;
+        if (reference.is_relative()) {
             const auto& base = shared_definitions_directory.empty()
                 ? path.parent_path()
                 : shared_definitions_directory;
-            shared_path = base / shared_path;
+            shared_path = base / reference;
+            destination_shared_path = path.parent_path() / reference;
         }
         if (refers_to_same_file(path, shared_path)) {
             throw ScenarioEditorError(
                 "cannot save over the referenced shared definitions file: "
                 + path_to_utf8(shared_path)
+            );
+        }
+        if (refers_to_same_file(path, destination_shared_path)) {
+            throw ScenarioEditorError(
+                "cannot save over the referenced shared definitions file: "
+                + path_to_utf8(destination_shared_path)
+            );
+        }
+        if (!refers_to_same_file(shared_path, destination_shared_path)) {
+            throw ScenarioEditorError(
+                "saving here would change the referenced shared definitions file: "
+                + path_to_utf8(destination_shared_path)
+                + " (expected " + path_to_utf8(shared_path) + ")"
             );
         }
     }

@@ -98,6 +98,7 @@ export function buildDetectorUsageActions(
     }
     overrides.add(exposedPath);
   }
+  const parentPath = (itemPath: Path) => [...usagePath, ...itemPath];
   const nested: PropertyActions = {
     schema: actions.schema,
     detectorDefinitions: actions.detectorDefinitions,
@@ -118,10 +119,13 @@ export function buildDetectorUsageActions(
       ? (itemPath) => actions.resetDetectorUsage?.(usagePath, itemPath)
       : undefined,
     readOnly: (itemPath) => !nestedExposure.exposed.has(pathKey(itemPath)),
-    isExposed: (itemPath) => nestedExposure.exposed.has(pathKey(itemPath)),
-    canExpose: () => false,
+    isExposed: (itemPath) => actions.isExposed(parentPath(itemPath)),
+    canExpose: (itemPath) => actions.canExpose(parentPath(itemPath)),
+    toggleExposure: actions.toggleExposure
+      ? (itemPath, exposed) => actions.toggleExposure?.(parentPath(itemPath), exposed)
+      : undefined,
     structureEditable: () => false,
-    inlineDetector: actions.inlineDetector
+    inlineDetector: actions.inlineDetector && actions.structureEditable(usagePath)
       ? () => actions.inlineDetector?.(usagePath)
       : undefined,
   };

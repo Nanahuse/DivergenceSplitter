@@ -946,3 +946,128 @@ splits: []
     EXPECT_EQ(session.path, original_path);
     EXPECT_TRUE(session.dirty);
 }
+
+TEST(ScenarioEditorSharedDefinitions, RejectsSavingWhereRelativeSharedDefinitionsWouldChangeFile) {
+    TemporaryDirectory directory;
+    const auto source_directory = directory.path() / "source";
+    const auto destination_directory = directory.path() / "destination";
+    const auto missing_directory = directory.path() / "missing";
+    std::filesystem::create_directories(source_directory);
+    std::filesystem::create_directories(destination_directory);
+    std::filesystem::create_directories(missing_directory);
+    const std::string source_shared_text = R"(
+schema_version: 2
+definitions:
+  conditions:
+    wait:
+      parameters:
+        duration: 1s
+      condition:
+        type: elapsed
+        duration: {param: duration}
+)";
+    const std::string destination_shared_text = R"(
+schema_version: 2
+definitions:
+  conditions:
+    wait:
+      parameters:
+        duration: 5s
+      condition:
+        type: elapsed
+        duration: {param: duration}
+)";
+    const std::string scenario_text = R"(
+schema_version: 2
+shared_definitions: shared.yaml
+start_condition:
+  use: wait
+splits: []
+)";
+    const auto source_shared = source_directory / "shared.yaml";
+    const auto destination_shared = destination_directory / "shared.yaml";
+    const auto source_scenario = source_directory / "scenario.yaml";
+    const auto destination_scenario = destination_directory / "scenario.yaml";
+    write_text(source_shared, source_shared_text);
+    write_text(destination_shared, destination_shared_text);
+    write_text(source_scenario, scenario_text);
+
+    auto session = open_editor_session(source_scenario);
+    ASSERT_TRUE(session.document.start_condition.has_value());
+    EXPECT_EQ(
+        scalar_setting(
+            resolved_condition(session.document, session.document.start_condition->value),
+            "duration"
+        ),
+        "1s"
+    );
+    apply_editor_command(session, nlohmann::json{
+        {"type", "set_usage_setting"},
+        {"path", path({"start_condition"})},
+        {"setting_path", path({"duration"})},
+        {"value", "2s"},
+    });
+    EXPECT_EQ(
+        scalar_setting(
+            resolved_condition(session.document, session.document.start_condition->value),
+            "duration"
+        ),
+        "2s"
+    );
+    const auto original_path = session.path;
+    EXPECT_TRUE(session.dirty);
+
+    try {
+        save_editor_session(session, destination_scenario);
+        FAIL() << "expected cross-directory shared definitions rejection";
+    } catch (const ScenarioEditorError& error) {
+        EXPECT_NE(
+            std::string_view{error.what()}.find(
+                "saving here would change the referenced shared definitions file"
+            ),
+            std::string_view::npos
+        ) << error.what();
+    }
+    EXPECT_FALSE(std::filesystem::exists(destination_scenario));
+    EXPECT_EQ(read_text(source_shared), source_shared_text);
+    EXPECT_EQ(read_text(destination_shared), destination_shared_text);
+    EXPECT_EQ(read_text(source_scenario), scenario_text);
+    EXPECT_EQ(session.path, original_path);
+    EXPECT_TRUE(session.dirty);
+    EXPECT_EQ(
+        scalar_setting(
+            resolved_condition(session.document, session.document.start_condition->value),
+            "duration"
+        ),
+        "2s"
+    );
+
+    try {
+        save_editor_session(session, missing_directory / "scenario.yaml");
+        FAIL() << "expected missing shared definitions destination rejection";
+    } catch (const ScenarioEditorError& error) {
+        EXPECT_NE(
+            std::string_view{error.what()}.find(
+                "saving here would change the referenced shared definitions file"
+            ),
+            std::string_view::npos
+        ) << error.what();
+    }
+    EXPECT_FALSE(std::filesystem::exists(missing_directory / "scenario.yaml"));
+    EXPECT_EQ(session.path, original_path);
+    EXPECT_TRUE(session.dirty);
+
+    const auto copy_scenario = source_directory / "copy.yaml";
+    EXPECT_NO_THROW(save_editor_session(session, copy_scenario));
+    EXPECT_EQ(session.path, copy_scenario);
+    EXPECT_FALSE(session.dirty);
+    const auto copy = load_scenario_document(copy_scenario);
+    ASSERT_TRUE(copy.start_condition.has_value());
+    EXPECT_EQ(
+        scalar_setting(
+            resolved_condition(copy, copy.start_condition->value),
+            "duration"
+        ),
+        "2s"
+    );
+}
