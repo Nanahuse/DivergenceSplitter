@@ -114,11 +114,27 @@ export function buildDetectorUsageActions(
     definitionMode: false,
     document: actions.document,
     rawValue: (itemPath) => valueAtPath(value, itemPath),
-    set: (itemPath, next) => actions.setDetectorUsage?.(usagePath, itemPath, next),
-    reset: actions.resetDetectorUsage
-      ? (itemPath) => actions.resetDetectorUsage?.(usagePath, itemPath)
+    set: (itemPath, next) => {
+      if (isForwarded(itemPath)) {
+        actions.set(parentPath(itemPath), next);
+        return;
+      }
+      actions.setDetectorUsage?.(usagePath, itemPath, next);
+    },
+    reset: actions.resetDetectorUsage || actions.reset
+      ? (itemPath) => {
+          if (isForwarded(itemPath)) {
+            actions.reset?.(parentPath(itemPath));
+            return;
+          }
+          actions.resetDetectorUsage?.(usagePath, itemPath);
+        }
       : undefined,
-    readOnly: (itemPath) => !nestedExposure.exposed.has(pathKey(itemPath)),
+    readOnly: (itemPath) => (
+      isForwarded(itemPath)
+        ? actions.readOnly(parentPath(itemPath))
+        : !nestedExposure.exposed.has(pathKey(itemPath))
+    ),
     isExposed: (itemPath) => actions.isExposed(parentPath(itemPath)),
     canExpose: (itemPath) => actions.canExpose(parentPath(itemPath)),
     toggleExposure: actions.toggleExposure

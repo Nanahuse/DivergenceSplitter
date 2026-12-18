@@ -502,6 +502,177 @@ test("detector usage in a local condition keeps forwarded parameters on conditio
   }]);
 });
 
+test("forwarded ROI coordinates edit the local condition parameter", () => {
+  const document = makeDocument();
+  document.definitions.detectors.push({
+    name: "shared_roi_det",
+    read_only: true,
+    external: true,
+    parameters: [
+      { name: "roi_x", default: 10 },
+      { name: "roi_y", default: 20 },
+      { name: "roi_width", default: 30 },
+      { name: "roi_height", default: 40 },
+    ],
+    detector: {
+      type: "template_match",
+      roi: {
+        x: { $param: "roi_x" },
+        y: { $param: "roi_y" },
+        width: { $param: "roi_width" },
+        height: { $param: "roi_height" },
+      },
+    },
+    detector_resolved: {
+      type: "template_match",
+      roi: { x: 10, y: 20, width: 30, height: 40 },
+    },
+  });
+  document.definitions.conditions.push({
+    name: "forward_roi_cond",
+    read_only: false,
+    external: false,
+    parameters: [
+      { name: "parent_roi_x", default: 10 },
+      { name: "parent_roi_y", default: 20 },
+      { name: "parent_roi_width", default: 30 },
+      { name: "parent_roi_height", default: 40 },
+    ],
+    condition: {
+      type: "detected",
+      minimum_score: 0.9,
+      detector: {
+        use: "shared_roi_det",
+        with: {
+          roi_x: { $param: "parent_roi_x" },
+          roi_y: { $param: "parent_roi_y" },
+          roi_width: 30,
+          roi_height: 40,
+        },
+      },
+    },
+    condition_resolved: {
+      type: "detected",
+      minimum_score: 0.9,
+      detector: {
+        type: "template_match",
+        roi: { x: 10, y: 20, width: 30, height: 40 },
+      },
+    },
+  });
+  const rootPath = ["definitions", "conditions", "forward_roi_cond"];
+  const sent = [];
+  const roots = conditionInspectorRoots(document, "definition-condition", rootPath);
+  const actions = buildPropertyActions(
+    makeContext(document, rootPath, sent),
+    "definition-condition",
+    [],
+    roots,
+  );
+  const routing = buildDetectorUsageActions(
+    actions,
+    ["detector"],
+    roots.rawRoot.detector,
+    document.definitions.conditions.at(-1).condition_resolved.detector,
+    "shared_roi_det",
+  );
+  const roi = routing.fieldActions(["roi"]);
+  assert.equal(roi.actions, routing.nested);
+  assert.deepEqual(roi.path, ["roi"]);
+  assert.equal(roi.actions.overrides.has(pathKey(["roi", "x"])), false);
+  assert.equal(roi.actions.overrides.has(pathKey(["roi", "width"])), true);
+  assert.equal(roi.actions.readOnly(["roi", "x"]), false);
+  assert.equal(roi.actions.isExposed(["roi", "x"]), true);
+  assert.equal(roi.actions.isExposed(["roi", "width"]), false);
+
+  roi.actions.set(["roi", "x"], 15);
+  assert.deepEqual(sent.at(-1), {
+    type: "set_definition_setting",
+    kind: "condition",
+    name: "forward_roi_cond",
+    setting_path: ["detector", "roi", "x"],
+    value: 15,
+  });
+  roi.actions.set(["roi", "width"], 35);
+  assert.deepEqual(sent.at(-1), {
+    type: "set_detector_usage_setting",
+    path: [...rootPath, "detector"],
+    setting_path: ["roi", "width"],
+    value: 35,
+  });
+});
+
+test("forwarded optional detector field absent from resolved value edits the local condition parameter", () => {
+  const document = makeDocument();
+  document.definitions.detectors.push({
+    name: "shared_optional_det",
+    read_only: true,
+    external: true,
+    parameters: [{ name: "hash_size", default: 64 }],
+    detector: {
+      type: "difference_hash_similarity",
+      hash_size: { $param: "hash_size" },
+    },
+    detector_resolved: {
+      type: "difference_hash_similarity",
+      hash_size: 64,
+    },
+  });
+  document.definitions.conditions.push({
+    name: "optional_forward_cond",
+    read_only: false,
+    external: false,
+    parameters: [{ name: "hash_size", default: null }],
+    condition: {
+      type: "detected",
+      minimum_score: 0.9,
+      detector: {
+        use: "shared_optional_det",
+        with: { hash_size: { $param: "hash_size" } },
+      },
+    },
+    condition_resolved: {
+      type: "detected",
+      minimum_score: 0.9,
+      detector: { type: "difference_hash_similarity" },
+    },
+  });
+  const rootPath = ["definitions", "conditions", "optional_forward_cond"];
+  const sent = [];
+  const roots = conditionInspectorRoots(document, "definition-condition", rootPath);
+  const actions = buildPropertyActions(
+    makeContext(document, rootPath, sent),
+    "definition-condition",
+    [],
+    roots,
+  );
+  const resolvedDetector = document.definitions.conditions.at(-1).condition_resolved.detector;
+  const routing = buildDetectorUsageActions(
+    actions,
+    ["detector"],
+    roots.rawRoot.detector,
+    resolvedDetector,
+    "shared_optional_det",
+  );
+  assert.equal(Object.prototype.hasOwnProperty.call(resolvedDetector, "hash_size"), false);
+  assert.equal(routing.nested.usageMode, true);
+  assert.equal(routing.nested.overrides.has(pathKey(["hash_size"])), false);
+  assert.equal(routing.nested.readOnly(["hash_size"]), false);
+  assert.equal(routing.nested.isExposed(["hash_size"]), true);
+  const control = exposureControl(routing.nested, ["hash_size"]);
+  assert.equal(control?.exposed, true);
+  assert.equal(control?.disabled, false);
+
+  routing.nested.set(["hash_size"], 64);
+  assert.deepEqual(sent, [{
+    type: "set_definition_setting",
+    kind: "condition",
+    name: "optional_forward_cond",
+    setting_path: ["detector", "hash_size"],
+    value: 64,
+  }]);
+});
+
 test("detector usage in an external condition definition remains read-only", () => {
   const document = makeDocument();
   addSharedDetector(document);
