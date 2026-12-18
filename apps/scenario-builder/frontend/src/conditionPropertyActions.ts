@@ -2,6 +2,7 @@ import {
   conditionDefinitionByName,
   detectorDefinitionByName,
   isDefinitionReadOnly,
+  pathFromKey,
   pathKey,
   sharedUseWith,
   valueAtPath,
@@ -62,6 +63,76 @@ export interface PropertyContext {
   rootPath: Path;
   sendCommand: (command: Record<string, unknown>) => void;
   onAddAsset?: (apply: (asset: string) => void) => void;
+}
+
+export function parentDetectorActionsRequired(actions: PropertyActions): boolean {
+  return actions.usageMode
+    || (actions.definitionMode && !actions.setDetectorUsage);
+}
+
+export interface DetectorUsageActionRouting {
+  nested: PropertyActions;
+  fieldActions: (path: Path) => { actions: PropertyActions; path: Path };
+}
+
+export function buildDetectorUsageActions(
+  actions: PropertyActions,
+  usagePath: Path,
+  rawUsage: JsonValue | undefined,
+  value: JsonValue | undefined,
+  name: string,
+): DetectorUsageActionRouting {
+  const nestedExposure = definitionExposureInfo(actions.document, "detector", name);
+  const isForwarded = (itemPath: Path) => (
+    actions.definitionMode
+    && (actions.exposure?.exposed.has(pathKey([...usagePath, ...itemPath])) ?? false)
+  );
+  const overrides = new Set<string>();
+  const withValues = sharedUseWith(rawUsage);
+  for (const [exposedPath, parameter] of nestedExposure.exposed) {
+    if (!Object.prototype.hasOwnProperty.call(withValues, parameter)) {
+      continue;
+    }
+    if (isForwarded(pathFromKey(exposedPath))) {
+      continue;
+    }
+    overrides.add(exposedPath);
+  }
+  const nested: PropertyActions = {
+    schema: actions.schema,
+    detectorDefinitions: actions.detectorDefinitions,
+    assets: actions.assets,
+    addAsset: actions.addAsset,
+    inputImage: actions.inputImage,
+    referenceImages: actions.referenceImages,
+    onPickInputImage: actions.onPickInputImage,
+    onRequestReferenceImage: actions.onRequestReferenceImage,
+    overrides,
+    exposure: nestedExposure,
+    usageMode: true,
+    definitionMode: false,
+    document: actions.document,
+    rawValue: (itemPath) => valueAtPath(value, itemPath),
+    set: (itemPath, next) => actions.setDetectorUsage?.(usagePath, itemPath, next),
+    reset: actions.resetDetectorUsage
+      ? (itemPath) => actions.resetDetectorUsage?.(usagePath, itemPath)
+      : undefined,
+    readOnly: (itemPath) => !nestedExposure.exposed.has(pathKey(itemPath)),
+    isExposed: (itemPath) => nestedExposure.exposed.has(pathKey(itemPath)),
+    canExpose: () => false,
+    structureEditable: () => false,
+    inlineDetector: actions.inlineDetector
+      ? () => actions.inlineDetector?.(usagePath)
+      : undefined,
+  };
+  return {
+    nested,
+    fieldActions: (itemPath) => (
+      isForwarded(itemPath)
+        ? { actions, path: [...usagePath, ...itemPath] }
+        : { actions: nested, path: itemPath }
+    ),
+  };
 }
 
 export function buildPropertyActions(

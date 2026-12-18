@@ -185,7 +185,11 @@ void save_editor_session(EditorSession& session, const std::filesystem::path& pa
         workspace.validate_scenario_destination(path);
         validate_asset_references(session.document, workspace);
     }
-    save_scenario_document(session.document, path);
+    auto shared_definitions_directory = session.path.parent_path();
+    if (!session.path.empty() && shared_definitions_directory.empty()) {
+        shared_definitions_directory = ".";
+    }
+    save_scenario_document(session.document, path, shared_definitions_directory);
     session.path = path;
     session.dirty = false;
 }

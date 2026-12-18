@@ -848,3 +848,101 @@ definitions:
         ) << error.what();
     }
 }
+
+TEST(ScenarioEditorSharedDefinitions, RejectsSavingOverSharedDefinitionsThroughEquivalentPath) {
+    TemporaryDirectory directory;
+    const auto shared_file = directory.path() / "shared.yaml";
+    const auto scenario_file = directory.path() / "scenario.yaml";
+    const std::string shared_text = R"(
+schema_version: 2
+definitions:
+  conditions:
+    wait:
+      condition:
+        type: elapsed
+        duration: 1s
+)";
+    const std::string scenario_text = R"(
+schema_version: 2
+shared_definitions: shared.yaml
+start_condition:
+  type: elapsed
+  duration: 1s
+splits: []
+)";
+    write_text(shared_file, shared_text);
+    write_text(scenario_file, scenario_text);
+    std::filesystem::create_directories(directory.path() / "nested");
+    auto session = open_editor_session(scenario_file);
+    apply_editor_command(session, nlohmann::json{
+        {"type", "set_value"},
+        {"path", nlohmann::json::array({"start_condition", "duration"})},
+        {"value", "5s"},
+    });
+    const auto original_path = session.path;
+    const auto equivalent_destination = directory.path() / "nested" / ".." / "shared.yaml";
+    try {
+        save_editor_session(session, equivalent_destination);
+        FAIL() << "expected shared definitions destination rejection";
+    } catch (const ScenarioEditorError& error) {
+        EXPECT_NE(
+            std::string_view{error.what()}.find(
+                "cannot save over the referenced shared definitions file"
+            ),
+            std::string_view::npos
+        ) << error.what();
+    }
+    EXPECT_EQ(read_text(shared_file), shared_text);
+    EXPECT_EQ(read_text(scenario_file), scenario_text);
+    EXPECT_EQ(session.path, original_path);
+    EXPECT_TRUE(session.dirty);
+}
+
+TEST(ScenarioEditorSharedDefinitions, ResolvesSharedDefinitionsRelativeToOpenScenario) {
+    TemporaryDirectory directory;
+    const auto shared_directory = directory.path() / "shared";
+    const auto shared_file = shared_directory / "definitions.yaml";
+    const auto scenario_file = directory.path() / "scenario.yaml";
+    const std::string shared_text = R"(
+schema_version: 2
+definitions:
+  conditions:
+    wait:
+      condition:
+        type: elapsed
+        duration: 1s
+)";
+    const std::string scenario_text = R"(
+schema_version: 2
+shared_definitions: shared/definitions.yaml
+start_condition:
+  type: elapsed
+  duration: 1s
+splits: []
+)";
+    std::filesystem::create_directories(shared_directory);
+    write_text(shared_file, shared_text);
+    write_text(scenario_file, scenario_text);
+    auto session = open_editor_session(scenario_file);
+    apply_editor_command(session, nlohmann::json{
+        {"type", "set_value"},
+        {"path", nlohmann::json::array({"start_condition", "duration"})},
+        {"value", "5s"},
+    });
+    const auto original_path = session.path;
+    try {
+        save_editor_session(session, shared_file);
+        FAIL() << "expected shared definitions destination rejection";
+    } catch (const ScenarioEditorError& error) {
+        EXPECT_NE(
+            std::string_view{error.what()}.find(
+                "cannot save over the referenced shared definitions file"
+            ),
+            std::string_view::npos
+        ) << error.what();
+    }
+    EXPECT_EQ(read_text(shared_file), shared_text);
+    EXPECT_EQ(read_text(scenario_file), scenario_text);
+    EXPECT_EQ(session.path, original_path);
+    EXPECT_TRUE(session.dirty);
+}

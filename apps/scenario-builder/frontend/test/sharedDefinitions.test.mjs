@@ -3,10 +3,12 @@ import assert from "node:assert/strict";
 
 import { conditionInspectorRoots } from "../src/conditionExposure.ts";
 import {
+  buildDetectorUsageActions,
   buildNestedConditionUsageActions,
   buildPropertyActions,
+  parentDetectorActionsRequired,
 } from "../src/conditionPropertyActions.ts";
-import { isDefinitionReadOnly } from "../src/model.ts";
+import { isDefinitionReadOnly, pathKey } from "../src/model.ts";
 
 const schema = { conditionFields: {}, detectorFields: {} };
 
@@ -232,4 +234,174 @@ test("nested usage inside a local definition keeps overrides editable", () => {
   actions.set(["minimum_score"], 0.6);
   assert.equal(sent[0]?.type, "set_usage_setting");
   assert.equal(sent[0]?.path, usagePath);
+});
+
+function addSharedDetector(document) {
+  document.definitions.detectors.push({
+    name: "shared_det",
+    read_only: true,
+    external: true,
+    parameters: [{ name: "hash_size", default: 16 }],
+    detector: {
+      type: "difference_hash_similarity",
+      hash_size: { $param: "hash_size" },
+    },
+    detector_resolved: {
+      type: "difference_hash_similarity",
+      hash_size: 16,
+    },
+  });
+}
+
+test("local condition detector usage edits and resets its own literal override", () => {
+  const document = makeDocument();
+  addSharedDetector(document);
+  document.definitions.conditions.push({
+    name: "local_detector_cond",
+    read_only: false,
+    external: false,
+    parameters: [],
+    condition: {
+      type: "detected",
+      minimum_score: 0.9,
+      detector: { use: "shared_det", with: { hash_size: 16 } },
+    },
+    condition_resolved: {
+      type: "detected",
+      minimum_score: 0.9,
+      detector: { type: "difference_hash_similarity", hash_size: 16 },
+    },
+  });
+  const rootPath = ["definitions", "conditions", "local_detector_cond"];
+  const sent = [];
+  const roots = conditionInspectorRoots(document, "definition-condition", rootPath);
+  const actions = buildPropertyActions(
+    makeContext(document, rootPath, sent),
+    "definition-condition",
+    [],
+    roots,
+  );
+  assert.equal(parentDetectorActionsRequired(actions), false);
+
+  const routing = buildDetectorUsageActions(
+    actions,
+    ["detector"],
+    roots.rawRoot.detector,
+    document.definitions.conditions.at(-1).condition_resolved.detector,
+    "shared_det",
+  );
+  assert.equal(routing.nested.overrides.has(pathKey(["hash_size"])), true);
+  const target = routing.fieldActions(["hash_size"]);
+  assert.equal(target.actions, routing.nested);
+  assert.deepEqual(target.path, ["hash_size"]);
+  assert.equal(target.actions.readOnly(target.path), false);
+
+  target.actions.set(target.path, 32);
+  assert.deepEqual(sent, [{
+    type: "set_detector_usage_setting",
+    path: [...rootPath, "detector"],
+    setting_path: ["hash_size"],
+    value: 32,
+  }]);
+  target.actions.reset?.(target.path);
+  assert.deepEqual(sent.at(-1), {
+    type: "reset_detector_usage_setting",
+    path: [...rootPath, "detector"],
+    setting_path: ["hash_size"],
+  });
+});
+
+test("detector usage in a local condition keeps forwarded parameters on condition settings", () => {
+  const document = makeDocument();
+  addSharedDetector(document);
+  document.definitions.conditions.push({
+    name: "forward_detector_cond",
+    read_only: false,
+    external: false,
+    parameters: [{ name: "parent_hash_size", default: 16 }],
+    condition: {
+      type: "detected",
+      minimum_score: 0.9,
+      detector: {
+        use: "shared_det",
+        with: { hash_size: { $param: "parent_hash_size" } },
+      },
+    },
+    condition_resolved: {
+      type: "detected",
+      minimum_score: 0.9,
+      detector: { type: "difference_hash_similarity", hash_size: 16 },
+    },
+  });
+  const rootPath = ["definitions", "conditions", "forward_detector_cond"];
+  const sent = [];
+  const roots = conditionInspectorRoots(document, "definition-condition", rootPath);
+  const actions = buildPropertyActions(
+    makeContext(document, rootPath, sent),
+    "definition-condition",
+    [],
+    roots,
+  );
+  assert.equal(parentDetectorActionsRequired(actions), false);
+
+  const routing = buildDetectorUsageActions(
+    actions,
+    ["detector"],
+    roots.rawRoot.detector,
+    document.definitions.conditions.at(-1).condition_resolved.detector,
+    "shared_det",
+  );
+  assert.equal(routing.nested.overrides.has(pathKey(["hash_size"])), false);
+  const target = routing.fieldActions(["hash_size"]);
+  assert.equal(target.actions, actions);
+  assert.deepEqual(target.path, ["detector", "hash_size"]);
+  assert.equal(target.actions.readOnly(target.path), false);
+  assert.equal(target.actions.isExposed(target.path), true);
+  assert.equal(target.actions.reset, undefined);
+
+  target.actions.set(target.path, 32);
+  assert.deepEqual(sent, [{
+    type: "set_definition_setting",
+    kind: "condition",
+    name: "forward_detector_cond",
+    setting_path: ["detector", "hash_size"],
+    value: 32,
+  }]);
+});
+
+test("detector usage in an external condition definition remains read-only", () => {
+  const document = makeDocument();
+  addSharedDetector(document);
+  document.definitions.conditions.push({
+    name: "external_detector_cond",
+    read_only: true,
+    external: true,
+    parameters: [],
+    condition: {
+      type: "detected",
+      minimum_score: 0.9,
+      detector: { use: "shared_det", with: { hash_size: 16 } },
+    },
+    condition_resolved: {
+      type: "detected",
+      minimum_score: 0.9,
+      detector: { type: "difference_hash_similarity", hash_size: 16 },
+    },
+  });
+  const rootPath = ["definitions", "conditions", "external_detector_cond"];
+  const sent = [];
+  const roots = conditionInspectorRoots(document, "definition-condition", rootPath);
+  const actions = buildPropertyActions(
+    makeContext(document, rootPath, sent),
+    "definition-condition",
+    [],
+    roots,
+  );
+
+  assert.equal(parentDetectorActionsRequired(actions), true);
+  assert.equal(actions.setDetectorUsage, undefined);
+  assert.equal(actions.resetDetectorUsage, undefined);
+  assert.equal(actions.readOnly(["detector", "hash_size"]), true);
+  actions.set(["detector", "hash_size"], 32);
+  assert.deepEqual(sent, []);
 });

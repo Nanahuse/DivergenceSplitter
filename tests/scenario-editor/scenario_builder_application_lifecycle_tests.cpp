@@ -360,6 +360,56 @@ TEST(ScenarioEditorBridge, SaveAsForcesTheSaveDialog) {
     EXPECT_TRUE(std::filesystem::is_regular_file(second));
 }
 
+TEST(ScenarioEditorBridge, SaveAsCannotOverwriteReferencedSharedDefinitionsFile) {
+    TemporaryDirectory directory;
+    const auto shared_file = directory.path() / "shared.yaml";
+    const auto scenario_file = directory.path() / "scenario.yaml";
+    const std::string shared_text = R"(
+schema_version: 2
+definitions:
+  conditions:
+    wait:
+      condition:
+        type: elapsed
+        duration: 1s
+)";
+    const std::string scenario_text = R"(
+schema_version: 2
+shared_definitions: shared.yaml
+start_condition:
+  type: elapsed
+  duration: 1s
+splits: []
+)";
+    divergencesplitter::test::write_text(shared_file, shared_text);
+    divergencesplitter::test::write_text(scenario_file, scenario_text);
+
+    Harness harness;
+    harness.platform.open_path = scenario_file;
+    const auto opened = harness.send(json{{"type", "open"}});
+    ASSERT_EQ(opened.messages.size(), 1U);
+    ASSERT_EQ(opened.messages[0]["type"], "state");
+    mark_dirty(harness);
+    const auto original_path = harness.application.session().path;
+
+    harness.platform.save_path = shared_file;
+    const auto result = harness.send(json{{"type", "saveAs"}});
+    ASSERT_EQ(result.messages.size(), 1U);
+    ASSERT_EQ(result.messages[0]["type"], "error");
+    const std::string message = result.messages[0]["message"].get<std::string>();
+    EXPECT_NE(
+        message.find("cannot save over the referenced shared definitions file"),
+        std::string::npos
+    ) << message;
+    EXPECT_EQ(divergencesplitter::test::read_text(shared_file), shared_text);
+    EXPECT_EQ(divergencesplitter::test::read_text(scenario_file), scenario_text);
+    EXPECT_EQ(harness.application.session().path, original_path);
+    EXPECT_TRUE(harness.application.session().dirty);
+    const auto reopened =
+        divergencesplitter::scenario_editor::load_scenario_document(scenario_file);
+    EXPECT_TRUE(reopened.start_condition.has_value());
+}
+
 TEST(ScenarioEditorBridge, SaveAsPublishesDocumentStateWhenListingFails) {
 #ifdef _WIN32
     TemporaryDirectory workspace_directory;
