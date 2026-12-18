@@ -10,6 +10,53 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import ci_routing
 
 
+REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _indent(line):
+    return len(line) - len(line.lstrip(" "))
+
+
+def _child_block(text, *path):
+    lines = text.splitlines()
+    parent_indent = -1
+    for key in path:
+        found = None
+        for index, line in enumerate(lines):
+            if line.strip() == f"{key}:" and _indent(line) > parent_indent:
+                found = (index, _indent(line))
+                break
+        if found is None:
+            return None
+
+        index, key_indent = found
+        block = []
+        for line in lines[index + 1 :]:
+            if line.strip() and _indent(line) <= key_indent:
+                break
+            block.append(line)
+        lines = block
+        parent_indent = key_indent
+    return "\n".join(lines)
+
+
+def _scalar(block, key):
+    for line in block.splitlines():
+        if line.strip().startswith(f"{key}:"):
+            return line.split(":", 1)[1].strip()
+    return None
+
+
+def _event_types(text, event):
+    block = _child_block(text, "on", event)
+    if block is None:
+        return None
+    types = _scalar(block, "types")
+    if types is None:
+        return []
+    return [value.strip() for value in types.strip("[]").split(",") if value.strip()]
+
+
 class ClassificationTests(unittest.TestCase):
     def assert_routes(self, paths, *, full_ci, scenario_only, standalone_ci, event_name="pull_request"):
         classification = ci_routing.classify_changes(paths, event_name)
@@ -364,6 +411,67 @@ class WindowsCheckTests(unittest.TestCase):
                 windows_result="skipped",
             )
         )
+
+
+class WorkflowEventTests(unittest.TestCase):
+    def setUp(self):
+        self.ci = (REPOSITORY_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        self.refresh = (REPOSITORY_ROOT / ".github/workflows/refresh-pr-base.yml").read_text(encoding="utf-8")
+        self.classifier = (
+            REPOSITORY_ROOT / ".github/actions/classify-scenario-only/action.yml"
+        ).read_text(encoding="utf-8")
+
+    def test_title_and_body_edits_are_inert_to_ci_concurrency_and_required_check(self):
+        self.assertEqual(
+            _event_types(self.ci, "pull_request"),
+            ["opened", "synchronize", "reopened"],
+        )
+        self.assertEqual(_event_types(self.refresh, "pull_request_target"), ["edited"])
+
+        refresh_job = _child_block(self.refresh, "jobs", "refresh")
+        self.assertIsNotNone(refresh_job)
+        self.assertEqual(_scalar(refresh_job, "if"), "github.event.changes.base != null")
+        self.assertNotEqual(_scalar(refresh_job, "name"), "Windows x64")
+
+        windows_check_job = _child_block(self.ci, "jobs", "windows-check")
+        self.assertIsNotNone(windows_check_job)
+        self.assertEqual(_scalar(windows_check_job, "name"), "Windows x64")
+        self.assertEqual(_scalar(windows_check_job, "if"), "always()")
+
+        refresh_concurrency = _child_block(self.refresh, "concurrency")
+        self.assertIn(
+            "github.event.changes.base != null && 'base' || github.run_id",
+            _scalar(refresh_concurrency, "group"),
+        )
+        self.assertEqual(
+            _scalar(refresh_concurrency, "cancel-in-progress"),
+            "${{ github.event.changes.base != null }}",
+        )
+
+    def test_base_edit_dispatches_fresh_ci_with_pull_request_context(self):
+        refresh_job = _child_block(self.refresh, "jobs", "refresh")
+        self.assertEqual(_scalar(refresh_job, "if"), "github.event.changes.base != null")
+        self.assertIn("gh workflow run ci.yml", self.refresh)
+        self.assertIn('--ref "$HEAD_REF"', self.refresh)
+        self.assertIn('-f pull_request_number="$PR_NUMBER"', self.refresh)
+        self.assertIn('-f base_sha="$BASE_SHA"', self.refresh)
+        self.assertIn('-f head_sha="$HEAD_SHA"', self.refresh)
+
+        dispatch_inputs = _child_block(self.ci, "on", "workflow_dispatch", "inputs")
+        for name in ("pull_request_number", "base_sha", "head_sha"):
+            self.assertIsNotNone(_child_block(dispatch_inputs, name))
+        self.assertIn("base_sha: ${{ github.event.inputs.base_sha }}", self.ci)
+        self.assertIn("head_sha: ${{ github.event.inputs.head_sha }}", self.ci)
+
+        ci_concurrency = _child_block(self.ci, "concurrency")
+        self.assertIn("github.event.inputs.pull_request_number", _scalar(ci_concurrency, "group"))
+        self.assertIn("github.event.inputs.pull_request_number != ''", _scalar(ci_concurrency, "cancel-in-progress"))
+
+        self.assertIn("inputs.base_sha", self.classifier)
+        self.assertIn("inputs.head_sha", self.classifier)
+        self.assertIn("github.event.pull_request.base.sha || inputs.base_sha", self.classifier)
+        self.assertIn("github.event.pull_request.head.sha || inputs.head_sha", self.classifier)
+        self.assertIn("&& 'pull_request' || github.event_name", self.classifier)
 
 
 if __name__ == "__main__":

@@ -1,6 +1,16 @@
 name: Classify Scenario Builder-only changes
 description: Decide which Windows CI routes a pull request requires.
 
+inputs:
+  base_sha:
+    description: Pull request base commit for a workflow_dispatch refresh.
+    required: false
+    default: ""
+  head_sha:
+    description: Pull request head commit for a workflow_dispatch refresh.
+    required: false
+    default: ""
+
 outputs:
   full_ci:
     description: Whether the full CI Windows build is required.
@@ -19,9 +29,9 @@ runs:
       id: classify
       shell: bash
       env:
-        EVENT_NAME: ${{ github.event_name }}
-        BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        EVENT_NAME: ${{ (github.event_name == 'workflow_dispatch' && inputs.base_sha != '' && inputs.head_sha != '') && 'pull_request' || github.event_name }}
+        BASE_SHA: ${{ github.event.pull_request.base.sha || inputs.base_sha }}
+        HEAD_SHA: ${{ github.event.pull_request.head.sha || inputs.head_sha }}
       run: |
         python3 "$GITHUB_WORKSPACE/tools/ci_routing.py" classify \
           --event-name "$EVENT_NAME" \

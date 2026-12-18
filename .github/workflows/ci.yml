@@ -1,25 +1,38 @@
 name: CI
 
 on:
-  # Run on every pull request so the required "Windows x64" check can report
-  # success. Base-branch edits also rerun CI. Scenario Builder-only PRs run the
-  # reusable Scenario Builder workflow below. Installer-input and shared
-  # build-definition changes run both routes so the combined and standalone ZIP
-  # behaviors remain covered.
+  # Run on pull request code changes and reopenings so the required "Windows
+  # x64" check can report success. Metadata edits intentionally do not trigger
+  # this workflow; refresh-pr-base.yml handles base-branch changes. Scenario
+  # Builder-only PRs run the reusable Scenario Builder workflow below.
+  # Installer-input and shared build-definition changes run both routes so the
+  # combined and standalone ZIP behaviors remain covered.
   pull_request:
-    types: [opened, synchronize, reopened, edited]
+    types: [opened, synchronize, reopened]
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      pull_request_number:
+        description: Pull request number for a base-change refresh.
+        required: false
+        type: string
+      base_sha:
+        description: Pull request base commit for a base-change refresh.
+        required: false
+        type: string
+      head_sha:
+        description: Pull request head commit for a base-change refresh.
+        required: false
+        type: string
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.event.inputs.pull_request_number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event.inputs.pull_request_number != null && github.event.inputs.pull_request_number != '') }}
 
 jobs:
   changes:
     name: Classify changes
-    if: github.event.action != 'edited' || github.event.changes.base != null
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -35,6 +48,9 @@ jobs:
       - name: Classify changed paths
         id: classify
         uses: ./.github/actions/classify-scenario-only
+        with:
+          base_sha: ${{ github.event.inputs.base_sha }}
+          head_sha: ${{ github.event.inputs.head_sha }}
 
   windows:
     name: Windows x64 build
@@ -178,7 +194,7 @@ jobs:
   windows-check:
     name: Windows x64
     needs: [changes, windows, scenario_builder]
-    if: always() && (github.event.action != 'edited' || github.event.changes.base != null)
+    if: always()
     runs-on: ubuntu-latest
     permissions:
       contents: read
