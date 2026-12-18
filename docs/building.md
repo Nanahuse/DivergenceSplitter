@@ -30,6 +30,10 @@ cmake --install build/builder --prefix build/scenario-builder-dist --component S
 Compress-Archive -Path "build/scenario-builder-dist/*" -DestinationPath "build/ScenarioBuilder-windows-x64.zip"
 ```
 
+## リリース
+
+リリースPRは `develop` ではなく `main` をベースブランチにします。`main` との差分に対して、同梱版と Scenario Builder 単体版の両方の Windows CI ルートが実行され、`main` へのプッシュ時のみリリースが公開されます。
+
 ## ソースの配置
 
 - [`apps/divergencesplitter/`](../apps/divergencesplitter) に Windows UI とアイコン、[`apps/scenario-builder/`](../apps/scenario-builder) に WebView2 ホストと React フロントエンドがあります。
