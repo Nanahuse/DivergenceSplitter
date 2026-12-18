@@ -677,6 +677,73 @@ test("forwarded optional detector field absent from resolved value edits the loc
   assert.equal(sent.length, 1);
 });
 
+test("literal null override absent from resolved detector keeps its reset action", () => {
+  const document = makeDocument();
+  document.definitions.detectors.push({
+    name: "shared_optional_det",
+    read_only: true,
+    external: true,
+    parameters: [{ name: "hash_size", default: 64 }],
+    detector: {
+      type: "difference_hash_similarity",
+      hash_size: { $param: "hash_size" },
+    },
+    detector_resolved: {
+      type: "difference_hash_similarity",
+      hash_size: 64,
+    },
+  });
+  document.definitions.conditions.push({
+    name: "optional_null_override_cond",
+    read_only: false,
+    external: false,
+    parameters: [],
+    condition: {
+      type: "detected",
+      minimum_score: 0.9,
+      detector: {
+        use: "shared_optional_det",
+        with: { hash_size: null },
+      },
+    },
+    condition_resolved: {
+      type: "detected",
+      minimum_score: 0.9,
+      detector: { type: "difference_hash_similarity" },
+    },
+  });
+  const rootPath = ["definitions", "conditions", "optional_null_override_cond"];
+  const sent = [];
+  const roots = conditionInspectorRoots(document, "definition-condition", rootPath);
+  const actions = buildPropertyActions(
+    makeContext(document, rootPath, sent),
+    "definition-condition",
+    [],
+    roots,
+  );
+  const resolvedDetector = document.definitions.conditions.at(-1).condition_resolved.detector;
+  const routing = buildDetectorUsageActions(
+    actions,
+    ["detector"],
+    roots.rawRoot.detector,
+    resolvedDetector,
+    "shared_optional_det",
+  );
+  assert.equal(Object.prototype.hasOwnProperty.call(resolvedDetector, "hash_size"), false);
+  assert.equal(routing.nested.usageMode, true);
+  assert.equal(routing.nested.overrides.has(pathKey(["hash_size"])), true);
+  assert.equal(routing.nested.readOnly(["hash_size"]), false);
+  assert.equal(routing.nested.isExposed(["hash_size"]), false);
+  assert.equal(routing.nested.reset !== undefined, true);
+
+  routing.nested.reset?.(["hash_size"]);
+  assert.deepEqual(sent, [{
+    type: "reset_detector_usage_setting",
+    path: [...rootPath, "detector"],
+    setting_path: ["hash_size"],
+  }]);
+});
+
 test("detector usage in an external condition definition remains read-only", () => {
   const document = makeDocument();
   addSharedDetector(document);

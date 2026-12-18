@@ -42,15 +42,24 @@ export function MissingOptionalFields({
     return (
       <div className="nested-group">
         <div className="nested-title">公開パラメーター</div>
-        {exposedMissing.map((field) => (
-          <SettingRow
-            key={field.name}
-            label={field.name}
-            value={undefined}
-            expose={exposureControl(actions, [...path, field.name])}
-            onCommit={(next) => actions.set([...path, field.name], next)}
-          />
-        ))}
+        {exposedMissing.map((field) => {
+          const fieldPath = [...path, field.name];
+          const overridden = actions.overrides.has(pathKey(fieldPath));
+          const reset = actions.reset && overridden && !actions.readOnly(fieldPath)
+            ? () => actions.reset?.(fieldPath)
+            : undefined;
+          return (
+            <SettingRow
+              key={field.name}
+              label={field.name}
+              value={undefined}
+              overridden={overridden}
+              expose={exposureControl(actions, fieldPath)}
+              onCommit={(next) => actions.set(fieldPath, next)}
+              onReset={reset}
+            />
+          );
+        })}
       </div>
     );
   }
