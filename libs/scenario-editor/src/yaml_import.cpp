@@ -108,11 +108,11 @@ void validate_and_resolve_yaml(ryml::Tree& tree, ConstNodeRef root) {
                 yaml_error("cyclic alias: " + copy_scalar(node.val_ref()));
             }
             if (expansion_status != scenario::YamlExpansionStatus::within_limits) {
-                const auto status = expansion_status == scenario::YamlExpansionStatus::depth_exceeded
+                const auto limit_status = expansion_status == scenario::YamlExpansionStatus::depth_exceeded
                     ? scenario::TraversalBudget::Status::depth_exceeded
                     : scenario::TraversalBudget::Status::node_budget_exceeded;
                 throw ScenarioEditorError(scenario::limit_message(
-                    status,
+                    limit_status,
                     "scenario YAML after alias expansion"
                 ));
             }
