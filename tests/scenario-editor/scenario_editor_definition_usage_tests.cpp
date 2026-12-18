@@ -380,5 +380,3 @@ TEST(ScenarioEditorV2, NestedSharedConditionUsageStoresAssetReference) {
         "Asset/DPC.png"
     );
 }
-
-

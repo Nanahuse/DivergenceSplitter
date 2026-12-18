@@ -486,5 +486,3 @@ TEST(ScenarioEditorV2, UnexposeIsRejectedWhileParentForwardsParameter) {
     EXPECT_TRUE(detector->parameters.empty());
     EXPECT_EQ(scalar_setting(*detector->detector.find("roi"), "x"), "0");
 }
-
-

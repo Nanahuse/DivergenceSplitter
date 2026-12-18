@@ -404,4 +404,3 @@ splits: []
     ASSERT_NE(detector, nullptr);
     EXPECT_EQ(detector->find("reference")->scalar, "Asset/DPC.png");
 }
-
