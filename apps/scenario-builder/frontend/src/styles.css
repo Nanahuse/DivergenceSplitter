@@ -1226,7 +1226,14 @@ button.icon.rename-button:hover:not(:disabled) {
   max-height: 160px;
   border: 1px solid var(--border);
   border-radius: 4px;
-  background: #0d1219;
+  background-color: #e5e8ec;
+  background-image: conic-gradient(
+    #b8c0ca 25%,
+    transparent 0 50%,
+    #b8c0ca 0 75%,
+    transparent 0
+  );
+  background-size: 16px 16px;
   image-rendering: pixelated;
   object-fit: contain;
 }
