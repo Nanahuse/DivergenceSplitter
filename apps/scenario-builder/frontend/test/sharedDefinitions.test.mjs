@@ -593,6 +593,8 @@ test("forwarded ROI coordinates edit the local condition parameter", () => {
     setting_path: ["detector", "roi", "x"],
     value: 15,
   });
+  routing.nested.reset?.(["roi", "x"]);
+  assert.equal(sent.length, 1);
   roi.actions.set(["roi", "width"], 35);
   assert.deepEqual(sent.at(-1), {
     type: "set_detector_usage_setting",
@@ -671,6 +673,8 @@ test("forwarded optional detector field absent from resolved value edits the loc
     setting_path: ["detector", "hash_size"],
     value: 64,
   }]);
+  routing.nested.reset?.(["hash_size"]);
+  assert.equal(sent.length, 1);
 });
 
 test("detector usage in an external condition definition remains read-only", () => {
