@@ -416,62 +416,218 @@ class WindowsCheckTests(unittest.TestCase):
 class WorkflowEventTests(unittest.TestCase):
     def setUp(self):
         self.ci = (REPOSITORY_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
-        self.refresh = (REPOSITORY_ROOT / ".github/workflows/refresh-pr-base.yml").read_text(encoding="utf-8")
+        self.scenario_builder = (
+            REPOSITORY_ROOT / ".github/workflows/scenario-builder.yml"
+        ).read_text(encoding="utf-8")
         self.classifier = (
             REPOSITORY_ROOT / ".github/actions/classify-scenario-only/action.yml"
         ).read_text(encoding="utf-8")
 
-    def test_title_and_body_edits_are_inert_to_ci_concurrency_and_required_check(self):
+    def test_base_edits_run_as_pull_request_checks_without_a_dispatch_refresh(self):
         self.assertEqual(
             _event_types(self.ci, "pull_request"),
-            ["opened", "synchronize", "reopened"],
+            ["opened", "synchronize", "reopened", "edited"],
         )
-        self.assertEqual(_event_types(self.refresh, "pull_request_target"), ["edited"])
+        self.assertFalse((REPOSITORY_ROOT / ".github/workflows/refresh-pr-base.yml").exists())
+        self.assertIsNone(_scalar(_child_block(self.ci, "on", "workflow_dispatch"), "inputs"))
+        self.assertNotIn("gh workflow run", self.ci)
 
-        refresh_job = _child_block(self.refresh, "jobs", "refresh")
-        self.assertIsNotNone(refresh_job)
-        self.assertEqual(_scalar(refresh_job, "if"), "github.event.changes.base != null")
-        self.assertNotEqual(_scalar(refresh_job, "name"), "Windows x64")
+        changes_job = _child_block(self.ci, "jobs", "changes")
+        self.assertEqual(
+            _scalar(changes_job, "if"),
+            "github.event.action != 'edited' || github.event.changes.base != null",
+        )
 
         windows_check_job = _child_block(self.ci, "jobs", "windows-check")
         self.assertIsNotNone(windows_check_job)
-        self.assertEqual(_scalar(windows_check_job, "name"), "Windows x64")
-        self.assertEqual(_scalar(windows_check_job, "if"), "always()")
-
-        refresh_concurrency = _child_block(self.refresh, "concurrency")
-        self.assertIn(
-            "github.event.changes.base != null && 'base' || github.run_id",
-            _scalar(refresh_concurrency, "group"),
-        )
+        self.assertIn("github.event.changes.base == null", _scalar(windows_check_job, "name"))
+        self.assertIn("'Metadata-only PR edit'", _scalar(windows_check_job, "name"))
+        self.assertIn("'Windows x64'", _scalar(windows_check_job, "name"))
         self.assertEqual(
-            _scalar(refresh_concurrency, "cancel-in-progress"),
-            "${{ github.event.changes.base != null }}",
+            _scalar(windows_check_job, "if"),
+            "always() && (github.event.action != 'edited' || github.event.changes.base != null)",
         )
 
-    def test_base_edit_dispatches_fresh_ci_with_pull_request_context(self):
-        refresh_job = _child_block(self.refresh, "jobs", "refresh")
-        self.assertEqual(_scalar(refresh_job, "if"), "github.event.changes.base != null")
-        self.assertIn("gh workflow run ci.yml", self.refresh)
-        self.assertIn('--ref "$HEAD_REF"', self.refresh)
-        self.assertIn('-f pull_request_number="$PR_NUMBER"', self.refresh)
-        self.assertIn('-f base_sha="$BASE_SHA"', self.refresh)
-        self.assertIn('-f head_sha="$HEAD_SHA"', self.refresh)
+    def test_title_and_body_edits_are_isolated_from_pr_concurrency(self):
+        concurrency = _child_block(self.ci, "concurrency")
+        group = _scalar(concurrency, "group")
+        self.assertIn(
+            "(github.event_name == 'pull_request' && (github.event.action != 'edited' || github.event.changes.base != null))",
+            group,
+        )
+        self.assertIn("github.event.pull_request.number || github.run_id", group)
+        self.assertEqual(
+            _scalar(concurrency, "cancel-in-progress"),
+            "${{ github.event_name == 'pull_request' && (github.event.action != 'edited' || github.event.changes.base != null) }}",
+        )
 
-        dispatch_inputs = _child_block(self.ci, "on", "workflow_dispatch", "inputs")
-        for name in ("pull_request_number", "base_sha", "head_sha"):
-            self.assertIsNotNone(_child_block(dispatch_inputs, name))
-        self.assertIn("base_sha: ${{ github.event.inputs.base_sha }}", self.ci)
-        self.assertIn("head_sha: ${{ github.event.inputs.head_sha }}", self.ci)
+    def test_windows_jobs_pin_and_verify_the_pr_merge_revision(self):
+        jobs = (
+            ("ci changes", _child_block(self.ci, "jobs", "changes")),
+            ("ci windows", _child_block(self.ci, "jobs", "windows")),
+            ("scenario builder", _child_block(self.scenario_builder, "jobs", "scenario-builder")),
+        )
+        for name, job in jobs:
+            with self.subTest(job=name):
+                self.assertIsNotNone(job)
+                self.assertIn("ref: ${{ github.sha }}", job)
+                self.assertIn("fetch-depth: 0", job)
+                self.assertIn("if: github.event_name == 'pull_request'", job)
+                self.assertIn(
+                    "python tools/ci_routing.py verify-checkout",
+                    job,
+                )
 
-        ci_concurrency = _child_block(self.ci, "concurrency")
-        self.assertIn("github.event.inputs.pull_request_number", _scalar(ci_concurrency, "group"))
-        self.assertIn("github.event.inputs.pull_request_number != ''", _scalar(ci_concurrency, "cancel-in-progress"))
+        self.assertNotIn("inputs.base_sha", self.classifier)
+        self.assertNotIn("inputs.head_sha", self.classifier)
+        self.assertIn("BASE_SHA: ${{ github.event.pull_request.base.sha }}", self.classifier)
+        self.assertIn("HEAD_SHA: ${{ github.event.pull_request.head.sha }}", self.classifier)
 
-        self.assertIn("inputs.base_sha", self.classifier)
-        self.assertIn("inputs.head_sha", self.classifier)
-        self.assertIn("github.event.pull_request.base.sha || inputs.base_sha", self.classifier)
-        self.assertIn("github.event.pull_request.head.sha || inputs.head_sha", self.classifier)
-        self.assertIn("&& 'pull_request' || github.event_name", self.classifier)
+
+class MergeRevisionTests(unittest.TestCase):
+    def _git(self, repository, *arguments):
+        result = subprocess.run(
+            ["git", *arguments],
+            cwd=repository,
+            check=True,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+        return result.stdout.strip()
+
+    def _write(self, repository, path, content):
+        target = Path(repository) / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+
+    def _run_cli(self, repository, *arguments):
+        script = Path(__file__).resolve().parents[1] / "ci_routing.py"
+        return subprocess.run(
+            [sys.executable, str(script), *arguments],
+            cwd=repository,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+
+    def test_diverged_destination_base_builds_and_verifies_the_same_merge_revision(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            repository = Path(temporary)
+            self._git(repository, "init", "-q")
+            self._git(repository, "config", "user.email", "ci@example.invalid")
+            self._git(repository, "config", "user.name", "CI")
+            self._git(repository, "config", "commit.gpgsign", "false")
+            self._git(repository, "config", "core.autocrlf", "false")
+
+            self._write(repository, "README.md", "root\n")
+            self._git(repository, "add", "--all")
+            self._git(repository, "commit", "-q", "-m", "root")
+            root = self._git(repository, "rev-parse", "HEAD")
+
+            self._git(repository, "checkout", "-q", "-B", "destination", root)
+            self._write(repository, "docs/base-only.md", "destination base\n")
+            self._git(repository, "add", "--all")
+            self._git(repository, "commit", "-q", "-m", "destination base")
+            base_sha = self._git(repository, "rev-parse", "HEAD")
+
+            self._git(repository, "checkout", "-q", "-B", "feature", root)
+            self._write(
+                repository,
+                "apps/scenario-builder/frontend/src/app.tsx",
+                "pr head\n",
+            )
+            self._git(repository, "add", "--all")
+            self._git(repository, "commit", "-q", "-m", "pr head")
+            head_sha = self._git(repository, "rev-parse", "HEAD")
+
+            self.assertEqual(
+                self._git(repository, "merge-base", base_sha, head_sha),
+                root,
+            )
+
+            self._git(repository, "checkout", "-q", "-B", "destination", base_sha)
+            self._git(repository, "merge", "-q", "--no-ff", "feature", "-m", "merge pull request")
+            merge_sha = self._git(repository, "rev-parse", "HEAD")
+            self.assertTrue((repository / "docs/base-only.md").exists())
+            self.assertTrue(
+                (repository / "apps/scenario-builder/frontend/src/app.tsx").exists()
+            )
+
+            verified = self._run_cli(
+                repository,
+                "verify-checkout",
+                "--base-sha",
+                base_sha,
+                "--head-sha",
+                head_sha,
+                "--merge-sha",
+                merge_sha,
+            )
+            self.assertEqual(verified.returncode, 0, verified.stderr)
+            self.assertIn(f"merge revision {merge_sha}", verified.stdout)
+
+            classified = self._run_cli(
+                repository,
+                "classify",
+                "--event-name",
+                "pull_request",
+                "--base-sha",
+                base_sha,
+                "--head-sha",
+                head_sha,
+            )
+            self.assertEqual(classified.returncode, 0, classified.stderr)
+            outputs = dict(
+                line.split("=", 1)
+                for line in classified.stdout.splitlines()
+                if "=" in line
+            )
+            self.assertEqual(
+                outputs,
+                {
+                    "full_ci": "false",
+                    "scenario_only": "true",
+                    "standalone_ci": "false",
+                },
+            )
+
+            # A workflow that checks out only the head branch builds the wrong
+            # revision even though the classifier used the pull request SHAs.
+            self._git(repository, "checkout", "-q", "--detach", head_sha)
+            head_only = self._run_cli(
+                repository,
+                "verify-checkout",
+                "--base-sha",
+                base_sha,
+                "--head-sha",
+                head_sha,
+                "--merge-sha",
+                merge_sha,
+            )
+            self.assertNotEqual(head_only.returncode, 0)
+            self.assertIn("does not match pull request merge revision", head_only.stderr)
+
+            # If the destination moves again, the pinned merge revision is
+            # rejected instead of being reported as verified against the new base.
+            self._git(repository, "checkout", "-q", "-B", "destination", merge_sha)
+            self._write(repository, "docs/base-followup.md", "new destination base\n")
+            self._git(repository, "add", "--all")
+            self._git(repository, "commit", "-q", "-m", "destination advanced")
+            advanced_base_sha = self._git(repository, "rev-parse", "HEAD")
+            self._git(repository, "checkout", "-q", "--detach", merge_sha)
+            stale_base = self._run_cli(
+                repository,
+                "verify-checkout",
+                "--base-sha",
+                advanced_base_sha,
+                "--head-sha",
+                head_sha,
+                "--merge-sha",
+                merge_sha,
+            )
+            self.assertNotEqual(stale_base.returncode, 0)
+            self.assertIn("does not contain the pull request base commit", stale_base.stderr)
 
 
 if __name__ == "__main__":

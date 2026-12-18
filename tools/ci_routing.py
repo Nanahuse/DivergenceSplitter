@@ -194,6 +194,45 @@ def changed_paths(base_sha: str, head_sha: str) -> list[str]:
     return [line for line in result.stdout.splitlines() if line]
 
 
+def verify_merge_checkout(base_sha: str, head_sha: str, merge_sha: str) -> None:
+    if not base_sha or not head_sha or not merge_sha:
+        raise RuntimeError("Verifying a pull request merge requires base, head, and merge SHAs")
+
+    result = subprocess.run(
+        ["git", "rev-parse", "--verify", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    actual = result.stdout.strip()
+    if actual != merge_sha:
+        raise RuntimeError(
+            f"Checked-out revision {actual} does not match pull request merge revision {merge_sha}."
+        )
+
+    for label, sha in (("base", base_sha), ("head", head_sha)):
+        result = subprocess.run(
+            ["git", "merge-base", "--is-ancestor", sha, actual],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+        if result.returncode == 1:
+            raise RuntimeError(
+                f"Checked-out merge revision {actual} does not contain the pull request {label} commit {sha}."
+            )
+        if result.returncode != 0:
+            raise RuntimeError(
+                result.stderr.strip()
+                or f"Cannot verify pull request {label} commit {sha} against {actual}."
+            )
+
+    print(
+        f"Verified pull request merge revision {actual} contains base {base_sha} and head {head_sha}."
+    )
+
+
 def windows_check_error(
     *,
     changes_result: str,
@@ -272,6 +311,11 @@ def _check_windows_command(args: argparse.Namespace) -> int:
     return 0
 
 
+def _verify_checkout_command(args: argparse.Namespace) -> int:
+    verify_merge_checkout(args.base_sha, args.head_sha, args.merge_sha)
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -291,6 +335,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     check_parser.add_argument("--windows-result", default="")
     check_parser.add_argument("--scenario-result", default="")
     check_parser.set_defaults(handle=_check_windows_command)
+
+    verify_parser = subparsers.add_parser("verify-checkout", help="verify the checked-out PR merge revision")
+    verify_parser.add_argument("--base-sha", required=True)
+    verify_parser.add_argument("--head-sha", required=True)
+    verify_parser.add_argument("--merge-sha", required=True)
+    verify_parser.set_defaults(handle=_verify_checkout_command)
 
     args = parser.parse_args(argv)
     try:

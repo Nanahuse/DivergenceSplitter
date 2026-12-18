@@ -16,6 +16,22 @@ jobs:
 
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+
+      - name: Verify pull request merge revision
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          MERGE_SHA: ${{ github.sha }}
+        shell: bash
+        run: >-
+          python tools/ci_routing.py verify-checkout
+          --base-sha "$BASE_SHA"
+          --head-sha "$HEAD_SHA"
+          --merge-sha "$MERGE_SHA"
 
       - name: Set up Windows build
         uses: ./.github/actions/setup-windows-build
