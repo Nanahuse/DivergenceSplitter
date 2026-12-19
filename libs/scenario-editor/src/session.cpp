@@ -1,6 +1,5 @@
 #include "divergencesplitter/scenario/editor/document.hpp"
 
-#include <algorithm>
 #include <cstddef>
 #include <optional>
 #include <system_error>
@@ -41,9 +40,17 @@ void retain_compatible_history(
     std::vector<ScenarioDocument>& history,
     const ScenarioDocument& refreshed
 ) {
-    std::erase_if(history, [&](ScenarioDocument& document) {
-        return !adopts_refreshed_shared_definitions(document, refreshed);
-    });
+    std::size_t kept = 0;
+    for (std::size_t index = 0; index < history.size(); ++index) {
+        if (!adopts_refreshed_shared_definitions(history[index], refreshed)) {
+            continue;
+        }
+        if (kept != index) {
+            history[kept] = std::move(history[index]);
+        }
+        ++kept;
+    }
+    history.resize(kept);
 }
 
 void validate_asset_references(

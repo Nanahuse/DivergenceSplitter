@@ -1,11 +1,13 @@
 #include <gtest/gtest.h>
 
+#include <cstddef>
 #include <filesystem>
 #include <fstream>
 #include <string>
 
 #include <nlohmann/json.hpp>
 
+#include "divergencesplitter/scenario/limits.hpp"
 #include "scenario_builder_test_helpers.hpp"
 
 namespace {
@@ -300,6 +302,109 @@ TEST(ScenarioEditorBridge, OpenDialogFailureKeepsSavedStateAndTitle) {
     EXPECT_EQ(*result.title, "Scenario Builder - saved.yaml");
     EXPECT_EQ(harness.application.session().path, saved);
     EXPECT_TRUE(std::filesystem::is_regular_file(saved));
+}
+
+TEST(ScenarioEditorBridge, UndoPublishesRestoredStateAfterSaveRefreshesNestedDefaults) {
+    TemporaryDirectory directory;
+    const auto shared_file = directory.path() / "shared.yaml";
+    const auto scenario_file = directory.path() / "scenario.yaml";
+    divergencesplitter::test::write_text(shared_file, R"(
+schema_version: 2
+definitions:
+  conditions:
+    detect:
+      parameters:
+        roi: null
+      condition:
+        type: detected
+        minimum_score: 0.5
+        detector:
+          type: color_range
+          lower: [0, 0, 0]
+          upper: [255, 255, 255]
+          roi: {param: roi}
+)");
+    constexpr std::size_t nested_not_depth =
+        divergencesplitter::scenario::max_nesting_depth - 5;
+    std::string scenario_text =
+        "schema_version: 2\n"
+        "shared_definitions: shared.yaml\n"
+        "start_condition:\n";
+    for (std::size_t depth = 0; depth < nested_not_depth; ++depth) {
+        const std::string indent((depth + 1) * 2, ' ');
+        scenario_text += indent + "type: not\n";
+        scenario_text += indent + "condition:\n";
+    }
+    const std::string leaf_indent((nested_not_depth + 1) * 2, ' ');
+    scenario_text += leaf_indent + "use: detect\n";
+    scenario_text += leaf_indent + "with:\n";
+    scenario_text += leaf_indent + "  roi: null\n";
+    scenario_text += "splits: []\n";
+    divergencesplitter::test::write_text(scenario_file, scenario_text);
+
+    Harness harness;
+    harness.platform.open_path = scenario_file;
+    const auto opened = harness.send(json{{"type", "open"}});
+    ASSERT_EQ(opened.messages.size(), 1U);
+    ASSERT_EQ(opened.messages[0]["type"], "state");
+
+    const auto edited = harness.send(json{
+        {"type", "command"},
+        {"command", json{
+            {"type", "set_value"},
+            {"path", json::array({"start_condition"})},
+            {"value", json{{"type", "elapsed"}, {"duration", "1s"}}},
+        }},
+    });
+    ASSERT_EQ(edited.messages.size(), 1U);
+    ASSERT_EQ(edited.messages[0]["type"], "state");
+    EXPECT_TRUE(edited.messages[0]["canUndo"].get<bool>());
+
+    divergencesplitter::test::write_text(shared_file, R"(
+schema_version: 2
+definitions:
+  conditions:
+    detect:
+      parameters:
+        roi: {x: 0, y: 0, width: 10, height: 10}
+      condition:
+        type: detected
+        minimum_score: 0.5
+        detector:
+          type: color_range
+          lower: [0, 0, 0]
+          upper: [255, 255, 255]
+          roi: {param: roi}
+)");
+    const auto saved = harness.send(json{{"type", "save"}});
+    ASSERT_EQ(saved.messages.size(), 1U);
+    ASSERT_EQ(saved.messages[0]["type"], "state");
+    EXPECT_FALSE(saved.messages[0]["document"]["dirty"].get<bool>());
+    EXPECT_TRUE(saved.messages[0]["canUndo"].get<bool>());
+
+    const auto undone = harness.send(json{
+        {"type", "command"},
+        {"command", json{{"type", "undo"}}},
+    });
+    ASSERT_EQ(undone.messages.size(), 1U);
+    ASSERT_EQ(undone.messages[0]["type"], "state");
+    EXPECT_FALSE(undone.messages[0]["canUndo"].get<bool>());
+    EXPECT_TRUE(undone.messages[0]["canRedo"].get<bool>());
+    EXPECT_TRUE(undone.messages[0]["document"]["dirty"].get<bool>());
+    const json* restored = &undone.messages[0]["document"]["start_condition"];
+    for (std::size_t depth = 0; depth < nested_not_depth; ++depth) {
+        ASSERT_TRUE(restored->is_object()) << depth;
+        ASSERT_TRUE(restored->contains("type")) << depth;
+        EXPECT_EQ((*restored)["type"], "not") << depth;
+        ASSERT_TRUE(restored->contains("condition")) << depth;
+        restored = &(*restored)["condition"];
+    }
+    ASSERT_TRUE(restored->is_object());
+    EXPECT_EQ((*restored)["use"], "detect");
+    ASSERT_TRUE(restored->contains("with"));
+    EXPECT_TRUE((*restored)["with"]["roi"].is_null());
+    EXPECT_TRUE(harness.application.session().undo_stack.empty());
+    EXPECT_EQ(harness.application.session().redo_stack.size(), 1U);
 }
 
 TEST(ScenarioEditorBridge, SaveWritesFileAndClearsDirtyState) {

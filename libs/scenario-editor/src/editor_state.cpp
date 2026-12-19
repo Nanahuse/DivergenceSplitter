@@ -20,7 +20,6 @@ using detail::PathToken;
 using detail::expected_kind_for_key;
 using detail::find_use_definition;
 using detail::is_usage_value;
-using detail::traverse;
 using detail::value_at_path;
 
 std::string field_kind_name(FieldKind kind) {
@@ -254,39 +253,16 @@ nlohmann::json condition_usage_json(
             Value::make_mapping({{"use", Value::make_scalar(owner_name)}})
         );
 
-    Value default_parent;
-    if (owner_name.empty()) {
-        Value modified_root = root;
-        Value* modified_usage = traverse(&modified_root, relative_path, 0);
-        modified_usage->erase("with");
-        default_parent = scenario::v2::resolve_condition(
-            definitions,
-            modified_root
-        );
-    } else {
-        scenario::v2::Definitions modified_definitions = definitions;
-        auto* modified_definition = scenario::v2::find_condition(
-            modified_definitions,
-            owner_name
-        );
-        if (modified_definition == nullptr) {
-            return nullptr;
-        }
-        Value* modified_usage = traverse(
-            &modified_definition->condition,
-            relative_path,
-            0
-        );
-        modified_usage->erase("with");
-        default_parent = scenario::v2::resolve_condition(
-            modified_definitions,
-            Value::make_mapping({{"use", Value::make_scalar(owner_name)}})
-        );
-    }
+    Value default_usage = usage;
+    default_usage.erase("with");
+    const Value default_parent = scenario::v2::resolve_condition(
+        definitions,
+        default_usage
+    );
 
     const Value null_value = Value::make_null();
     const Value* resolved = value_at_path(resolved_parent, relative_path);
-    const Value* default_resolved = value_at_path(default_parent, relative_path);
+    const Value* default_resolved = &default_parent;
     const auto parameter_paths = parameter_paths_for_definition(
         document,
         definition_ref
