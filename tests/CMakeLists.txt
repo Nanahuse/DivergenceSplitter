@@ -153,6 +153,7 @@ if(DIVERGENCESPLITTER_BUILD_UI)
             divergencesplitter::ui
             divergencesplitter_imgui
             divergencesplitter_implot
+            divergencesplitter_test_support
             GTest::gtest_main
     )
     target_include_directories(divergencesplitter_ui_tests PRIVATE "${PROJECT_SOURCE_DIR}/apps/divergencesplitter/src/ui")

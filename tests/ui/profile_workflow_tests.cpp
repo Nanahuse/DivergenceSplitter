@@ -24,6 +24,7 @@
 #include "profile_document.hpp"
 #include "profile_preview_controller.hpp"
 #include "source_discovery_state.hpp"
+#include "test_filesystem.hpp"
 
 namespace divergencesplitter::ui {
 namespace {
@@ -322,6 +323,55 @@ TEST(ProfileDraftValidator, UsesInjectedScenarioLoaderForEveryInstance) {
     EXPECT_FALSE(result);
     EXPECT_EQ(result.message, "Scenario validation failed: missing scenario");
     ASSERT_EQ(loaded.size(), 1U);
+}
+
+TEST(ProfileDraftValidator, DefaultValidatorLoadsReferencedSharedDefinitions) {
+    test::TemporaryDirectory directory;
+    std::filesystem::create_directories(directory.path() / "shared");
+    std::filesystem::create_directories(directory.path() / "scenarios");
+    const auto shared_path = directory.path() / "shared" / "common.yaml";
+    test::write_text(shared_path, R"(
+schema_version: 2
+definitions:
+  conditions:
+    wait:
+      parameters:
+        duration: 1s
+      condition:
+        type: elapsed
+        duration: {param: duration}
+)");
+    const auto scenario_path = directory.path() / "scenarios" / "scenario.yaml";
+    test::write_text(scenario_path, R"(
+schema_version: 2
+shared_definitions: ../shared/common.yaml
+start_condition:
+  use: wait
+  with:
+    duration: 2s
+splits: []
+)");
+
+    Profile profile = valid_video_profile();
+    profile.instances[0].scenario = path_to_utf8(scenario_path);
+    ProfileValidationEnvironment environment;
+    environment.ndi_available = true;
+    ProfileDraftValidator validator;
+
+    auto result = validator.validate(profile, environment);
+    EXPECT_TRUE(result) << result.message;
+
+    test::write_text(shared_path, "schema_version: 2\nunknown: value\n");
+    result = validator.validate(profile, environment);
+    EXPECT_FALSE(result);
+    EXPECT_NE(result.message.find("Scenario validation failed:"), std::string::npos);
+    EXPECT_NE(result.message.find("shared definitions"), std::string::npos);
+
+    std::filesystem::remove(shared_path);
+    result = validator.validate(profile, environment);
+    EXPECT_FALSE(result);
+    EXPECT_NE(result.message.find("Scenario validation failed:"), std::string::npos);
+    EXPECT_NE(result.message.find("shared definitions file"), std::string::npos);
 }
 
 TEST(ProfileDraftValidator, InvalidDraftDoesNotReachApplyOrSavedState) {

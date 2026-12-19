@@ -222,6 +222,7 @@ definitions:
 ```
 
 - `shared_definitions` には `.yaml` または `.yml` ファイルへのパスを指定します。相対パスはシナリオファイルと同じフォルダーから解決します。
+- DivergentSplitterでは、ProfileのApply時に参照先ファイルを読み込みます。参照先ファイルを変更したら、Profileを再びApplyしてください。
 - 参照先ファイルに書けるのは `schema_version: 2` と `definitions` だけです。未定義の項目や、さらに別のファイルを参照する `shared_definitions` がある場合は読み込みに失敗します。
 - 参照先の共通Conditionと共通Detectorは、シナリオやローカルの `definitions` から `use` と `with` で使用できます。参照先ファイル内の共通定義が `use` できるのは、同じ参照先ファイルの共通定義だけです。
 - 参照先の共通定義は読み取り専用で、Scenario Builder からは編集・削除・名前変更できません。編集したい場合は、ローカルの `definitions` に同じ内容を記述してください。
