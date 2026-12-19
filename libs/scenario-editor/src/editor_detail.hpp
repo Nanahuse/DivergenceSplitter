@@ -28,6 +28,7 @@ struct DefinitionRef {
     std::string name;
     Value* root{};
     std::vector<scenario::v2::ParameterDefinition>* parameters{};
+    bool readOnly{false};
 };
 
 Value* traverse(Value* value, const Path& path, std::size_t from);

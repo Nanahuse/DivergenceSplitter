@@ -2,9 +2,11 @@ import { useEffect, useState } from "react";
 import {
   childConditionKeys,
   conditionAtPath,
+  conditionDefinitionByName,
   conditionType,
   detectorDefinitionByName,
   formatPath,
+  isDefinitionReadOnly,
   isMapping,
   isParameterReference,
   isSequence,
@@ -231,11 +233,13 @@ function DefinitionNameEditor({
   name,
   existingNames,
   onRename,
+  readOnly = false,
 }: {
   label: string;
   name: string;
   existingNames: string[];
   onRename?: (from: string, to: string) => void;
+  readOnly?: boolean;
 }) {
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(name);
@@ -253,6 +257,10 @@ function DefinitionNameEditor({
   };
 
   const commit = () => {
+    if (readOnly) {
+      setEditing(false);
+      return;
+    }
     const next = draft.trim();
     if (!next) {
       setError("名前を入力してください。");
@@ -274,7 +282,7 @@ function DefinitionNameEditor({
 
   return (
     <div className="definition-heading">
-      {editing ? (
+      {editing && !readOnly ? (
         <div className="definition-name-editor">
           <input
             autoFocus
@@ -298,7 +306,7 @@ function DefinitionNameEditor({
       ) : (
         <>
           <h2>{label}: {name}</h2>
-          {onRename ? (
+          {onRename && !readOnly ? (
             <button
               type="button"
               className="icon rename-button"
@@ -346,6 +354,10 @@ export function ConditionPane({
   const display = shared
     ? (resolvedRootAtPath(document, rootPath) ?? raw)
     : raw;
+  const definitionName = definition ? String(rootPath[2] ?? "") : "";
+  const definitionReadOnly = definition
+    ? isDefinitionReadOnly(conditionDefinitionByName(document, definitionName))
+    : false;
   const splitIndex = rootPath[0] === "splits" && typeof rootPath[1] === "number"
     ? rootPath[1]
     : null;
@@ -372,7 +384,6 @@ export function ConditionPane({
           ? []
           : [{ label: `Step ${stepIndex + 1}` }]),
       ];
-  const definitionName = definition ? String(rootPath[2] ?? "") : "";
   const definitionNames = document.definitions.conditions.map(
     (item) => item.name,
   );
@@ -384,7 +395,8 @@ export function ConditionPane({
             label="共通Condition"
             name={definitionName}
             existingNames={definitionNames}
-            onRename={onRenameDefinition}
+            onRename={definitionReadOnly ? undefined : onRenameDefinition}
+            readOnly={definitionReadOnly}
           />
         ) : breadcrumbItems.length > 0 ? (
           <Breadcrumb
@@ -395,11 +407,19 @@ export function ConditionPane({
           <h2>{formatPath(document, rootPath)}</h2>
         )}
         <span className={`mode-badge ${shared ? "inherits" : "inline"}`}>
-          {shared ? `use ${sharedUseName(raw)}` : definition ? "共通定義" : "inline"}
+          {shared
+            ? `use ${sharedUseName(raw)}`
+            : definition
+              ? (definitionReadOnly ? "外部共通定義" : "共通定義")
+              : "inline"}
         </span>
       </div>
       {definition ? (
-        <p className="muted">共通定義を編集しています。変更はすべての使用箇所に反映されます。</p>
+        <p className="muted">
+          {definitionReadOnly
+            ? "外部ファイルの共通定義を表示しています。参照のみで編集できません。"
+            : "共通定義を編集しています。変更はすべての使用箇所に反映されます。"}
+        </p>
       ) : shared ? (
         <>
           <p className="muted">共通定義の内容を表示しています。構造変更は共通定義側で行います。</p>
@@ -416,7 +436,7 @@ export function ConditionPane({
         nodePath={rootPath}
         selectedPath={selectedPath}
         onSelect={onSelect}
-        editable={!shared && !isSharedUse(raw)}
+        editable={!shared && !isSharedUse(raw) && !definitionReadOnly}
         sendCommand={sendCommand}
       />
     </div>
@@ -436,6 +456,7 @@ export function DetectorPane({
   if (!definition) {
     return <p className="muted">Detector 定義が見つかりません。</p>;
   }
+  const readOnly = isDefinitionReadOnly(definition);
   const detector = definition.detector_resolved;
   return (
     <div className="condition-pane">
@@ -444,10 +465,16 @@ export function DetectorPane({
           label="共通Detector"
           name={definition.name}
           existingNames={document.definitions.detectors.map((item) => item.name)}
-          onRename={onRenameDefinition}
+          onRename={readOnly ? undefined : onRenameDefinition}
+          readOnly={readOnly}
         />
-        <span className="mode-badge inherits">共通定義</span>
+        <span className="mode-badge inherits">
+          {readOnly ? "外部共通定義" : "共通定義"}
+        </span>
       </div>
+      {readOnly ? (
+        <p className="muted">外部ファイルの共通定義を表示しています。参照のみで編集できません。</p>
+      ) : null}
       <div className="condition-card">
         <div className="condition-header">
           <span className="condition-type">{conditionType(detector) || "detector"}</span>

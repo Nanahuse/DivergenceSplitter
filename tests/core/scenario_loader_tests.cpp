@@ -1045,3 +1045,252 @@ TEST(ScenarioLoader, ColorSimilaritiesRejectInvalidYamlAndReferenceFormats) {
         write_reference(directory.path());
     }
 }
+
+TEST(ScenarioLoader, LoadsReferencedSharedDefinitionsFromScenarioDirectory) {
+    TemporaryDirectory directory;
+    std::filesystem::create_directories(directory.path() / "shared");
+    std::filesystem::create_directories(directory.path() / "scenarios");
+    write_text(directory.path() / "shared" / "common.yaml", R"(
+schema_version: 2
+definitions:
+  conditions:
+    inner:
+      parameters:
+        duration: 1s
+      condition:
+        type: elapsed
+        duration: {param: duration}
+    outer:
+      parameters:
+        duration: 2s
+      condition:
+        use: inner
+        with:
+          duration: {param: duration}
+  detectors:
+    green:
+      detector:
+        type: color_range
+        lower: [0, 120, 0]
+        upper: [100, 255, 100]
+)");
+    const auto path = directory.path() / "scenarios" / "scenario.yaml";
+    write_text(path, R"(
+schema_version: 2
+shared_definitions: ../shared/common.yaml
+definitions:
+  conditions:
+    local_wrapper:
+      condition:
+        use: outer
+        with:
+          duration: 6s
+start_condition:
+  use: local_wrapper
+splits:
+  - rules:
+      - condition:
+          type: detected
+          minimum_score: 0.9
+          detector:
+            use: green
+        action: split
+)");
+    const auto loaded = load_scenario(path);
+    ASSERT_TRUE(loaded.scenario.start_condition);
+    const cv::Mat image(1, 1, CV_8UC3, cv::Scalar::all(0));
+    const auto make_context = [&](std::chrono::nanoseconds time) {
+        const MonotonicTime timestamp{time.count()};
+        return FrameContext{Frame{image, timestamp}, timestamp};
+    };
+    using namespace std::chrono_literals;
+    auto start = make_context(0s);
+    EXPECT_EQ(loaded.scenario.start_condition->evaluate(start), false);
+    auto before = make_context(5s);
+    EXPECT_EQ(loaded.scenario.start_condition->evaluate(before), false);
+    auto at_six = make_context(6s);
+    EXPECT_EQ(loaded.scenario.start_condition->evaluate(at_six), true);
+    ASSERT_EQ(loaded.scenario.splits.size(), 1U);
+    ASSERT_TRUE(loaded.scenario.splits[0].has_value());
+    ASSERT_EQ(loaded.scenario.splits[0]->size(), 1U);
+}
+
+TEST(ScenarioLoader, RejectsInvalidReferencedSharedDefinitions) {
+    struct InvalidCase {
+        const char* shared;
+        const char* expected;
+    };
+    const InvalidCase cases[] = {
+        {
+            "schema_version: 2\nshared_definitions: nested.yaml\n"
+            "definitions: {conditions: {a: {condition: {type: elapsed, duration: 1s}}}}\n",
+            "cannot reference another shared definitions file",
+        },
+        {
+            "schema_version: 2\nunknown: value\n"
+            "definitions: {conditions: {a: {condition: {type: elapsed, duration: 1s}}}}\n",
+            "unknown field",
+        },
+        {
+            "schema_version: 1\n"
+            "definitions: {conditions: {a: {condition: {type: elapsed, duration: 1s}}}}\n",
+            "schema_version must be 2",
+        },
+        {
+            "schema_version: 2\n",
+            "must contain definitions",
+        },
+        {
+            "definitions: {conditions: {a: {condition: {type: elapsed, duration: 1s}}}}\n",
+            "schema_version is required",
+        },
+    };
+    for (const auto& item : cases) {
+        TemporaryDirectory directory;
+        write_text(directory.path() / "shared.yaml", item.shared);
+        const auto path = directory.path() / "scenario.yaml";
+        write_text(path, R"(
+schema_version: 2
+shared_definitions: shared.yaml
+start_condition: {type: elapsed, duration: 1s}
+splits: []
+)");
+        EXPECT_NO_FATAL_FAILURE(
+            expect_load_error(path, ScenarioErrorKind::schema, item.expected)
+        ) << item.shared;
+    }
+}
+
+TEST(ScenarioLoader, RejectsMissingOrNonYamlReferencedSharedDefinitions) {
+    {
+        TemporaryDirectory directory;
+        const auto path = directory.path() / "scenario.yaml";
+        write_text(path, R"(
+schema_version: 2
+shared_definitions: missing.yaml
+start_condition: {type: elapsed, duration: 1s}
+splits: []
+)");
+        expect_load_error(path, ScenarioErrorKind::io, "shared definitions file");
+    }
+    {
+        TemporaryDirectory directory;
+        write_text(directory.path() / "shared.txt", "schema_version: 2\ndefinitions: {}\n");
+        const auto path = directory.path() / "scenario.yaml";
+        write_text(path, R"(
+schema_version: 2
+shared_definitions: shared.txt
+start_condition: {type: elapsed, duration: 1s}
+splits: []
+)");
+        expect_load_error(
+            path,
+            ScenarioErrorKind::schema,
+            "shared definitions must be a .yaml or .yml file"
+        );
+    }
+}
+
+TEST(ScenarioLoader, RequiresSchemaVersionForScenarioSharedDefinitions) {
+    TemporaryDirectory directory;
+    write_text(directory.path() / "shared.yaml", R"(
+schema_version: 2
+definitions:
+  conditions:
+    wait:
+      condition: {type: elapsed, duration: 1s}
+)");
+    const auto path = directory.path() / "scenario.yaml";
+    write_text(path, R"(
+shared_definitions: shared.yaml
+start_condition: {type: elapsed, duration: 1s}
+splits: []
+)");
+    expect_load_error(
+        path,
+        ScenarioErrorKind::schema,
+        "shared_definitions requires schema_version: 2"
+    );
+}
+
+TEST(ScenarioLoader, RejectsDuplicateLocalAndExternalDefinitionNames) {
+    {
+        TemporaryDirectory directory;
+        write_text(directory.path() / "shared.yaml", R"(
+schema_version: 2
+definitions:
+  conditions:
+    duplicate:
+      condition: {type: elapsed, duration: 1s}
+)");
+        const auto path = directory.path() / "scenario.yaml";
+        write_text(path, R"(
+schema_version: 2
+shared_definitions: shared.yaml
+definitions:
+  conditions:
+    duplicate:
+      condition: {type: elapsed, duration: 2s}
+start_condition: {use: duplicate}
+splits: []
+)");
+        expect_load_error(
+            path,
+            ScenarioErrorKind::schema,
+            "condition definition is duplicated: duplicate"
+        );
+    }
+    {
+        TemporaryDirectory directory;
+        write_text(directory.path() / "shared.yaml", R"(
+schema_version: 2
+definitions:
+  detectors:
+    duplicate:
+      detector: {type: color_range, lower: [0, 0, 0], upper: [1, 1, 1]}
+)");
+        const auto path = directory.path() / "scenario.yaml";
+        write_text(path, R"(
+schema_version: 2
+shared_definitions: shared.yaml
+definitions:
+  detectors:
+    duplicate:
+      detector: {type: color_range, lower: [0, 0, 0], upper: [2, 2, 2]}
+start_condition: {type: elapsed, duration: 1s}
+splits: []
+)");
+        expect_load_error(
+            path,
+            ScenarioErrorKind::schema,
+            "detector definition is duplicated: duplicate"
+        );
+    }
+}
+
+TEST(ScenarioLoader, ReferencedDefinitionsCannotUseLocalDefinitions) {
+    TemporaryDirectory directory;
+    write_text(directory.path() / "shared.yaml", R"(
+schema_version: 2
+definitions:
+  conditions:
+    remote:
+      condition: {use: local_only}
+)");
+    const auto path = directory.path() / "scenario.yaml";
+    write_text(path, R"(
+schema_version: 2
+shared_definitions: shared.yaml
+definitions:
+  conditions:
+    local_only:
+      condition: {type: elapsed, duration: 1s}
+start_condition: {use: remote}
+splits: []
+)");
+    expect_load_error(
+        path,
+        ScenarioErrorKind::schema,
+        "condition definition was not found: local_only"
+    );
+}

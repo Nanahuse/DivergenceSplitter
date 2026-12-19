@@ -7,6 +7,7 @@
 
 #include "divergencesplitter/scenario/limits.hpp"
 #include "divergencesplitter/scenario/scenario.hpp"
+#include "divergencesplitter/scenario/v2.hpp"
 #include "test_filesystem.hpp"
 
 using namespace divergencesplitter;
@@ -698,4 +699,210 @@ TEST(ScenarioV2, IgnoresDeeplyNestedLaterDocuments) {
         write_scenario(directory, deeply_nested_later_document())
     );
     ASSERT_TRUE(loaded.scenario.start_condition);
+}
+
+TEST(ScenarioV2, ParsesSharedDefinitionsFileAndMergesDefinitions) {
+    using namespace divergencesplitter::scenario;
+    const Value shared_root = Value::make_mapping({
+        {"schema_version", Value::make_scalar("2")},
+        {"definitions", Value::make_mapping({
+            {"conditions", Value::make_mapping({
+                {"remote", Value::make_mapping({
+                    {"condition", Value::make_mapping({
+                        {"type", Value::make_scalar("elapsed")},
+                        {"duration", Value::make_scalar("1s")},
+                    })},
+                })},
+            })},
+            {"detectors", Value::make_mapping({
+                {"remote_green", Value::make_mapping({
+                    {"detector", Value::make_mapping({
+                        {"type", Value::make_scalar("color_range")},
+                        {"lower", Value::make_sequence({
+                            Value::make_scalar("0"),
+                            Value::make_scalar("120"),
+                            Value::make_scalar("0"),
+                        })},
+                        {"upper", Value::make_sequence({
+                            Value::make_scalar("100"),
+                            Value::make_scalar("255"),
+                            Value::make_scalar("100"),
+                        })},
+                    })},
+                })},
+            })},
+        })},
+    });
+    const auto external = v2::parse_shared_definitions(shared_root);
+    ASSERT_EQ(external.conditions.size(), 1U);
+    EXPECT_EQ(external.conditions[0].name, "remote");
+    ASSERT_EQ(external.detectors.size(), 1U);
+    EXPECT_EQ(external.detectors[0].name, "remote_green");
+
+    v2::Definitions local;
+    local.conditions.push_back(v2::SharedCondition{
+        "local",
+        {},
+        Value::make_mapping({
+            {"type", Value::make_scalar("elapsed")},
+            {"duration", Value::make_scalar("2s")},
+        }),
+    });
+    const auto merged = v2::merge_definitions(local, external);
+    ASSERT_EQ(merged.conditions.size(), 2U);
+    ASSERT_EQ(merged.detectors.size(), 1U);
+    EXPECT_EQ(merged.conditions[0].name, "local");
+    EXPECT_EQ(merged.conditions[1].name, "remote");
+
+    v2::Definitions duplicate;
+    duplicate.conditions.push_back(external.conditions[0]);
+    try {
+        (void)v2::merge_definitions(duplicate, external);
+        FAIL() << "expected duplicate condition definition error";
+    } catch (const std::exception& error) {
+        EXPECT_NE(
+            std::string_view{error.what()}.find("condition definition is duplicated: remote"),
+            std::string_view::npos
+        ) << error.what();
+    }
+
+    v2::Definitions duplicate_detectors;
+    duplicate_detectors.detectors.push_back(external.detectors[0]);
+    try {
+        (void)v2::merge_definitions(duplicate_detectors, external);
+        FAIL() << "expected duplicate detector definition error";
+    } catch (const std::exception& error) {
+        EXPECT_NE(
+            std::string_view{error.what()}.find("detector definition is duplicated: remote_green"),
+            std::string_view::npos
+        ) << error.what();
+    }
+}
+
+TEST(ScenarioV2, ParseSharedDefinitionsRejectsInvalidRoots) {
+    using namespace divergencesplitter::scenario;
+    const auto expect_error = [](const Value& root, std::string_view expected) {
+        try {
+            (void)v2::parse_shared_definitions(root);
+            FAIL() << "expected shared definitions error";
+        } catch (const std::exception& error) {
+            EXPECT_NE(
+                std::string_view{error.what()}.find(expected),
+                std::string_view::npos
+            ) << error.what();
+        }
+    };
+
+    expect_error(
+        Value::make_mapping({
+            {"schema_version", Value::make_scalar("2")},
+            {"shared_definitions", Value::make_scalar("other.yaml")},
+            {"definitions", Value::make_mapping()},
+        }),
+        "cannot reference another shared definitions file"
+    );
+    expect_error(
+        Value::make_mapping({
+            {"schema_version", Value::make_scalar("2")},
+            {"start_condition", Value::make_scalar("1s")},
+            {"definitions", Value::make_mapping()},
+        }),
+        "unknown field"
+    );
+    expect_error(
+        Value::make_mapping({
+            {"schema_version", Value::make_scalar("1")},
+            {"definitions", Value::make_mapping()},
+        }),
+        "schema_version must be 2"
+    );
+    expect_error(
+        Value::make_mapping({
+            {"schema_version", Value::make_scalar("2")},
+        }),
+        "must contain definitions"
+    );
+    expect_error(
+        Value::make_mapping({
+            {"definitions", Value::make_mapping()},
+        }),
+        "schema_version is required"
+    );
+}
+
+TEST(ScenarioV2, ValidateDocumentRejectsExternalDefinitionsUsingLocalDefinitions) {
+    using namespace divergencesplitter::scenario;
+    v2::Document document;
+    document.definitions.conditions.push_back(v2::SharedCondition{
+        "local_only",
+        {},
+        Value::make_mapping({
+            {"type", Value::make_scalar("elapsed")},
+            {"duration", Value::make_scalar("1s")},
+        }),
+    });
+    document.external_definitions.conditions.push_back(v2::SharedCondition{
+        "remote",
+        {},
+        Value::make_mapping({{"use", Value::make_scalar("local_only")}}),
+    });
+    document.start_condition = Value::make_mapping({{"use", Value::make_scalar("remote")}});
+    document.splits = Value::make_sequence();
+    try {
+        v2::validate_document(document);
+        FAIL() << "expected external definition validation error";
+    } catch (const std::exception& error) {
+        EXPECT_NE(
+            std::string_view{error.what()}.find("condition definition was not found: local_only"),
+            std::string_view::npos
+        ) << error.what();
+    }
+}
+
+TEST(ScenarioV2, ResolvesExternalDefinitionsAndOverrides) {
+    TemporaryDirectory directory;
+    write_text(directory.path() / "shared.yaml", R"(
+schema_version: 2
+definitions:
+  detectors:
+    green:
+      parameters:
+        lower: [0, 100, 0]
+        upper: [100, 255, 100]
+      detector:
+        type: color_range
+        lower: {param: lower}
+        upper: {param: upper}
+  conditions:
+    finish:
+      parameters:
+        score: 0.9
+        lower: [0, 120, 0]
+      condition:
+        type: detected
+        minimum_score: {param: score}
+        detector:
+          use: green
+          with:
+            lower: {param: lower}
+)");
+    const auto loaded = load_scenario(write_scenario(directory, R"(
+schema_version: 2
+shared_definitions: shared.yaml
+start_condition:
+  use: finish
+  with:
+    score: 0.75
+    lower: [0, 140, 0]
+splits: []
+)"));
+    ASSERT_TRUE(loaded.scenario.start_condition);
+    cv::Mat image(1, 4, CV_8UC3, cv::Scalar{0, 140, 0});
+    image.at<cv::Vec3b>(0, 0) = {101, 140, 0};
+    auto at_start = frame_at(0s, image);
+    EXPECT_EQ(loaded.scenario.start_condition->evaluate(at_start), true);
+    cv::Mat below = image.clone();
+    below.at<cv::Vec3b>(0, 1) = {0, 139, 0};
+    auto later = frame_at(1ms, below);
+    EXPECT_EQ(loaded.scenario.start_condition->evaluate(later), false);
 }
