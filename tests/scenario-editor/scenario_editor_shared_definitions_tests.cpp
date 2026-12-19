@@ -1515,3 +1515,214 @@ definitions:
         "3s"
     );
 }
+
+TEST(ScenarioEditorSharedDefinitions, SetSharedDefinitionsPrefersWorkspaceRelativePath) {
+    TemporaryDirectory directory;
+    const auto workspace = directory.path() / "workspace";
+    const auto shared_directory = workspace / "shared";
+    const auto shared_file = shared_directory / "definitions.yaml";
+    std::filesystem::create_directories(shared_directory);
+    write_text(shared_file, shared_common_yaml);
+
+    auto session = new_editor_session(workspace);
+    set_shared_definitions(session, shared_file);
+
+    ASSERT_TRUE(session.document.shared_definitions.has_value());
+    EXPECT_EQ(*session.document.shared_definitions, "shared/definitions.yaml");
+    ASSERT_EQ(session.document.external_definitions.conditions.size(), 2U);
+    ASSERT_EQ(session.document.external_definitions.detectors.size(), 1U);
+    EXPECT_TRUE(session.dirty);
+    EXPECT_EQ(session.undo_stack.size(), 1U);
+
+    const auto scenario_file = workspace / "scenario.yaml";
+    save_editor_session(session, scenario_file);
+    const auto reloaded = load_scenario_document(scenario_file);
+    ASSERT_TRUE(reloaded.shared_definitions.has_value());
+    EXPECT_EQ(*reloaded.shared_definitions, "shared/definitions.yaml");
+    ASSERT_EQ(reloaded.external_definitions.conditions.size(), 2U);
+}
+
+TEST(ScenarioEditorSharedDefinitions, SetSharedDefinitionsUsesAbsolutePathOutsideWorkspace) {
+    TemporaryDirectory directory;
+    const auto workspace = directory.path() / "workspace";
+    const auto external_directory = directory.path() / "external";
+    const auto shared_file = external_directory / "definitions.yaml";
+    std::filesystem::create_directories(workspace);
+    std::filesystem::create_directories(external_directory);
+    write_text(shared_file, shared_common_yaml);
+
+    auto session = new_editor_session(workspace);
+    set_shared_definitions(session, shared_file);
+
+    ASSERT_TRUE(session.document.shared_definitions.has_value());
+    EXPECT_EQ(
+        *session.document.shared_definitions,
+        path_to_utf8(std::filesystem::weakly_canonical(shared_file))
+    );
+    EXPECT_TRUE(path_from_utf8(*session.document.shared_definitions).is_absolute());
+    ASSERT_EQ(session.document.external_definitions.conditions.size(), 2U);
+    EXPECT_TRUE(session.dirty);
+}
+
+TEST(ScenarioEditorSharedDefinitions, SetSharedDefinitionsRejectsInvalidFileWithoutMutation) {
+    TemporaryDirectory directory;
+    const auto invalid_file = directory.path() / "broken.yaml";
+    write_text(invalid_file, "schema_version: 2\ndefinitions: [\n");
+
+    auto session = new_editor_session();
+    const auto before = editor_state_json(session);
+    try {
+        set_shared_definitions(session, invalid_file);
+        FAIL() << "expected invalid shared definitions error";
+    } catch (const ScenarioEditorError& error) {
+        EXPECT_NE(
+            std::string_view{error.what()}.find("shared definitions"),
+            std::string_view::npos
+        ) << error.what();
+    }
+    EXPECT_EQ(editor_state_json(session), before);
+    EXPECT_FALSE(session.document.shared_definitions.has_value());
+    EXPECT_TRUE(session.document.external_definitions.conditions.empty());
+    EXPECT_TRUE(session.document.external_definitions.detectors.empty());
+    EXPECT_FALSE(session.dirty);
+    EXPECT_TRUE(session.undo_stack.empty());
+}
+
+TEST(ScenarioEditorSharedDefinitions, SetSharedDefinitionsRejectsIncompatibleFileWithoutMutation) {
+    TemporaryDirectory directory;
+    const auto workspace = directory.path() / "workspace";
+    const auto original_file = workspace / "original.yaml";
+    const auto replacement_file = workspace / "replacement.yaml";
+    const auto scenario_file = workspace / "scenario.yaml";
+    std::filesystem::create_directories(workspace);
+    write_text(original_file, shared_common_yaml);
+    write_text(replacement_file, R"(
+schema_version: 2
+definitions:
+  conditions:
+    other:
+      condition:
+        type: elapsed
+        duration: 1s
+)");
+    write_text(scenario_file, R"(
+schema_version: 2
+shared_definitions: original.yaml
+start_condition:
+  use: wait
+splits: []
+)");
+
+    auto session = open_editor_session(scenario_file, workspace);
+    const auto before = editor_state_json(session);
+    try {
+        set_shared_definitions(session, replacement_file);
+        FAIL() << "expected incompatible shared definitions error";
+    } catch (const ScenarioEditorError& error) {
+        EXPECT_NE(
+            std::string_view{error.what()}.find("condition definition was not found: wait"),
+            std::string_view::npos
+        ) << error.what();
+    }
+    EXPECT_EQ(editor_state_json(session), before);
+    ASSERT_TRUE(session.document.shared_definitions.has_value());
+    EXPECT_EQ(*session.document.shared_definitions, "original.yaml");
+    EXPECT_FALSE(session.dirty);
+    EXPECT_TRUE(session.undo_stack.empty());
+}
+
+TEST(ScenarioEditorSharedDefinitions, SwitchingSharedDefinitionsIsUndoable) {
+    TemporaryDirectory directory;
+    const auto workspace = directory.path() / "workspace";
+    const auto first_file = workspace / "first.yaml";
+    const auto second_file = workspace / "second.yaml";
+    std::filesystem::create_directories(workspace);
+    write_text(first_file, shared_common_yaml);
+    write_text(second_file, R"(
+schema_version: 2
+definitions:
+  conditions:
+    wait:
+      condition:
+        type: elapsed
+        duration: 5s
+)");
+
+    auto session = new_editor_session(workspace);
+    set_shared_definitions(session, first_file);
+    EXPECT_EQ(
+        find_definition(editor_state_json(session), "conditions", "wait")
+            ["condition_resolved"]["duration"],
+        "1s"
+    );
+    set_shared_definitions(session, second_file);
+    ASSERT_TRUE(session.document.shared_definitions.has_value());
+    EXPECT_EQ(*session.document.shared_definitions, "second.yaml");
+    EXPECT_EQ(
+        find_definition(editor_state_json(session), "conditions", "wait")
+            ["condition_resolved"]["duration"],
+        "5s"
+    );
+
+    undo_editor(session);
+    ASSERT_TRUE(session.document.shared_definitions.has_value());
+    EXPECT_EQ(*session.document.shared_definitions, "first.yaml");
+    EXPECT_EQ(
+        find_definition(editor_state_json(session), "conditions", "wait")
+            ["condition_resolved"]["duration"],
+        "1s"
+    );
+
+    redo_editor(session);
+    ASSERT_TRUE(session.document.shared_definitions.has_value());
+    EXPECT_EQ(*session.document.shared_definitions, "second.yaml");
+    EXPECT_EQ(
+        find_definition(editor_state_json(session), "conditions", "wait")
+            ["condition_resolved"]["duration"],
+        "5s"
+    );
+}
+
+TEST(ScenarioEditorSharedDefinitions, ClearSharedDefinitionsIsNoOpWhenUnsetAndUndoable) {
+    TemporaryDirectory directory;
+    const auto workspace = directory.path() / "workspace";
+    const auto shared_file = workspace / "shared.yaml";
+    std::filesystem::create_directories(workspace);
+    write_text(shared_file, shared_common_yaml);
+
+    auto session = new_editor_session(workspace);
+    clear_shared_definitions(session);
+    EXPECT_FALSE(session.dirty);
+    EXPECT_TRUE(session.undo_stack.empty());
+
+    set_shared_definitions(session, shared_file);
+    ASSERT_TRUE(session.document.shared_definitions.has_value());
+    ASSERT_EQ(session.document.external_definitions.conditions.size(), 2U);
+    const auto set_state = editor_state_json(session);
+
+    clear_shared_definitions(session);
+    EXPECT_FALSE(session.document.shared_definitions.has_value());
+    EXPECT_TRUE(session.document.external_definitions.conditions.empty());
+    EXPECT_TRUE(session.document.external_definitions.detectors.empty());
+    EXPECT_TRUE(session.dirty);
+    const auto cleared_state = editor_state_json(session);
+    EXPECT_TRUE(cleared_state["document"]["shared_definitions"].is_null());
+    EXPECT_TRUE(cleared_state["document"]["definitions"]["conditions"].empty());
+
+    undo_editor(session);
+    const auto restored_state = editor_state_json(session);
+    EXPECT_EQ(restored_state["document"], set_state["document"]);
+    EXPECT_TRUE(restored_state["canUndo"].get<bool>());
+    EXPECT_TRUE(restored_state["canRedo"].get<bool>());
+    ASSERT_TRUE(session.document.shared_definitions.has_value());
+    EXPECT_EQ(*session.document.shared_definitions, "shared.yaml");
+    ASSERT_EQ(session.document.external_definitions.conditions.size(), 2U);
+
+    redo_editor(session);
+    const auto redone_state = editor_state_json(session);
+    EXPECT_EQ(redone_state["document"], cleared_state["document"]);
+    EXPECT_TRUE(redone_state["canUndo"].get<bool>());
+    EXPECT_FALSE(redone_state["canRedo"].get<bool>());
+    EXPECT_FALSE(session.document.shared_definitions.has_value());
+    EXPECT_TRUE(session.document.external_definitions.conditions.empty());
+}

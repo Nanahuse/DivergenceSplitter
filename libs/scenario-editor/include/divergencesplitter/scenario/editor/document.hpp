@@ -53,6 +53,11 @@ struct EditorSession {
 void apply_editor_command(EditorSession& session, const nlohmann::json& command);
 void undo_editor(EditorSession& session);
 void redo_editor(EditorSession& session);
+void set_shared_definitions(
+    EditorSession& session,
+    const std::filesystem::path& selected_path
+);
+void clear_shared_definitions(EditorSession& session);
 void save_editor_session(EditorSession& session, const std::filesystem::path& path);
 
 [[nodiscard]] nlohmann::json editor_state_json(const EditorSession& session);

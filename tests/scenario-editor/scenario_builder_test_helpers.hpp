@@ -66,12 +66,15 @@ public:
     std::filesystem::path open_path;
     std::filesystem::path save_path;
     std::filesystem::path image_path;
+    std::filesystem::path shared_definitions_path;
     std::filesystem::path workspace_path;
     std::filesystem::path last_save_current;
+    std::filesystem::path last_shared_definitions_directory;
     DiscardChangesDecision decision{DiscardChangesDecision::discard};
     int open_calls{0};
     int save_calls{0};
     int image_calls{0};
+    int shared_definitions_calls{0};
     int workspace_calls{0};
     int confirm_calls{0};
     bool throw_on_workspace_pick{false};
@@ -97,6 +100,14 @@ public:
     std::filesystem::path pick_image(const std::filesystem::path&) override {
         ++image_calls;
         return image_path;
+    }
+
+    std::filesystem::path pick_shared_definitions(
+        const std::filesystem::path& initial_directory
+    ) override {
+        ++shared_definitions_calls;
+        last_shared_definitions_directory = initial_directory;
+        return shared_definitions_path;
     }
 
     std::filesystem::path pick_workspace() override {

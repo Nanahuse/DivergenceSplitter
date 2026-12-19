@@ -1,7 +1,9 @@
 #include "divergencesplitter/scenario/editor/document.hpp"
 
 #include <cstddef>
+#include <filesystem>
 #include <optional>
+#include <string>
 #include <system_error>
 #include <utility>
 #include <vector>
@@ -14,6 +16,58 @@ namespace divergencesplitter::scenario_editor {
 namespace {
 
 constexpr std::size_t max_undo_steps = 256;
+
+std::filesystem::path normalized_absolute_path(const std::filesystem::path& path) {
+    std::error_code error;
+    auto absolute = std::filesystem::absolute(path, error);
+    if (error) {
+        return path.lexically_normal();
+    }
+    const auto canonical = std::filesystem::weakly_canonical(absolute, error);
+    return error ? absolute.lexically_normal() : canonical;
+}
+
+bool is_workspace_relative(const std::filesystem::path& relative) {
+    if (relative.empty() || relative.is_absolute() || relative.has_root_name()
+        || relative.has_root_directory()) {
+        return false;
+    }
+    for (const auto& part : relative) {
+        if (part == "..") {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::string shared_definitions_reference(
+    const EditorSession& session,
+    const std::filesystem::path& selected_path
+) {
+    const auto target = normalized_absolute_path(selected_path);
+    const auto workspace_root = !session.workspace_root.empty()
+        ? session.workspace_root
+        : session.path.parent_path();
+    if (!workspace_root.empty()) {
+        const auto root = normalized_absolute_path(workspace_root);
+        const auto relative = target.lexically_relative(root);
+        if (is_workspace_relative(relative)) {
+            const auto generic = relative.generic_u8string();
+            return std::string{generic.begin(), generic.end()};
+        }
+    }
+    return path_to_utf8(target);
+}
+
+void commit_document(EditorSession& session, ScenarioDocument next) {
+    if (session.undo_stack.size() >= max_undo_steps) {
+        session.undo_stack.erase(session.undo_stack.begin());
+    }
+    session.undo_stack.push_back(std::move(session.document));
+    session.document = std::move(next);
+    session.redo_stack.clear();
+    session.dirty = true;
+}
 
 void apply_refreshed_shared_definitions(
     ScenarioDocument& document,
@@ -189,13 +243,31 @@ void apply_editor_command(EditorSession& session, const nlohmann::json& command)
     ScenarioDocument next = session.document;
     detail::mutate_document(next, command);
     validate_scenario_document(next);
-    if (session.undo_stack.size() >= max_undo_steps) {
-        session.undo_stack.erase(session.undo_stack.begin());
+    commit_document(session, std::move(next));
+}
+
+void set_shared_definitions(
+    EditorSession& session,
+    const std::filesystem::path& selected_path
+) {
+    const auto target = normalized_absolute_path(selected_path);
+    const auto reference = shared_definitions_reference(session, target);
+    ScenarioDocument next = session.document;
+    next.shared_definitions = reference;
+    next.external_definitions = detail::load_shared_definitions_file(target);
+    validate_scenario_document(next);
+    commit_document(session, std::move(next));
+}
+
+void clear_shared_definitions(EditorSession& session) {
+    if (!session.document.shared_definitions) {
+        return;
     }
-    session.undo_stack.push_back(std::move(session.document));
-    session.document = std::move(next);
-    session.redo_stack.clear();
-    session.dirty = true;
+    ScenarioDocument next = session.document;
+    next.shared_definitions.reset();
+    next.external_definitions = {};
+    validate_scenario_document(next);
+    commit_document(session, std::move(next));
 }
 
 void undo_editor(EditorSession& session) {

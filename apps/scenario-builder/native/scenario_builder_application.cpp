@@ -18,6 +18,7 @@ using scenario_editor::new_editor_session;
 using scenario_editor::open_editor_session;
 using scenario_editor::path_to_utf8;
 using scenario_editor::save_editor_session;
+using scenario_editor::set_shared_definitions;
 
 }  // namespace
 
@@ -210,6 +211,46 @@ ScenarioBuilderOperationResult ScenarioBuilderApplication::pick_input_image() {
         {"path", path_to_utf8(source)},
         {"url", image_data_url(source)},
     });
+    return result;
+}
+
+ScenarioBuilderOperationResult ScenarioBuilderApplication::pick_shared_definitions() {
+    const std::filesystem::path initial_directory = workspace_.is_open()
+        ? workspace_.root()
+        : (session_.path.empty() ? std::filesystem::path{} : session_.path.parent_path());
+    const auto selected = platform_.pick_shared_definitions(initial_directory);
+    if (selected.empty()) {
+        return {};
+    }
+    ScenarioBuilderOperationResult result;
+    try {
+        EditorSession next = session_;
+        set_shared_definitions(next, selected);
+        json candidate_state = state_for(next, workspace_, true);
+        session_ = std::move(next);
+        result.title = window_title();
+        result.messages.push_back(std::move(candidate_state));
+    } catch (const std::exception& error) {
+        result.messages.push_back(error_message(error.what()));
+    }
+    return result;
+}
+
+ScenarioBuilderOperationResult ScenarioBuilderApplication::clear_shared_definitions() {
+    if (!session_.document.shared_definitions) {
+        return {};
+    }
+    ScenarioBuilderOperationResult result;
+    try {
+        EditorSession next = session_;
+        scenario_editor::clear_shared_definitions(next);
+        json candidate_state = state_for(next, workspace_, true);
+        session_ = std::move(next);
+        result.title = window_title();
+        result.messages.push_back(std::move(candidate_state));
+    } catch (const std::exception& error) {
+        result.messages.push_back(error_message(error.what()));
+    }
     return result;
 }
 

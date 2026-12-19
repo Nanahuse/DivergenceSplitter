@@ -12,6 +12,33 @@ namespace {
 
 using namespace divergencesplitter::test::scenario_builder_helpers;
 
+constexpr const char* shared_definitions_yaml = R"(
+schema_version: 2
+definitions:
+  conditions:
+    wait:
+      parameters:
+        duration: 1s
+      condition:
+        type: elapsed
+        duration: {param: duration}
+  detectors:
+    green:
+      detector:
+        type: color_range
+        lower: [0, 120, 0]
+        upper: [100, 255, 100]
+)";
+
+bool has_definition(const json& state, const char* kind, std::string_view name) {
+    for (const auto& definition : state["document"]["definitions"][kind]) {
+        if (definition["name"].get<std::string>() == name) {
+            return true;
+        }
+    }
+    return false;
+}
+
 TEST(ScenarioEditorBridge, OpenWorkspaceCreatesWorkspaceState) {
     TemporaryDirectory workspace_directory;
     Harness harness;
@@ -378,6 +405,163 @@ TEST(ScenarioEditorBridge, LoadReferenceImageValidatesWorkspaceAndReference) {
     const auto empty = harness.send(json{{"type", "loadReferenceImage"}});
     ASSERT_EQ(empty.messages.size(), 1U);
     EXPECT_EQ(empty.messages[0]["message"], "reference image is empty");
+}
+
+TEST(ScenarioEditorBridge, PickSharedDefinitionsUsesWorkspaceRelativeReference) {
+    TemporaryDirectory workspace_directory;
+    std::filesystem::create_directories(workspace_directory.path() / "shared");
+    const auto shared_file = workspace_directory.path() / "shared" / "definitions.yaml";
+    divergencesplitter::test::write_text(shared_file, shared_definitions_yaml);
+
+    Harness harness;
+    harness.platform.workspace_path = workspace_directory.path();
+    (void)harness.send(json{{"type", "openWorkspace"}});
+    harness.platform.shared_definitions_path = shared_file;
+
+    const auto result = harness.send(json{{"type", "pickSharedDefinitions"}});
+    ASSERT_EQ(result.messages.size(), 1U);
+    const auto& state = result.messages[0];
+    EXPECT_EQ(state["type"], "state");
+    EXPECT_EQ(state["document"]["shared_definitions"], "shared/definitions.yaml");
+    EXPECT_TRUE(state["document"]["dirty"].get<bool>());
+    EXPECT_TRUE(state["canUndo"].get<bool>());
+    EXPECT_TRUE(has_definition(state, "conditions", "wait"));
+    EXPECT_TRUE(has_definition(state, "detectors", "green"));
+    ASSERT_TRUE(result.title.has_value());
+    EXPECT_EQ(*result.title, "Scenario Builder - Untitled *");
+    EXPECT_EQ(harness.platform.shared_definitions_calls, 1);
+    EXPECT_EQ(
+        harness.platform.last_shared_definitions_directory,
+        canonical_path(workspace_directory.path())
+    );
+}
+
+TEST(ScenarioEditorBridge, PickSharedDefinitionsUsesAbsoluteReferenceOutsideWorkspace) {
+    TemporaryDirectory directory;
+    const auto workspace_directory = directory.path() / "workspace";
+    std::filesystem::create_directories(workspace_directory);
+    const auto shared_file = directory.path() / "shared.yaml";
+    divergencesplitter::test::write_text(shared_file, shared_definitions_yaml);
+
+    Harness harness;
+    harness.platform.workspace_path = workspace_directory;
+    (void)harness.send(json{{"type", "openWorkspace"}});
+    harness.platform.shared_definitions_path = shared_file;
+
+    const auto result = harness.send(json{{"type", "pickSharedDefinitions"}});
+    ASSERT_EQ(result.messages.size(), 1U);
+    EXPECT_EQ(result.messages[0]["type"], "state");
+    EXPECT_EQ(
+        result.messages[0]["document"]["shared_definitions"],
+        path_to_utf8(canonical_path(shared_file))
+    );
+    EXPECT_TRUE(has_definition(result.messages[0], "conditions", "wait"));
+}
+
+TEST(ScenarioEditorBridge, PickSharedDefinitionsCancellationKeepsState) {
+    TemporaryDirectory workspace_directory;
+    Harness harness;
+    harness.platform.workspace_path = workspace_directory.path();
+    (void)harness.send(json{{"type", "openWorkspace"}});
+    const auto before = harness.application.state();
+
+    const auto result = harness.send(json{{"type", "pickSharedDefinitions"}});
+    EXPECT_TRUE(result.messages.empty());
+    EXPECT_FALSE(result.title.has_value());
+    EXPECT_EQ(harness.application.state(), before);
+    EXPECT_EQ(harness.platform.shared_definitions_calls, 1);
+    EXPECT_EQ(
+        harness.platform.last_shared_definitions_directory,
+        canonical_path(workspace_directory.path())
+    );
+    EXPECT_FALSE(harness.application.session().dirty);
+}
+
+TEST(ScenarioEditorBridge, PickSharedDefinitionsRejectsInvalidFileKeepsState) {
+    TemporaryDirectory workspace_directory;
+    const auto valid_file = workspace_directory.path() / "shared.yaml";
+    const auto invalid_file = workspace_directory.path() / "broken.yaml";
+    divergencesplitter::test::write_text(valid_file, shared_definitions_yaml);
+    divergencesplitter::test::write_text(
+        invalid_file,
+        "schema_version: 2\ndefinitions: [\n"
+    );
+
+    Harness harness;
+    harness.platform.workspace_path = workspace_directory.path();
+    (void)harness.send(json{{"type", "openWorkspace"}});
+    harness.platform.shared_definitions_path = valid_file;
+    const auto accepted = harness.send(json{{"type", "pickSharedDefinitions"}});
+    ASSERT_EQ(accepted.messages.size(), 1U);
+    ASSERT_EQ(accepted.messages[0]["type"], "state");
+    const auto before = harness.application.state();
+
+    harness.platform.shared_definitions_path = invalid_file;
+    const auto result = harness.send(json{{"type", "pickSharedDefinitions"}});
+    ASSERT_EQ(result.messages.size(), 1U);
+    EXPECT_EQ(result.messages[0]["type"], "error");
+    EXPECT_NE(
+        result.messages[0]["message"].get<std::string>().find("shared definitions"),
+        std::string::npos
+    );
+    EXPECT_FALSE(result.title.has_value());
+    EXPECT_EQ(harness.application.state(), before);
+    ASSERT_TRUE(
+        harness.application.session().document.shared_definitions.has_value()
+    );
+    EXPECT_EQ(
+        *harness.application.session().document.shared_definitions,
+        "shared.yaml"
+    );
+    EXPECT_EQ(harness.application.session().undo_stack.size(), 1U);
+    EXPECT_EQ(harness.platform.shared_definitions_calls, 2);
+}
+
+TEST(ScenarioEditorBridge, ClearSharedDefinitionsIsUndoableAndRedoable) {
+    TemporaryDirectory workspace_directory;
+    const auto shared_file = workspace_directory.path() / "shared.yaml";
+    divergencesplitter::test::write_text(shared_file, shared_definitions_yaml);
+
+    Harness harness;
+    harness.platform.workspace_path = workspace_directory.path();
+    (void)harness.send(json{{"type", "openWorkspace"}});
+
+    const auto no_reference = harness.send(json{{"type", "clearSharedDefinitions"}});
+    EXPECT_TRUE(no_reference.messages.empty());
+    EXPECT_FALSE(no_reference.title.has_value());
+
+    harness.platform.shared_definitions_path = shared_file;
+    const auto selected = harness.send(json{{"type", "pickSharedDefinitions"}});
+    ASSERT_EQ(selected.messages.size(), 1U);
+    ASSERT_EQ(selected.messages[0]["type"], "state");
+
+    const auto cleared = harness.send(json{{"type", "clearSharedDefinitions"}});
+    ASSERT_EQ(cleared.messages.size(), 1U);
+    EXPECT_EQ(cleared.messages[0]["type"], "state");
+    EXPECT_TRUE(cleared.messages[0]["document"]["shared_definitions"].is_null());
+    EXPECT_FALSE(has_definition(cleared.messages[0], "conditions", "wait"));
+    EXPECT_TRUE(cleared.messages[0]["document"]["dirty"].get<bool>());
+    ASSERT_TRUE(cleared.title.has_value());
+    EXPECT_EQ(*cleared.title, "Scenario Builder - Untitled *");
+
+    const auto undone = harness.send(json{
+        {"type", "command"},
+        {"command", json{{"type", "undo"}}},
+    });
+    ASSERT_EQ(undone.messages.size(), 1U);
+    EXPECT_EQ(undone.messages[0]["type"], "state");
+    EXPECT_EQ(undone.messages[0]["document"]["shared_definitions"], "shared.yaml");
+    EXPECT_TRUE(has_definition(undone.messages[0], "conditions", "wait"));
+    EXPECT_TRUE(has_definition(undone.messages[0], "detectors", "green"));
+
+    const auto redone = harness.send(json{
+        {"type", "command"},
+        {"command", json{{"type", "redo"}}},
+    });
+    ASSERT_EQ(redone.messages.size(), 1U);
+    EXPECT_EQ(redone.messages[0]["type"], "state");
+    EXPECT_TRUE(redone.messages[0]["document"]["shared_definitions"].is_null());
+    EXPECT_FALSE(has_definition(redone.messages[0], "conditions", "wait"));
 }
 
 }  // namespace

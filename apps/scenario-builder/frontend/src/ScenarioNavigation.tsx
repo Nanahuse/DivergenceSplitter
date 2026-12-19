@@ -256,6 +256,46 @@ function SplitList({
   );
 }
 
+function SharedDefinitionsSection({ document }: { document: ScenarioDocument }) {
+  const reference = document.shared_definitions;
+  return (
+    <section className="shared-definitions-section">
+      <div className="section-title">
+        <h2>共有定義</h2>
+        {reference ? <span className="override-badge">参照のみ</span> : null}
+      </div>
+      {reference ? (
+        <>
+          <p
+            className="shared-definitions-file"
+            title={reference}
+            aria-label="選択中の共有定義ファイル"
+          >
+            {reference}
+          </p>
+          <p className="muted shared-definitions-hint">
+            このファイルの共通Condition・共通Detectorを参照しています。
+          </p>
+        </>
+      ) : (
+        <p className="muted shared-definitions-empty">
+          共有定義ファイルは選択されていません。
+        </p>
+      )}
+      <div className="shared-definitions-actions">
+        <button onClick={() => sendToHost({ type: "pickSharedDefinitions" })}>
+          {reference ? "ファイルを変更" : "ファイルを選択"}
+        </button>
+        {reference ? (
+          <button onClick={() => sendToHost({ type: "clearSharedDefinitions" })}>
+            解除
+          </button>
+        ) : null}
+      </div>
+    </section>
+  );
+}
+
 export function ScenarioNavigation({
   document,
   workspace,
@@ -314,11 +354,7 @@ export function ScenarioNavigation({
           </p>
         )}
       </section>
-      {document.shared_definitions ? (
-        <p className="muted shared-definitions-hint">
-          共有定義ファイル: {document.shared_definitions}（参照のみ）
-        </p>
-      ) : null}
+      <SharedDefinitionsSection document={document} />
       <DefinitionList
         kind="condition"
         definitions={document.definitions.conditions}

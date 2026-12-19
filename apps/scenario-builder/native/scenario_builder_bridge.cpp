@@ -87,6 +87,10 @@ ScenarioBuilderBridgeResult ScenarioBuilderBridge::handle_message(std::string_vi
             operation = application_.add_asset();
         } else if (type == "pickInputImage") {
             operation = application_.pick_input_image();
+        } else if (type == "pickSharedDefinitions") {
+            operation = application_.pick_shared_definitions();
+        } else if (type == "clearSharedDefinitions") {
+            operation = application_.clear_shared_definitions();
         } else if (type == "loadReferenceImage") {
             operation = application_.load_reference_image(
                 message.value("reference", std::string{})

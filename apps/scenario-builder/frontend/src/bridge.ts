@@ -11,7 +11,8 @@ interface WebView2Api {
 type HostRequest =
   | {
       type: "ready" | "new" | "open" | "save" | "saveAs" | "openWorkspace"
-        | "addAsset" | "pickInputImage";
+        | "addAsset" | "pickInputImage" | "pickSharedDefinitions"
+        | "clearSharedDefinitions";
     }
   | { type: "openScenario"; name: string }
   | { type: "loadReferenceImage"; reference: string }
