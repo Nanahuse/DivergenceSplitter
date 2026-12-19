@@ -13,6 +13,7 @@
 #include "divergencesplitter/detector/detectors.hpp"
 #include "divergencesplitter/runtime/session.hpp"
 #include "divergencesplitter/runtime/scenario_runtime.hpp"
+#include "divergencesplitter/text.hpp"
 #include "test_filesystem.hpp"
 #include "test_support.hpp"
 
@@ -1113,6 +1114,91 @@ splits:
     ASSERT_EQ(loaded.scenario.splits.size(), 1U);
     ASSERT_TRUE(loaded.scenario.splits[0].has_value());
     ASSERT_EQ(loaded.scenario.splits[0]->size(), 1U);
+}
+
+TEST(ScenarioLoader, ProfileLoadsReferencedSharedDefinitionsWithParameterOverrides) {
+    TemporaryDirectory directory;
+    std::filesystem::create_directories(directory.path() / "shared");
+    std::filesystem::create_directories(directory.path() / "scenarios");
+    write_text(directory.path() / "shared" / "common.yaml", R"(
+schema_version: 2
+definitions:
+  conditions:
+    wait:
+      parameters:
+        duration: 1s
+      condition:
+        type: elapsed
+        duration: {param: duration}
+)");
+    const auto path = directory.path() / "scenarios" / "scenario.yaml";
+    write_text(path, R"(
+schema_version: 2
+shared_definitions: ../shared/common.yaml
+start_condition:
+  use: wait
+  with:
+    duration: 5s
+splits: []
+)");
+    const VideoSourceConfiguration source{
+        path_to_utf8(directory.path() / "input.mp4"), {},
+    };
+    const auto loaded = load_profile_scenario(path, source);
+    ASSERT_TRUE(loaded.scenario.start_condition);
+    const cv::Mat image(1, 1, CV_8UC3, cv::Scalar::all(0));
+    const auto evaluate_at = [&](std::chrono::seconds elapsed) {
+        const MonotonicTime timestamp{
+            std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count(),
+        };
+        FrameContext context{Frame{image, timestamp}, timestamp};
+        return loaded.scenario.start_condition->evaluate(context);
+    };
+    using namespace std::chrono_literals;
+    EXPECT_EQ(evaluate_at(0s), false);
+    EXPECT_EQ(evaluate_at(4s), false);
+    EXPECT_EQ(evaluate_at(5s), true);
+}
+
+TEST(ScenarioLoader, RuntimeRejectsInvalidReferencedSharedDefinitionsBeforeStarting) {
+    TemporaryDirectory directory;
+    std::filesystem::create_directories(directory.path() / "scenarios");
+    const auto shared_path = directory.path() / "shared.yaml";
+    write_text(shared_path, "schema_version: 2\nunknown: value\n");
+    const auto path = directory.path() / "scenarios" / "scenario.yaml";
+    write_text(path, R"(
+schema_version: 2
+shared_definitions: ../shared.yaml
+start_condition: {type: elapsed, duration: 1s}
+splits: []
+)");
+    Profile profile;
+    profile.instances.push_back({{54000}, path_to_utf8(path)});
+    profile.source = VideoSourceConfiguration{"", {}};
+
+    try {
+        (void)load_profile_scenario(path, profile.source);
+        FAIL() << "expected ConfigurationError";
+    } catch (const ConfigurationError& error) {
+        EXPECT_NE(std::string{error.what()}.find("shared definitions"), std::string::npos);
+    }
+
+    Session session;
+    try {
+        session.apply_profile(profile, AppSettings{});
+        FAIL() << "expected ConfigurationError";
+    } catch (const ConfigurationError& error) {
+        EXPECT_NE(std::string{error.what()}.find("shared definitions"), std::string::npos);
+    }
+    EXPECT_FALSE(session.running());
+
+    std::filesystem::remove(shared_path);
+    try {
+        (void)load_profile_scenario(path, profile.source);
+        FAIL() << "expected ConfigurationError";
+    } catch (const ConfigurationError& error) {
+        EXPECT_NE(std::string{error.what()}.find("shared definitions file"), std::string::npos);
+    }
 }
 
 TEST(ScenarioLoader, RejectsInvalidReferencedSharedDefinitions) {
