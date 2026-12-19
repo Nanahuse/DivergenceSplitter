@@ -176,6 +176,12 @@ function editorState({
   splitIds,
   shared = null,
   definitions = { conditions: [], detectors: [] },
+  startCondition = null,
+  startResolved = null,
+  resetCondition = null,
+  resetResolved = null,
+  incompleteCondition = null,
+  incompleteResolved = null,
   canUndo = false,
   canRedo = false,
   requestId,
@@ -193,12 +199,12 @@ function editorState({
       extra_root: {},
       condition_usages: [],
       definitions,
-      start_condition: null,
-      start_condition_resolved: null,
-      reset_condition: null,
-      reset_condition_resolved: null,
-      incomplete_condition: null,
-      incomplete_condition_resolved: null,
+      start_condition: startCondition,
+      start_condition_resolved: startResolved,
+      reset_condition: resetCondition,
+      reset_condition_resolved: resetResolved,
+      incomplete_condition: incompleteCondition,
+      incomplete_condition_resolved: incompleteResolved,
       splits: splits.map((split) =>
         typeof split === "string" ? { name: split, rules: [] } : split),
       ...(splitIds === undefined ? {} : { split_ids: splitIds }),
@@ -212,12 +218,17 @@ function splitNames(harness) {
   return harness.current.state.document.splits.map((split) => split.name);
 }
 
-function conditionDefinition(name, external = false) {
+function conditionDefinition(
+  name,
+  external = false,
+  condition = { type: "elapsed", duration: "1s" },
+  conditionResolved = condition,
+) {
   return {
     name,
     parameters: [],
-    condition: { type: "elapsed", duration: "1s" },
-    condition_resolved: { type: "elapsed", duration: "1s" },
+    condition,
+    condition_resolved: conditionResolved,
     read_only: external,
     external,
   };
@@ -529,6 +540,140 @@ test("shared-file replacement preserves or removes selected resolved-root childr
       } finally {
         harness.unmount();
       }
+    }
+  }
+});
+
+test("shared-file replacement preserves or removes selected special condition children", () => {
+  const firstChild = { type: "elapsed", duration: "1s" };
+  const secondChild = { type: "elapsed", duration: "2s" };
+  const children = [firstChild, secondChild];
+  const fullRoot = { type: "all", conditions: children };
+  const reducedRoot = { type: "all", conditions: [firstChild] };
+  const fields = {
+    start_condition: ["startCondition", "startResolved"],
+    reset_condition: ["resetCondition", "resetResolved"],
+    incomplete_condition: ["incompleteCondition", "incompleteResolved"],
+  };
+  const scenarios = [
+    { name: "preserved", resolved: fullRoot, removed: false },
+    { name: "removed", resolved: reducedRoot, removed: true },
+  ];
+
+  for (const [name, [conditionField, resolvedField]] of Object.entries(fields)) {
+    const selection = { kind: "special", name };
+    const rootPath = [name];
+    const selectedPath = [...rootPath, "conditions", 1];
+    for (const scenario of scenarios) {
+      const harness = createEditorSessionHarness();
+      try {
+        harness.send(editorState({
+          shared: "shared.yaml",
+          [conditionField]: { use: "timed" },
+          [resolvedField]: fullRoot,
+        }));
+        harness.current.select(selection, selectedPath);
+        harness.flush();
+        assert.deepEqual(
+          harness.current.selectedPath,
+          selectedPath,
+          `${name} ${scenario.name} before`,
+        );
+
+        harness.posted.length = 0;
+        harness.current.pickSharedDefinitions();
+        const requestId = assertPostedRequest(harness, {
+          type: "pickSharedDefinitions",
+        }, `${name} ${scenario.name}`);
+        harness.send(editorState({
+          shared: "replacement.yaml",
+          [conditionField]: { use: "timed" },
+          [resolvedField]: scenario.resolved,
+          requestId,
+        }));
+
+        const expectedPath = scenario.removed ? rootPath : selectedPath;
+        assert.deepEqual(harness.current.selection, selection, `${name} ${scenario.name} selection`);
+        assert.deepEqual(harness.current.selectedPath, expectedPath, `${name} ${scenario.name} path`);
+      } finally {
+        harness.unmount();
+      }
+    }
+  }
+});
+
+test("shared-file replacement reconciles same-name external definition children", () => {
+  const firstChild = { type: "elapsed", duration: "1s" };
+  const secondChild = { type: "elapsed", duration: "2s" };
+  const fullRoot = { type: "all", conditions: [firstChild, secondChild] };
+  const reducedRoot = { type: "all", conditions: [firstChild] };
+  const scenarios = [
+    { name: "preserved", condition: fullRoot, resolved: fullRoot, removed: false },
+    { name: "removed", condition: reducedRoot, resolved: reducedRoot, removed: true },
+    {
+      name: "raw tree removed while resolved tree keeps child",
+      condition: reducedRoot,
+      resolved: fullRoot,
+      removed: true,
+    },
+    {
+      name: "raw tree keeps child while resolved tree removes it",
+      condition: fullRoot,
+      resolved: reducedRoot,
+      removed: false,
+    },
+  ];
+  const selection = { kind: "condition-definition", name: "external_condition" };
+  const rootPath = ["definitions", "conditions", "external_condition"];
+  const selectedPath = [...rootPath, "conditions", 1];
+
+  for (const scenario of scenarios) {
+    const harness = createEditorSessionHarness();
+    try {
+      harness.send(editorState({
+        shared: "shared.yaml",
+        definitions: {
+          conditions: [conditionDefinition(
+            "external_condition",
+            true,
+            fullRoot,
+            fullRoot,
+          )],
+          detectors: [],
+        },
+      }));
+      harness.current.select(selection, selectedPath);
+      harness.flush();
+      assert.deepEqual(
+        harness.current.selectedPath,
+        selectedPath,
+        `${scenario.name} before`,
+      );
+
+      harness.posted.length = 0;
+      harness.current.pickSharedDefinitions();
+      const requestId = assertPostedRequest(harness, {
+        type: "pickSharedDefinitions",
+      }, scenario.name);
+      harness.send(editorState({
+        shared: "replacement.yaml",
+        definitions: {
+          conditions: [conditionDefinition(
+            "external_condition",
+            true,
+            scenario.condition,
+            scenario.resolved,
+          )],
+          detectors: [],
+        },
+        requestId,
+      }));
+
+      const expectedPath = scenario.removed ? rootPath : selectedPath;
+      assert.deepEqual(harness.current.selection, selection, `${scenario.name} selection`);
+      assert.deepEqual(harness.current.selectedPath, expectedPath, `${scenario.name} path`);
+    } finally {
+      harness.unmount();
     }
   }
 });

@@ -122,7 +122,7 @@ export function useEditorSession() {
             ? reconcileSelectedConditionPath(
                 current.selection,
                 current.selectedPath,
-                nextState.document.splits,
+                nextState.document,
               )
             : adjustSelectionForSplitStateChange(
                 current.selection,
@@ -132,6 +132,7 @@ export function useEditorSession() {
                 previousState.document.split_ids,
                 nextState.document.split_ids,
                 pending.action === "command" ? pending.mutation : undefined,
+                nextState.document,
               );
           if (next.selection !== current.selection || next.selectedPath !== current.selectedPath) {
             select(next.selection, next.selectedPath);

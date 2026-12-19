@@ -1,4 +1,11 @@
-import { isSharedUse, type JsonValue, type Path, type ScenarioDocument } from "./model.ts";
+import {
+  conditionAtPath,
+  isSharedUse,
+  resolvedRootAtPath,
+  type JsonValue,
+  type Path,
+  type ScenarioDocument,
+} from "./model.ts";
 
 export type SpecialCondition =
   | "start_condition"
@@ -411,7 +418,9 @@ function displayedConditionRoot(
 
 function conditionRootForSelection(
   selection: Selection,
+  rootPath: Path,
   splits: readonly Split[],
+  document?: ScenarioDocument,
 ): JsonValue | undefined {
   if (!selection) {
     return undefined;
@@ -424,6 +433,21 @@ function conditionRootForSelection(
       splits[selection.split]?.rules[selection.rule]?.sequence?.[selection.step],
     );
   }
+  if (selection.kind === "special") {
+    if (!document) {
+      return undefined;
+    }
+    return displayedConditionRoot({
+      condition: conditionAtPath(document, rootPath),
+      condition_resolved: resolvedRootAtPath(document, rootPath),
+    });
+  }
+  if (selection.kind === "condition-definition") {
+    if (!document) {
+      return undefined;
+    }
+    return conditionAtPath(document, rootPath);
+  }
   return undefined;
 }
 
@@ -431,20 +455,28 @@ function normalizeSelectedConditionPath(
   selection: Selection,
   selectedPath: Path | null,
   splits: readonly Split[],
+  document?: ScenarioDocument,
 ): Path | null {
   if (!selectedPath
       || !selection
-      || (selection.kind !== "rule" && selection.kind !== "sequence-rule")) {
+      || (selection.kind !== "rule"
+        && selection.kind !== "sequence-rule"
+        && selection.kind !== "special"
+        && selection.kind !== "condition-definition")) {
     return selectedPath;
   }
   const rootPath = selectionPath(selection);
   if (!rootPath) {
     return selectedPath;
   }
+  if (!document
+      && (selection.kind === "special" || selection.kind === "condition-definition")) {
+    return selectedPath;
+  }
   if (!pathStartsWith(selectedPath, rootPath)) {
     return rootPath;
   }
-  const conditionRoot = conditionRootForSelection(selection, splits);
+  const conditionRoot = conditionRootForSelection(selection, rootPath, splits, document);
   const relative = selectedPath.slice(rootPath.length);
   if (jsonPathExists(conditionRoot, relative)) {
     return selectedPath;
@@ -466,6 +498,7 @@ export function adjustSelectionForSplitStateChange(
   previousSplitIds?: readonly number[] | null,
   nextSplitIds?: readonly number[] | null,
   fallbackMutation?: SplitMutation | null,
+  nextDocument?: ScenarioDocument,
 ): { selection: Selection; selectedPath: Path | null } {
   let adjusted: { selection: Selection; selectedPath: Path | null };
   if (validSplitIds(previousSplits, previousSplitIds)
@@ -497,6 +530,7 @@ export function adjustSelectionForSplitStateChange(
       adjusted.selection,
       adjusted.selectedPath,
       nextSplits,
+      nextDocument,
     ),
   };
 }
@@ -504,10 +538,33 @@ export function adjustSelectionForSplitStateChange(
 export function reconcileSelectedConditionPath(
   selection: Selection,
   selectedPath: Path | null,
+  document: ScenarioDocument,
+): { selection: Selection; selectedPath: Path | null };
+export function reconcileSelectedConditionPath(
+  selection: Selection,
+  selectedPath: Path | null,
   splits: readonly Split[],
+  document?: ScenarioDocument,
+): { selection: Selection; selectedPath: Path | null };
+export function reconcileSelectedConditionPath(
+  selection: Selection,
+  selectedPath: Path | null,
+  splitsOrDocument: readonly Split[] | ScenarioDocument,
+  document?: ScenarioDocument,
 ): { selection: Selection; selectedPath: Path | null } {
+  const splits = Array.isArray(splitsOrDocument)
+    ? splitsOrDocument as readonly Split[]
+    : (splitsOrDocument as ScenarioDocument).splits;
+  const nextDocument = Array.isArray(splitsOrDocument)
+    ? document
+    : splitsOrDocument as ScenarioDocument;
   return {
     selection,
-    selectedPath: normalizeSelectedConditionPath(selection, selectedPath, splits),
+    selectedPath: normalizeSelectedConditionPath(
+      selection,
+      selectedPath,
+      splits,
+      nextDocument,
+    ),
   };
 }

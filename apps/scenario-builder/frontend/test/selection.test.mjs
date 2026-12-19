@@ -7,6 +7,7 @@ import {
   adjustSelectionForSplitStateChange,
   inferSplitMutation,
   inverseSplitMutation,
+  reconcileSelectedConditionPath,
   selectedSplitIndex,
 } from "../src/selection.ts";
 
@@ -425,4 +426,141 @@ test("validates selected children against resolved shared rule trees", () => {
     );
     assert.deepEqual(removed.selectedPath, rootPath, `${kind} removed`);
   }
+});
+
+function scenarioDocument({
+  conditions = [],
+  start_condition = null,
+  start_condition_resolved = null,
+  reset_condition = null,
+  reset_condition_resolved = null,
+  incomplete_condition = null,
+  incomplete_condition_resolved = null,
+} = {}) {
+  return {
+    path: "",
+    dirty: false,
+    shared_definitions: "shared.yaml",
+    extra_root: {},
+    condition_usages: [],
+    definitions: { conditions, detectors: [] },
+    start_condition,
+    start_condition_resolved,
+    reset_condition,
+    reset_condition_resolved,
+    incomplete_condition,
+    incomplete_condition_resolved,
+    splits: [],
+    split_ids: [],
+  };
+}
+
+function externalConditionDefinition(name, condition, conditionResolved = condition) {
+  return {
+    name,
+    parameters: [],
+    condition,
+    condition_resolved: conditionResolved,
+    read_only: true,
+    external: true,
+  };
+}
+
+test("reconciles selected children against displayed special and definition trees", () => {
+  const firstChild = { type: "elapsed", duration: "1s" };
+  const secondChild = { type: "elapsed", duration: "2s" };
+  const fullRoot = { type: "all", conditions: [firstChild, secondChild] };
+  const reducedRoot = { type: "all", conditions: [firstChild] };
+  const changedFirstChild = {
+    type: "all",
+    conditions: [{ type: "elapsed" }, secondChild],
+  };
+
+  for (const name of ["start_condition", "reset_condition", "incomplete_condition"]) {
+    const resolvedField = `${name}_resolved`;
+    const selection = { kind: "special", name };
+    const rootPath = [name];
+    const selectedPath = [...rootPath, "conditions", 1];
+
+    const preserved = reconcileSelectedConditionPath(
+      selection,
+      selectedPath,
+      scenarioDocument({
+        [name]: { use: "timed" },
+        [resolvedField]: fullRoot,
+      }),
+    );
+    assert.deepEqual(preserved.selectedPath, selectedPath, `${name} preserved`);
+
+    const removed = reconcileSelectedConditionPath(
+      selection,
+      selectedPath,
+      scenarioDocument({
+        [name]: { use: "timed" },
+        [resolvedField]: reducedRoot,
+      }),
+    );
+    assert.deepEqual(removed.selectedPath, rootPath, `${name} removed`);
+
+    const nested = reconcileSelectedConditionPath(
+      selection,
+      [...rootPath, "conditions", 0, "duration"],
+      scenarioDocument({
+        [name]: { use: "timed" },
+        [resolvedField]: changedFirstChild,
+      }),
+    );
+    assert.deepEqual(
+      nested.selectedPath,
+      [...rootPath, "conditions", 0],
+      `${name} nearest surviving condition`,
+    );
+  }
+
+  const selection = { kind: "condition-definition", name: "external_condition" };
+  const rootPath = ["definitions", "conditions", "external_condition"];
+  const selectedPath = [...rootPath, "conditions", 1];
+
+  const preserved = reconcileSelectedConditionPath(
+    selection,
+    selectedPath,
+    scenarioDocument({
+      conditions: [externalConditionDefinition(
+        "external_condition",
+        fullRoot,
+        reducedRoot,
+      )],
+    }),
+  );
+  assert.deepEqual(preserved.selectedPath, selectedPath, "raw tree preserved");
+
+  const removed = reconcileSelectedConditionPath(
+    selection,
+    selectedPath,
+    scenarioDocument({
+      conditions: [externalConditionDefinition(
+        "external_condition",
+        reducedRoot,
+        fullRoot,
+      )],
+    }),
+  );
+  assert.deepEqual(removed.selectedPath, rootPath, "raw tree removed");
+
+  const nested = reconcileSelectedConditionPath(
+    selection,
+    [...rootPath, "conditions", 0, "duration"],
+    scenarioDocument({
+      conditions: [externalConditionDefinition(
+        "external_condition",
+        changedFirstChild,
+        fullRoot,
+      )],
+    }),
+  );
+  assert.deepEqual(
+    nested.selectedPath,
+    [...rootPath, "conditions", 0],
+    "raw tree nearest surviving condition",
+  );
 });
