@@ -1015,6 +1015,163 @@ definitions:
     EXPECT_EQ(scalar_setting(*saved_detector, "reference"), "Asset/ok.png");
 }
 
+TEST(ScenarioEditorSharedDefinitions, DropsIncompatibleUndoSnapshotWhenSaveRefreshesDefinitions)
+{
+    TemporaryDirectory directory;
+    const auto shared_file = directory.path() / "shared.yaml";
+    const auto scenario_file = directory.path() / "scenario.yaml";
+    write_text(shared_file, R"(
+schema_version: 2
+definitions:
+  conditions:
+    wait:
+      parameters:
+        duration: 5s
+      condition:
+        type: elapsed
+        duration: {param: duration}
+)");
+    write_text(scenario_file, R"(
+schema_version: 2
+shared_definitions: shared.yaml
+start_condition: {type: elapsed, duration: 1s}
+splits: []
+)");
+    auto session = open_editor_session(scenario_file);
+    apply_editor_command(session, nlohmann::json{
+        {"type", "set_value"},
+        {"path", path({"start_condition", "duration"})},
+        {"value", "2s"},
+    });
+    apply_editor_command(session, nlohmann::json{
+        {"type", "use_condition"},
+        {"path", path({"start_condition"})},
+        {"name", "wait"},
+    });
+    apply_editor_command(session, nlohmann::json{
+        {"type", "inline_condition"},
+        {"path", path({"start_condition"})},
+    });
+    apply_editor_command(session, nlohmann::json{
+        {"type", "set_value"},
+        {"path", path({"start_condition", "duration"})},
+        {"value", "4s"},
+    });
+
+    write_text(shared_file, R"(
+schema_version: 2
+definitions:
+  conditions:
+    fallback:
+      condition:
+        type: elapsed
+        duration: 1s
+)");
+    EXPECT_NO_THROW(save_editor_session(session, scenario_file));
+    EXPECT_FALSE(session.dirty);
+    EXPECT_EQ(session.undo_stack.size(), 3U);
+
+    const auto current_duration = [&]() {
+        return scalar_setting(
+            resolved_condition(session.document, session.document.start_condition->value),
+            "duration"
+        );
+    };
+    EXPECT_NO_THROW((void)editor_state_json(session));
+    const auto state = editor_state_json(session);
+    EXPECT_TRUE(state["canUndo"]);
+    EXPECT_FALSE(state["canRedo"]);
+
+    apply_editor_command(session, nlohmann::json{{"type", "undo"}});
+    EXPECT_EQ(current_duration(), "5s");
+    EXPECT_NO_THROW((void)editor_state_json(session));
+    apply_editor_command(session, nlohmann::json{{"type", "undo"}});
+    EXPECT_EQ(current_duration(), "2s");
+    apply_editor_command(session, nlohmann::json{{"type", "undo"}});
+    EXPECT_EQ(current_duration(), "1s");
+    EXPECT_NO_THROW((void)editor_state_json(session));
+    EXPECT_THROW(
+        apply_editor_command(session, nlohmann::json{{"type", "undo"}}),
+        ScenarioEditorError
+    );
+}
+
+TEST(ScenarioEditorSharedDefinitions, DropsIncompatibleRedoSnapshotWhenSaveRefreshesDefinitions)
+{
+    TemporaryDirectory directory;
+    const auto shared_file = directory.path() / "shared.yaml";
+    const auto scenario_file = directory.path() / "scenario.yaml";
+    write_text(shared_file, R"(
+schema_version: 2
+definitions:
+  conditions:
+    wait:
+      parameters:
+        duration: 5s
+      condition:
+        type: elapsed
+        duration: {param: duration}
+)");
+    write_text(scenario_file, R"(
+schema_version: 2
+shared_definitions: shared.yaml
+start_condition: {type: elapsed, duration: 1s}
+splits: []
+)");
+    auto session = open_editor_session(scenario_file);
+    apply_editor_command(session, nlohmann::json{
+        {"type", "set_value"},
+        {"path", path({"start_condition", "duration"})},
+        {"value", "2s"},
+    });
+    apply_editor_command(session, nlohmann::json{
+        {"type", "use_condition"},
+        {"path", path({"start_condition"})},
+        {"name", "wait"},
+    });
+    apply_editor_command(session, nlohmann::json{
+        {"type", "inline_condition"},
+        {"path", path({"start_condition"})},
+    });
+    apply_editor_command(session, nlohmann::json{{"type", "undo"}});
+    apply_editor_command(session, nlohmann::json{{"type", "undo"}});
+    ASSERT_EQ(session.redo_stack.size(), 2U);
+
+    write_text(shared_file, R"(
+schema_version: 2
+definitions:
+  conditions:
+    fallback:
+      condition:
+        type: elapsed
+        duration: 1s
+)");
+    EXPECT_NO_THROW(save_editor_session(session, scenario_file));
+    EXPECT_FALSE(session.dirty);
+    EXPECT_EQ(session.redo_stack.size(), 1U);
+
+    const auto current_duration = [&]() {
+        return scalar_setting(
+            resolved_condition(session.document, session.document.start_condition->value),
+            "duration"
+        );
+    };
+    EXPECT_EQ(current_duration(), "2s");
+    EXPECT_NO_THROW((void)editor_state_json(session));
+    const auto state = editor_state_json(session);
+    EXPECT_TRUE(state["canUndo"]);
+    EXPECT_TRUE(state["canRedo"]);
+
+    apply_editor_command(session, nlohmann::json{{"type", "redo"}});
+    EXPECT_EQ(current_duration(), "5s");
+    EXPECT_NO_THROW((void)editor_state_json(session));
+    EXPECT_FALSE(editor_state_json(session)["canRedo"]);
+    EXPECT_THROW(
+        apply_editor_command(session, nlohmann::json{{"type", "redo"}}),
+        ScenarioEditorError
+    );
+}
+
 TEST(ScenarioEditorSharedDefinitions, RejectsSavingOverSharedDefinitionsThroughEquivalentPath) {
     TemporaryDirectory directory;
     const auto shared_file = directory.path() / "shared.yaml";

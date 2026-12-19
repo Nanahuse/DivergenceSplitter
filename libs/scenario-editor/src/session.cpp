@@ -1,9 +1,11 @@
 #include "divergencesplitter/scenario/editor/document.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <optional>
 #include <system_error>
 #include <utility>
+#include <vector>
 
 #include "divergencesplitter/scenario/editor/workspace.hpp"
 #include "editor_detail.hpp"
@@ -20,6 +22,28 @@ void apply_refreshed_shared_definitions(
 ) {
     document.shared_definitions = refreshed.shared_definitions;
     document.external_definitions = refreshed.external_definitions;
+}
+
+bool adopts_refreshed_shared_definitions(
+    ScenarioDocument& document,
+    const ScenarioDocument& refreshed
+) {
+    apply_refreshed_shared_definitions(document, refreshed);
+    try {
+        validate_scenario_document(document);
+        return true;
+    } catch (const ScenarioEditorError&) {
+        return false;
+    }
+}
+
+void retain_compatible_history(
+    std::vector<ScenarioDocument>& history,
+    const ScenarioDocument& refreshed
+) {
+    std::erase_if(history, [&](ScenarioDocument& document) {
+        return !adopts_refreshed_shared_definitions(document, refreshed);
+    });
 }
 
 void validate_asset_references(
@@ -208,12 +232,8 @@ void save_editor_session(EditorSession& session, const std::filesystem::path& pa
     }
     detail::save_prepared_scenario_document(current, path);
     session.document = current;
-    for (auto& document : session.undo_stack) {
-        apply_refreshed_shared_definitions(document, current);
-    }
-    for (auto& document : session.redo_stack) {
-        apply_refreshed_shared_definitions(document, current);
-    }
+    retain_compatible_history(session.undo_stack, current);
+    retain_compatible_history(session.redo_stack, current);
     session.path = path;
     session.dirty = false;
 }
