@@ -1,5 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { isWebViewHost, listenToHost, sendCommand, sendToHost } from "./bridge.ts";
+import {
+  isWebViewHost,
+  listenToHost,
+  reserveHostRequestId,
+  sendCommand,
+  sendToHost,
+} from "./bridge.ts";
 import { isStatePublicationError } from "./hostError.ts";
 import {
   emptyDemoState,
@@ -11,7 +17,7 @@ import {
 } from "./model.ts";
 import {
   adjustSelectionForSplitMutation,
-  inverseSplitMutation,
+  inferSplitMutation,
   selectionPath,
   splitMutationForCommand,
   type Selection,
@@ -19,13 +25,14 @@ import {
 } from "./selection.ts";
 
 type PendingCommand =
-  | { action: "command"; mutation: SplitMutation | null }
-  | { action: "shared-definitions" }
-  | { action: "undo" | "redo" };
+  | { action: "command"; mutation: SplitMutation | null; requestId: number }
+  | { action: "shared-definitions"; requestId: number }
+  | { action: "undo" | "redo"; requestId: number };
 
 type PendingRename = {
   kind: "condition-definition" | "detector-definition";
   to: string;
+  requestId: number;
 };
 
 interface EditorSelection {
@@ -49,8 +56,7 @@ export function useEditorSession() {
   const pendingAsset = useRef<((asset: string) => void) | null>(null);
   const pendingRename = useRef<PendingRename | null>(null);
   const pendingCommands = useRef<PendingCommand[]>([]);
-  const undoHistory = useRef<(SplitMutation | null)[]>([]);
-  const redoHistory = useRef<(SplitMutation | null)[]>([]);
+  const stateRef = useRef<EditorState | null>(state);
 
   const select = useCallback((selection: Selection, selectedPath = selectionPath(selection)) => {
     const next = { selection, selectedPath };
@@ -63,29 +69,34 @@ export function useEditorSession() {
   }, [select]);
 
   useEffect(() => {
+    const consumePendingCommand = (requestId?: number): PendingCommand | null => {
+      const pending = pendingCommands.current;
+      if (requestId === undefined) {
+        return pending.shift() ?? null;
+      }
+      const index = pending.findIndex((entry) => entry.requestId === requestId);
+      if (index === -1) {
+        return null;
+      }
+      return pending.splice(index, 1)[0];
+    };
+
     const detach = listenToHost({
-      onState(nextState) {
-        const pending = pendingCommands.current.shift();
+      onState(nextState, requestId) {
+        const pending = consumePendingCommand(requestId);
+        const previousState = stateRef.current;
         let mutation: SplitMutation | null | undefined;
         if (pending?.action === "command") {
           mutation = pending.mutation;
-          undoHistory.current.push(mutation);
-          redoHistory.current = [];
         } else if (pending?.action === "shared-definitions") {
           mutation = null;
-          undoHistory.current.push(null);
-          redoHistory.current = [];
-        } else if (pending?.action === "undo") {
-          const entry = undoHistory.current.pop();
-          if (entry !== undefined) {
-            redoHistory.current.push(entry);
-            mutation = entry && inverseSplitMutation(entry);
-          }
-        } else if (pending?.action === "redo") {
-          mutation = redoHistory.current.pop();
-          if (mutation !== undefined) {
-            undoHistory.current.push(mutation);
-          }
+        } else if (pending?.action === "undo" || pending?.action === "redo") {
+          mutation = previousState
+            ? inferSplitMutation(
+                previousState.document.splits,
+                nextState.document.splits,
+              )
+            : null;
         }
 
         if (mutation) {
@@ -100,13 +111,8 @@ export function useEditorSession() {
             select(next.selection, next.selectedPath);
           }
         }
-        if (!nextState.canUndo && !nextState.canRedo && pendingCommands.current.length === 0) {
-          undoHistory.current = [];
-          redoHistory.current = [];
-        }
-
         const rename = pendingRename.current;
-        if (rename) {
+        if (rename && (requestId === undefined || rename.requestId === requestId)) {
           const definitions = rename.kind === "condition-definition"
             ? nextState.document.definitions.conditions
             : nextState.document.definitions.detectors;
@@ -115,20 +121,33 @@ export function useEditorSession() {
             select({ kind: rename.kind, name: rename.to });
           }
         }
+        stateRef.current = nextState;
         setState(nextState);
         setError(nextState.warning ?? null);
       },
-      onError(hostError) {
+      onError(hostError, requestId) {
         if (!isStatePublicationError(hostError)) {
           pendingAsset.current = null;
         }
-        pendingRename.current = null;
-        pendingCommands.current.shift();
+        const rename = pendingRename.current;
+        if (requestId === undefined || (rename && rename.requestId === requestId)) {
+          pendingRename.current = null;
+        }
+        consumePendingCommand(requestId);
         setError(hostError.message);
       },
-      onCancelled() {
-        if (pendingCommands.current[0]?.action === "shared-definitions") {
-          pendingCommands.current.shift();
+      onCancelled(requestId) {
+        const pending = pendingCommands.current;
+        if (requestId === undefined) {
+          if (pending[0]?.action === "shared-definitions") {
+            pending.shift();
+          }
+          return;
+        }
+        const index = pending.findIndex((entry) =>
+          entry.requestId === requestId && entry.action === "shared-definitions");
+        if (index !== -1) {
+          pending.splice(index, 1);
         }
       },
       onAssetAdded(asset) {
@@ -169,29 +188,33 @@ export function useEditorSession() {
 
   const runCommand = useCallback((command: Record<string, unknown>) => {
     if (preview) {
-      return;
+      return undefined;
     }
     const action = command.type;
+    const requestId = reserveHostRequestId();
     pendingCommands.current.push(action === "undo" || action === "redo"
-      ? { action }
-      : { action: "command", mutation: splitMutationForCommand(command) });
-    sendCommand(command);
+      ? { action, requestId }
+      : { action: "command", mutation: splitMutationForCommand(command), requestId });
+    sendCommand(command, requestId);
+    return requestId;
   }, [preview]);
 
   const pickSharedDefinitions = useCallback(() => {
     if (preview) {
       return;
     }
-    pendingCommands.current.push({ action: "shared-definitions" });
-    sendToHost({ type: "pickSharedDefinitions" });
+    const requestId = reserveHostRequestId();
+    pendingCommands.current.push({ action: "shared-definitions", requestId });
+    sendToHost({ type: "pickSharedDefinitions" }, requestId);
   }, [preview]);
 
   const clearSharedDefinitions = useCallback(() => {
     if (preview) {
       return;
     }
-    pendingCommands.current.push({ action: "shared-definitions" });
-    sendToHost({ type: "clearSharedDefinitions" });
+    const requestId = reserveHostRequestId();
+    pendingCommands.current.push({ action: "shared-definitions", requestId });
+    sendToHost({ type: "clearSharedDefinitions" }, requestId);
   }, [preview]);
 
   const requestRenameDefinition = useCallback((kind: DefinitionKind, from: string, to: string) => {
@@ -204,15 +227,18 @@ export function useEditorSession() {
     if (isDefinitionReadOnly(definitions?.find((item) => item.name === from))) {
       return;
     }
-    pendingRename.current = {
-      kind: kind === "condition" ? "condition-definition" : "detector-definition",
-      to,
-    };
-    runCommand({
+    const requestId = runCommand({
       type: kind === "condition" ? "rename_condition_definition" : "rename_detector_definition",
       from,
       to,
     });
+    if (requestId !== undefined) {
+      pendingRename.current = {
+        kind: kind === "condition" ? "condition-definition" : "detector-definition",
+        to,
+        requestId,
+      };
+    }
   }, [preview, runCommand, state]);
 
   const addAsset = useCallback((apply: (asset: string) => void) => {

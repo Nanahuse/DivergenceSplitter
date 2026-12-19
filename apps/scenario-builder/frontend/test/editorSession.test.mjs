@@ -22,6 +22,7 @@ registerHooks({
 });
 
 const { useEditorSession } = await import("../src/useEditorSession.ts");
+const { sendToHost } = await import("../src/bridge.ts");
 
 function dependenciesMatch(previous, next) {
   return Boolean(previous)
@@ -175,9 +176,11 @@ function editorState({
   shared = null,
   canUndo = false,
   canRedo = false,
+  requestId,
 } = {}) {
   return {
     type: "state",
+    ...(requestId === undefined ? {} : { requestId }),
     version: 3,
     schema: { conditionFields: {}, detectorFields: {} },
     workspace: null,
@@ -216,12 +219,26 @@ function moveSelectedSplitToFront(harness, shared = null) {
   selectSplit(harness, 1);
   harness.posted.length = 0;
   harness.current.runCommand({ type: "move_split", from: 1, to: 0 });
-  assert.deepEqual(harness.posted, [
-    { type: "command", command: { type: "move_split", from: 1, to: 0 } },
-  ]);
-  harness.send(editorState({ splits: ["B", "A"], shared, canUndo: true }));
+  const moveId = assertPostedRequest(harness, {
+    type: "command",
+    command: { type: "move_split", from: 1, to: 0 },
+  });
+  harness.send(editorState({
+    splits: ["B", "A"],
+    shared,
+    canUndo: true,
+    requestId: moveId,
+  }));
   assert.deepEqual(splitNames(harness), ["B", "A"]);
   assert.deepEqual(harness.current.selection, { kind: "split", index: 0 });
+}
+
+function assertPostedRequest(harness, expected, message) {
+  assert.equal(harness.posted.length, 1, message);
+  const { requestId, ...request } = harness.posted[0];
+  assert.equal(typeof requestId, "number", message);
+  assert.deepEqual(request, expected, message);
+  return requestId;
 }
 
 test("shared-definition undo does not invert an earlier split move", () => {
@@ -231,24 +248,27 @@ test("shared-definition undo does not invert an earlier split move", () => {
 
     harness.posted.length = 0;
     harness.current.pickSharedDefinitions();
-    assert.deepEqual(harness.posted, [{ type: "pickSharedDefinitions" }]);
+    const pickId = assertPostedRequest(harness, { type: "pickSharedDefinitions" });
     harness.send(editorState({
       splits: ["B", "A"],
       shared: "shared.yaml",
       canUndo: true,
+      requestId: pickId,
     }));
     assert.deepEqual(harness.current.selection, { kind: "split", index: 0 });
 
     harness.posted.length = 0;
     harness.current.runCommand({ type: "undo" });
-    assert.deepEqual(harness.posted, [
-      { type: "command", command: { type: "undo" } },
-    ]);
+    const undoId = assertPostedRequest(harness, {
+      type: "command",
+      command: { type: "undo" },
+    });
     harness.send(editorState({
       splits: ["B", "A"],
       shared: null,
       canUndo: true,
       canRedo: true,
+      requestId: undoId,
     }));
 
     assert.equal(harness.current.state.document.shared_definitions, null);
@@ -291,11 +311,12 @@ test("pick, change, and clear each record a non-mutating history entry", () => {
 
       harness.posted.length = 0;
       scenario.invoke(harness.current);
-      assert.deepEqual(harness.posted, [scenario.request], scenario.name);
+      const requestId = assertPostedRequest(harness, scenario.request, scenario.name);
       harness.send(editorState({
         splits: ["B", "A"],
         shared: scenario.after,
         canUndo: true,
+        requestId,
       }));
       assert.deepEqual(
         harness.current.selection,
@@ -305,14 +326,16 @@ test("pick, change, and clear each record a non-mutating history entry", () => {
 
       harness.posted.length = 0;
       harness.current.runCommand({ type: "undo" });
-      assert.deepEqual(harness.posted, [
-        { type: "command", command: { type: "undo" } },
-      ], scenario.name);
+      const undoId = assertPostedRequest(harness, {
+        type: "command",
+        command: { type: "undo" },
+      }, scenario.name);
       harness.send(editorState({
         splits: ["B", "A"],
         shared: scenario.before,
         canUndo: true,
         canRedo: true,
+        requestId: undoId,
       }));
       assert.equal(
         harness.current.state.document.shared_definitions,
@@ -326,12 +349,18 @@ test("pick, change, and clear each record a non-mutating history entry", () => {
         scenario.name,
       );
 
+      harness.posted.length = 0;
       harness.current.runCommand({ type: "redo" });
+      const redoId = assertPostedRequest(harness, {
+        type: "command",
+        command: { type: "redo" },
+      }, scenario.name);
       harness.send(editorState({
         splits: ["B", "A"],
         shared: scenario.after,
         canUndo: true,
         canRedo: false,
+        requestId: redoId,
       }));
       assert.equal(
         harness.current.state.document.shared_definitions,
@@ -388,19 +417,21 @@ test("cancelled and rejected shared-definition operations add no history", () =>
 
       harness.posted.length = 0;
       scenario.invoke(harness.current);
-      assert.deepEqual(harness.posted, [scenario.request], scenario.name);
-      harness.send(scenario.reply);
+      const requestId = assertPostedRequest(harness, scenario.request, scenario.name);
+      harness.send({ ...scenario.reply, requestId });
 
       harness.posted.length = 0;
       harness.current.runCommand({ type: "undo" });
-      assert.deepEqual(harness.posted, [
-        { type: "command", command: { type: "undo" } },
-      ], scenario.name);
+      const undoId = assertPostedRequest(harness, {
+        type: "command",
+        command: { type: "undo" },
+      }, scenario.name);
       harness.send(editorState({
         splits: ["A", "B"],
         shared: scenario.shared,
         canUndo: false,
         canRedo: true,
+        requestId: undoId,
       }));
       assert.deepEqual(splitNames(harness), ["A", "B"], scenario.name);
       assert.deepEqual(
@@ -411,5 +442,147 @@ test("cancelled and rejected shared-definition operations add no history", () =>
     } finally {
       harness.unmount();
     }
+  }
+});
+
+test("save pruning reconciles selection on undo and redo without a local transition", () => {
+  const harness = createEditorSessionHarness();
+  try {
+    harness.send(editorState({ splits: ["A", "B"], shared: "shared.yaml" }));
+    selectSplit(harness, 1);
+
+    harness.posted.length = 0;
+    harness.current.runCommand({
+      type: "use_condition",
+      path: ["start_condition"],
+      name: "wait",
+    });
+    const useId = assertPostedRequest(harness, {
+      type: "command",
+      command: {
+        type: "use_condition",
+        path: ["start_condition"],
+        name: "wait",
+      },
+    });
+    harness.send(editorState({
+      splits: ["A", "B"],
+      shared: "shared.yaml",
+      canUndo: true,
+      requestId: useId,
+    }));
+
+    harness.posted.length = 0;
+    harness.current.runCommand({ type: "move_split", from: 1, to: 0 });
+    const moveId = assertPostedRequest(harness, {
+      type: "command",
+      command: { type: "move_split", from: 1, to: 0 },
+    });
+    harness.send(editorState({
+      splits: ["B", "A"],
+      shared: "shared.yaml",
+      canUndo: true,
+      requestId: moveId,
+    }));
+    assert.deepEqual(harness.current.selection, { kind: "split", index: 0 });
+
+    harness.posted.length = 0;
+    harness.current.runCommand({ type: "inline_condition", path: ["start_condition"] });
+    const inlineId = assertPostedRequest(harness, {
+      type: "command",
+      command: { type: "inline_condition", path: ["start_condition"] },
+    });
+    harness.send(editorState({
+      splits: ["B", "A"],
+      shared: "shared.yaml",
+      canUndo: true,
+      requestId: inlineId,
+    }));
+
+    harness.posted.length = 0;
+    const saveId = sendToHost({ type: "save" });
+    harness.send(editorState({
+      splits: ["B", "A"],
+      shared: "shared.yaml",
+      canUndo: true,
+      requestId: saveId,
+    }));
+
+    harness.posted.length = 0;
+    harness.current.runCommand({ type: "undo" });
+    const undoId = assertPostedRequest(harness, {
+      type: "command",
+      command: { type: "undo" },
+    });
+    harness.send(editorState({
+      splits: ["A", "B"],
+      shared: "shared.yaml",
+      canUndo: false,
+      canRedo: true,
+      requestId: undoId,
+    }));
+    assert.deepEqual(splitNames(harness), ["A", "B"]);
+    assert.deepEqual(harness.current.selection, { kind: "split", index: 1 });
+
+    harness.posted.length = 0;
+    harness.current.runCommand({ type: "redo" });
+    const redoId = assertPostedRequest(harness, {
+      type: "command",
+      command: { type: "redo" },
+    });
+    harness.send(editorState({
+      splits: ["B", "A"],
+      shared: "shared.yaml",
+      canUndo: true,
+      canRedo: false,
+      requestId: redoId,
+    }));
+    assert.deepEqual(splitNames(harness), ["B", "A"]);
+    assert.deepEqual(harness.current.selection, { kind: "split", index: 0 });
+  } finally {
+    harness.unmount();
+  }
+});
+
+test("an interleaved save reply does not consume a shared-definitions pick", () => {
+  const harness = createEditorSessionHarness();
+  try {
+    moveSelectedSplitToFront(harness);
+
+    harness.posted.length = 0;
+    const saveId = sendToHost({ type: "save" });
+    harness.current.pickSharedDefinitions();
+    assert.equal(harness.posted.length, 2);
+    const pickId = harness.posted[1].requestId;
+    assert.equal(typeof pickId, "number");
+    assert.notEqual(pickId, saveId);
+
+    harness.send({
+      ...editorState({
+        splits: ["B", "A"],
+        shared: null,
+        canUndo: true,
+      }),
+      requestId: saveId,
+    });
+    harness.send({ type: "cancelled", requestId: pickId });
+
+    harness.posted.length = 0;
+    harness.current.runCommand({ type: "undo" });
+    const undoId = assertPostedRequest(harness, {
+      type: "command",
+      command: { type: "undo" },
+    });
+    harness.send(editorState({
+      splits: ["A", "B"],
+      shared: null,
+      canUndo: false,
+      canRedo: true,
+      requestId: undoId,
+    }));
+    assert.deepEqual(splitNames(harness), ["A", "B"]);
+    assert.deepEqual(harness.current.selection, { kind: "split", index: 1 });
+  } finally {
+    harness.unmount();
   }
 });

@@ -1,4 +1,4 @@
-import type { Path } from "./model";
+import type { Path, ScenarioDocument } from "./model";
 
 export type SpecialCondition =
   | "start_condition"
@@ -18,6 +18,8 @@ export type SplitMutation =
   | { kind: "add"; index: number }
   | { kind: "remove"; index: number }
   | { kind: "move"; from: number; to: number };
+
+type Split = ScenarioDocument["splits"][number];
 
 export function selectedSplitIndex(selection: Selection): number | null {
   if (!selection) {
@@ -153,4 +155,82 @@ export function inverseSplitMutation(mutation: SplitMutation): SplitMutation {
     return { kind: "add", index: mutation.index };
   }
   return { kind: "move", from: mutation.to, to: mutation.from };
+}
+
+function sameJsonValue(left: unknown, right: unknown): boolean {
+  if (Object.is(left, right)) {
+    return true;
+  }
+  if (left === null || right === null
+      || typeof left !== "object" || typeof right !== "object") {
+    return false;
+  }
+  if (Array.isArray(left) || Array.isArray(right)) {
+    return Array.isArray(left) && Array.isArray(right)
+      && left.length === right.length
+      && left.every((item, index) => sameJsonValue(item, right[index]));
+  }
+  const leftRecord = left as Record<string, unknown>;
+  const rightRecord = right as Record<string, unknown>;
+  const leftKeys = Object.keys(leftRecord);
+  if (leftKeys.length !== Object.keys(rightRecord).length) {
+    return false;
+  }
+  return leftKeys.every((key) =>
+    Object.prototype.hasOwnProperty.call(rightRecord, key)
+      && sameJsonValue(leftRecord[key], rightRecord[key]));
+}
+
+function sameSplits(left: readonly Split[], right: readonly Split[]): boolean {
+  return left.length === right.length
+    && left.every((split, index) => sameJsonValue(split, right[index]));
+}
+
+export function inferSplitMutation(
+  previousSplits: readonly Split[],
+  nextSplits: readonly Split[],
+): SplitMutation | null {
+  if (sameSplits(previousSplits, nextSplits)) {
+    return null;
+  }
+  if (nextSplits.length === previousSplits.length + 1) {
+    for (let index = 0; index < nextSplits.length; index += 1) {
+      const withoutInserted = [
+        ...nextSplits.slice(0, index),
+        ...nextSplits.slice(index + 1),
+      ];
+      if (sameSplits(previousSplits, withoutInserted)) {
+        return { kind: "add", index };
+      }
+    }
+    return null;
+  }
+  if (previousSplits.length === nextSplits.length + 1) {
+    for (let index = 0; index < previousSplits.length; index += 1) {
+      const withoutRemoved = [
+        ...previousSplits.slice(0, index),
+        ...previousSplits.slice(index + 1),
+      ];
+      if (sameSplits(withoutRemoved, nextSplits)) {
+        return { kind: "remove", index };
+      }
+    }
+    return null;
+  }
+  if (previousSplits.length === nextSplits.length) {
+    for (let from = 0; from < previousSplits.length; from += 1) {
+      for (let to = 0; to < previousSplits.length; to += 1) {
+        if (from === to) {
+          continue;
+        }
+        const reordered = [...previousSplits];
+        const [moved] = reordered.splice(from, 1);
+        reordered.splice(to, 0, moved);
+        if (sameSplits(reordered, nextSplits)) {
+          return { kind: "move", from, to };
+        }
+      }
+    }
+  }
+  return null;
 }

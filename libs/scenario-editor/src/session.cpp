@@ -40,6 +40,63 @@ bool is_workspace_relative(const std::filesystem::path& relative) {
     return true;
 }
 
+std::filesystem::path normalized_directory(const std::filesystem::path& directory) {
+    return normalized_absolute_path(directory.empty() ? std::filesystem::path{"."} : directory);
+}
+
+std::filesystem::path resolved_shared_definitions_path(
+    const std::string& reference,
+    const std::filesystem::path& scenario_directory
+) {
+    auto path = path_from_utf8(reference);
+    if (path.is_relative()) {
+        path = normalized_directory(scenario_directory) / path;
+    }
+    return normalized_absolute_path(path);
+}
+
+bool refers_to_same_shared_definitions_file(
+    const std::filesystem::path& left,
+    const std::filesystem::path& right
+) {
+    std::error_code error;
+    const bool equivalent = std::filesystem::equivalent(left, right, error);
+    return error ? left == right : equivalent;
+}
+
+bool references_same_shared_definitions_file(
+    const std::string& left,
+    const std::string& right,
+    const std::filesystem::path& scenario_directory
+) {
+    return refers_to_same_shared_definitions_file(
+        resolved_shared_definitions_path(left, scenario_directory),
+        resolved_shared_definitions_path(right, scenario_directory)
+    );
+}
+
+std::string rebased_shared_definitions_reference(
+    const std::string& reference,
+    const std::filesystem::path& source_directory,
+    const std::filesystem::path& destination_directory
+) {
+    const auto target = resolved_shared_definitions_path(reference, source_directory);
+    const auto destination_target = resolved_shared_definitions_path(
+        reference,
+        destination_directory
+    );
+    if (refers_to_same_shared_definitions_file(target, destination_target)) {
+        return reference;
+    }
+    const auto relative = target.lexically_relative(normalized_directory(destination_directory));
+    if (!relative.empty() && !relative.is_absolute() && !relative.has_root_name()
+        && !relative.has_root_directory()) {
+        const auto generic = relative.generic_u8string();
+        return std::string{generic.begin(), generic.end()};
+    }
+    return path_to_utf8(target);
+}
+
 std::string shared_definitions_reference(
     const EditorSession& session,
     const std::filesystem::path& selected_path
@@ -71,18 +128,24 @@ void commit_document(EditorSession& session, ScenarioDocument next) {
 
 bool uses_refreshed_shared_definitions(
     const ScenarioDocument& document,
-    const ScenarioDocument& refreshed
+    const ScenarioDocument& refreshed,
+    const std::filesystem::path& scenario_directory
 ) {
     return document.shared_definitions.has_value()
         && refreshed.shared_definitions.has_value()
-        && *document.shared_definitions == *refreshed.shared_definitions;
+        && references_same_shared_definitions_file(
+            *document.shared_definitions,
+            *refreshed.shared_definitions,
+            scenario_directory
+        );
 }
 
 bool retains_history_snapshot(
     ScenarioDocument& document,
-    const ScenarioDocument& refreshed
+    const ScenarioDocument& refreshed,
+    const std::filesystem::path& scenario_directory
 ) {
-    if (uses_refreshed_shared_definitions(document, refreshed)) {
+    if (uses_refreshed_shared_definitions(document, refreshed, scenario_directory)) {
         document.external_definitions = refreshed.external_definitions;
     }
     try {
@@ -95,11 +158,13 @@ bool retains_history_snapshot(
 
 void retain_compatible_history(
     std::vector<ScenarioDocument>& history,
-    const ScenarioDocument& refreshed
+    const ScenarioDocument& refreshed,
+    const std::filesystem::path& source_directory,
+    const std::filesystem::path& destination_directory
 ) {
     std::size_t kept = 0;
     for (std::size_t index = 0; index < history.size(); ++index) {
-        if (!retains_history_snapshot(history[index], refreshed)) {
+        if (!retains_history_snapshot(history[index], refreshed, source_directory)) {
             continue;
         }
         if (kept != index) {
@@ -108,6 +173,15 @@ void retain_compatible_history(
         ++kept;
     }
     history.resize(kept);
+    for (auto& document : history) {
+        if (document.shared_definitions && !document.shared_definitions->empty()) {
+            document.shared_definitions = rebased_shared_definitions_reference(
+                *document.shared_definitions,
+                source_directory,
+                destination_directory
+            );
+        }
+    }
 }
 
 void validate_asset_references(
@@ -210,6 +284,9 @@ void validate_asset_references(
 EditorSession new_editor_session(std::filesystem::path workspace_root) {
     EditorSession session;
     session.workspace_root = std::move(workspace_root);
+    if (!session.workspace_root.empty()) {
+        session.shared_definitions_base = normalized_directory(session.workspace_root);
+    }
     session.document.start_condition = ConditionUsage{
         Value::make_mapping({
             {"type", Value::make_scalar("elapsed")},
@@ -227,6 +304,7 @@ EditorSession open_editor_session(
     session.document = load_scenario_document(path);
     session.path = path;
     session.workspace_root = std::move(workspace_root);
+    session.shared_definitions_base = normalized_directory(path.parent_path());
     return session;
 }
 
@@ -255,6 +333,14 @@ void set_shared_definitions(
 ) {
     const auto target = normalized_absolute_path(selected_path);
     const auto reference = shared_definitions_reference(session, target);
+    if (session.shared_definitions_base.empty()
+        && path_from_utf8(reference).is_relative()) {
+        session.shared_definitions_base = normalized_directory(
+            !session.workspace_root.empty()
+                ? session.workspace_root
+                : session.path.parent_path()
+        );
+    }
     ScenarioDocument next = session.document;
     next.shared_definitions = reference;
     next.external_definitions = detail::load_shared_definitions_file(target);
@@ -300,9 +386,16 @@ void save_editor_session(EditorSession& session, const std::filesystem::path& pa
         workspace->open(session.workspace_root);
         workspace->validate_scenario_destination(path);
     }
-    auto shared_definitions_directory = session.path.parent_path();
-    if (!session.path.empty() && shared_definitions_directory.empty()) {
-        shared_definitions_directory = ".";
+    const auto destination_directory = normalized_directory(path.parent_path());
+    auto shared_definitions_directory = session.shared_definitions_base;
+    if (shared_definitions_directory.empty() && !session.path.empty()) {
+        shared_definitions_directory = normalized_directory(session.path.parent_path());
+    }
+    if (shared_definitions_directory.empty() && !session.workspace_root.empty()) {
+        shared_definitions_directory = normalized_directory(session.workspace_root);
+    }
+    if (shared_definitions_directory.empty()) {
+        shared_definitions_directory = destination_directory;
     }
     const ScenarioDocument current = detail::prepare_scenario_document_for_save(
         session.document,
@@ -314,9 +407,20 @@ void save_editor_session(EditorSession& session, const std::filesystem::path& pa
     }
     detail::save_prepared_scenario_document(current, path);
     session.document = current;
-    retain_compatible_history(session.undo_stack, current);
-    retain_compatible_history(session.redo_stack, current);
+    retain_compatible_history(
+        session.undo_stack,
+        current,
+        shared_definitions_directory,
+        destination_directory
+    );
+    retain_compatible_history(
+        session.redo_stack,
+        current,
+        shared_definitions_directory,
+        destination_directory
+    );
     session.path = path;
+    session.shared_definitions_base = destination_directory;
     session.dirty = false;
 }
 

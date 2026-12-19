@@ -35,6 +35,7 @@ struct EditorSession {
     ScenarioDocument document;
     std::filesystem::path path;
     std::filesystem::path workspace_root;
+    std::filesystem::path shared_definitions_base;
     bool dirty{false};
     std::vector<ScenarioDocument> undo_stack;
     std::vector<ScenarioDocument> redo_stack;

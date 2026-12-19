@@ -1172,6 +1172,157 @@ definitions:
     );
 }
 
+TEST(ScenarioEditorSharedDefinitions, ComparesEquivalentAliasesWhenPruningHistory)
+{
+    TemporaryDirectory directory;
+    const auto shared_file = directory.path() / "shared.yaml";
+    const auto scenario_file = directory.path() / "scenario.yaml";
+    write_text(shared_file, R"(
+schema_version: 2
+definitions:
+  conditions:
+    wait:
+      parameters:
+        duration: 1s
+      condition:
+        type: elapsed
+        duration: {param: duration}
+    removable:
+      parameters:
+        duration: 2s
+      condition:
+        type: elapsed
+        duration: {param: duration}
+)");
+    write_text(scenario_file, R"(
+schema_version: 2
+shared_definitions: ./shared.yaml
+start_condition:
+  use: removable
+  with:
+    duration: 3s
+splits: []
+)");
+
+    auto session = open_editor_session(scenario_file);
+    ASSERT_TRUE(session.document.shared_definitions.has_value());
+    EXPECT_EQ(*session.document.shared_definitions, "./shared.yaml");
+    apply_editor_command(session, nlohmann::json{
+        {"type", "use_condition"},
+        {"path", path({"start_condition"})},
+        {"name", "wait"},
+    });
+    set_shared_definitions(session, shared_file);
+    ASSERT_TRUE(session.document.shared_definitions.has_value());
+    EXPECT_EQ(*session.document.shared_definitions, "shared.yaml");
+    ASSERT_EQ(session.undo_stack.size(), 2U);
+
+    write_text(shared_file, R"(
+schema_version: 2
+definitions:
+  conditions:
+    wait:
+      parameters:
+        duration: 5s
+      condition:
+        type: elapsed
+        duration: {param: duration}
+)");
+    EXPECT_NO_THROW(save_editor_session(session, scenario_file));
+    EXPECT_FALSE(session.dirty);
+    ASSERT_EQ(session.undo_stack.size(), 1U);
+
+    undo_editor(session);
+    ASSERT_TRUE(session.document.shared_definitions.has_value());
+    EXPECT_EQ(*session.document.shared_definitions, "./shared.yaml");
+    EXPECT_EQ(
+        find_definition(editor_state_json(session), "conditions", "wait")
+            ["condition_resolved"]["duration"],
+        "5s"
+    );
+    EXPECT_THROW(undo_editor(session), ScenarioEditorError);
+
+    redo_editor(session);
+    ASSERT_TRUE(session.document.shared_definitions.has_value());
+    EXPECT_EQ(*session.document.shared_definitions, "shared.yaml");
+    EXPECT_EQ(
+        find_definition(editor_state_json(session), "conditions", "wait")
+            ["condition_resolved"]["duration"],
+        "5s"
+    );
+}
+
+TEST(ScenarioEditorSharedDefinitions, RebasesHistoricalReferencesWhenStandaloneSessionMoves)
+{
+    TemporaryDirectory directory;
+    const auto source = directory.path() / "source";
+    const auto destination = directory.path() / "destination";
+    std::filesystem::create_directories(source);
+    std::filesystem::create_directories(destination);
+    const auto source_shared = source / "shared.yaml";
+    const auto destination_shared = destination / "shared.yaml";
+    write_text(source_shared, R"(
+schema_version: 2
+definitions:
+  conditions:
+    wait:
+      parameters:
+        duration: 5s
+      condition:
+        type: elapsed
+        duration: {param: duration}
+)");
+    write_text(destination_shared, R"(
+schema_version: 2
+definitions:
+  conditions:
+    wait:
+      parameters:
+        duration: 9s
+      condition:
+        type: elapsed
+        duration: {param: duration}
+)");
+
+    auto session = new_editor_session(source);
+    set_shared_definitions(session, source_shared);
+    ASSERT_TRUE(session.document.shared_definitions.has_value());
+    EXPECT_EQ(*session.document.shared_definitions, "shared.yaml");
+    apply_editor_command(session, nlohmann::json{
+        {"type", "use_condition"},
+        {"path", path({"start_condition"})},
+        {"name", "wait"},
+    });
+    apply_editor_command(session, nlohmann::json{
+        {"type", "inline_condition"},
+        {"path", path({"start_condition"})},
+    });
+    clear_shared_definitions(session);
+    ASSERT_FALSE(session.document.shared_definitions.has_value());
+    session.workspace_root.clear();
+
+    const auto destination_scenario = destination / "scenario.yaml";
+    EXPECT_NO_THROW(save_editor_session(session, destination_scenario));
+    undo_editor(session);
+    ASSERT_TRUE(session.document.shared_definitions.has_value());
+    EXPECT_NE(session.document.shared_definitions, "shared.yaml");
+
+    EXPECT_NO_THROW(save_editor_session(session, destination_scenario));
+    EXPECT_EQ(
+        find_definition(editor_state_json(session), "conditions", "wait")
+            ["condition_resolved"]["duration"],
+        "5s"
+    );
+    const auto saved = load_scenario_document(destination_scenario);
+    EXPECT_EQ(
+        resolved_condition(
+            saved,
+            Value::make_mapping({{"use", Value::make_scalar("wait")}})
+        ).find("duration")->scalar,
+        "5s"
+    );
+}
+
 TEST(ScenarioEditorSharedDefinitions, PreservesPickedDefinitionsInUndoAcrossSave)
 {
     TemporaryDirectory directory;

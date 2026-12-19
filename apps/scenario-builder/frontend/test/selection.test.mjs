@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 
 import {
   adjustSelectionForSplitMutation,
+  inferSplitMutation,
   inverseSplitMutation,
   selectedSplitIndex,
 } from "../src/selection.ts";
@@ -146,4 +147,33 @@ test("undone moves restore the tracked index", () => {
   );
   assert.equal(undone.selection.index, 2);
   assert.equal(undone.selectedPath[1], 2);
+});
+
+test("differs split snapshots to recover add, remove, move, and content edits", () => {
+  const first = { rules: [] };
+  const second = { rules: [{ condition: { type: "elapsed" }, action: "A" }] };
+  const third = { rules: [{ condition: { type: "elapsed" }, action: "B" }] };
+
+  assert.deepEqual(
+    inferSplitMutation([first, second], [first, second, third]),
+    { kind: "add", index: 2 },
+  );
+  assert.deepEqual(
+    inferSplitMutation([first, second, third], [first, third]),
+    { kind: "remove", index: 1 },
+  );
+  const reordered = inferSplitMutation([second, first], [first, second]);
+  assert.equal(reordered?.kind, "move");
+  const moved = [second, first];
+  const [item] = moved.splice(reordered.from, 1);
+  moved.splice(reordered.to, 0, item);
+  assert.deepEqual(moved, [first, second]);
+
+  assert.equal(
+    inferSplitMutation(
+      [{ rules: [] }, second],
+      [{ rules: [] }, third],
+    ),
+    null,
+  );
 });
