@@ -41,7 +41,7 @@ void handle_extract_condition_definition(
     if (name.empty()) {
         throw ScenarioEditorError("condition definition names must not be empty");
     }
-    if (find_condition_definition(document, name) != nullptr) {
+    if (find_effective_condition(document, name) != nullptr) {
         throw ScenarioEditorError("condition definition already exists: " + name);
     }
     if (path.size() == 3 && !path[0].is_index && path[0].key == "definitions"

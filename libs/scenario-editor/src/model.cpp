@@ -83,6 +83,7 @@ void validate_extra_root(const ScenarioDocument& document) {
     static const std::set<std::string_view> reserved{
         "schema_version",
         "definitions",
+        "shared_definitions",
         "start_condition",
         "reset_condition",
         "incomplete_condition",
@@ -97,6 +98,45 @@ void validate_extra_root(const ScenarioDocument& document) {
         if (!keys.insert(key).second) {
             throw ScenarioEditorError("extra root field is duplicated: " + key);
         }
+    }
+}
+
+scenario::v2::Definitions merge_or_throw(const ScenarioDocument& document) {
+    try {
+        return scenario::v2::merge_definitions(
+            document.definitions,
+            document.external_definitions
+        );
+    } catch (const ScenarioEditorError&) {
+        throw;
+    } catch (const std::exception& error) {
+        throw ScenarioEditorError(error.what());
+    }
+}
+
+Value resolve_condition_or_throw(
+    const scenario::v2::Definitions& definitions,
+    const Value& usage
+) {
+    try {
+        return scenario::v2::resolve_condition(definitions, usage);
+    } catch (const ScenarioEditorError&) {
+        throw;
+    } catch (const std::exception& error) {
+        throw ScenarioEditorError(error.what());
+    }
+}
+
+Value resolve_detector_or_throw(
+    const scenario::v2::Definitions& definitions,
+    const Value& usage
+) {
+    try {
+        return scenario::v2::resolve_detector(definitions, usage);
+    } catch (const ScenarioEditorError&) {
+        throw;
+    } catch (const std::exception& error) {
+        throw ScenarioEditorError(error.what());
     }
 }
 
@@ -146,17 +186,61 @@ scenario::v2::SharedDetector* find_detector_definition(
     return scenario::v2::find_detector(document.definitions, name);
 }
 
+scenario::v2::Definitions effective_definitions(const ScenarioDocument& document) {
+    return merge_or_throw(document);
+}
+
+const scenario::v2::SharedCondition* find_effective_condition(
+    const ScenarioDocument& document,
+    std::string_view name
+) {
+    if (const auto* local = scenario::v2::find_condition(document.definitions, name)) {
+        return local;
+    }
+    return scenario::v2::find_condition(document.external_definitions, name);
+}
+
+const scenario::v2::SharedDetector* find_effective_detector(
+    const ScenarioDocument& document,
+    std::string_view name
+) {
+    if (const auto* local = scenario::v2::find_detector(document.definitions, name)) {
+        return local;
+    }
+    return scenario::v2::find_detector(document.external_definitions, name);
+}
+
+bool is_external_condition_definition(
+    const ScenarioDocument& document,
+    std::string_view name
+) {
+    return scenario::v2::find_condition(document.definitions, name) == nullptr
+        && scenario::v2::find_condition(document.external_definitions, name) != nullptr;
+}
+
+bool is_external_detector_definition(
+    const ScenarioDocument& document,
+    std::string_view name
+) {
+    return scenario::v2::find_detector(document.definitions, name) == nullptr
+        && scenario::v2::find_detector(document.external_definitions, name) != nullptr;
+}
+
 Value resolved_condition(const ScenarioDocument& document, const Value& usage) {
-    return scenario::v2::resolve_condition(document.definitions, usage);
+    const auto definitions = effective_definitions(document);
+    return resolve_condition_or_throw(definitions, usage);
 }
 
 Value resolved_detector(const ScenarioDocument& document, const Value& usage) {
-    return scenario::v2::resolve_detector(document.definitions, usage);
+    const auto definitions = effective_definitions(document);
+    return resolve_detector_or_throw(definitions, usage);
 }
 
 scenario::v2::Document to_v2_document(const ScenarioDocument& document) {
     scenario::v2::Document result;
     result.definitions = document.definitions;
+    result.shared_definitions = document.shared_definitions;
+    result.external_definitions = document.external_definitions;
     if (document.start_condition) {
         result.start_condition = document.start_condition->value;
     } else {
@@ -175,21 +259,46 @@ scenario::v2::Document to_v2_document(const ScenarioDocument& document) {
 
 void validate_scenario_document(const ScenarioDocument& document) {
     validate_definition_parameters(document.definitions);
+    validate_definition_parameters(document.external_definitions);
     validate_extra_root(document);
 
     const auto v2_document = to_v2_document(document);
-    scenario::v2::validate_document(v2_document);
+    try {
+        scenario::v2::validate_document(v2_document);
+    } catch (const ScenarioEditorError&) {
+        throw;
+    } catch (const std::exception& error) {
+        throw ScenarioEditorError(error.what());
+    }
+
+    const auto definitions = merge_or_throw(document);
+
+    // Referenced definitions can only use definitions from the referenced file.
+    for (const auto& definition : document.external_definitions.conditions) {
+        const auto resolved = resolve_condition_or_throw(
+            document.external_definitions,
+            Value::make_mapping({{"use", Value::make_scalar(definition.name)}})
+        );
+        validate_condition_schema(resolved);
+    }
+    for (const auto& definition : document.external_definitions.detectors) {
+        const auto resolved = resolve_detector_or_throw(
+            document.external_definitions,
+            Value::make_mapping({{"use", Value::make_scalar(definition.name)}})
+        );
+        validate_detector_schema(resolved);
+    }
 
     for (const auto& definition : document.definitions.conditions) {
-        const auto resolved = scenario::v2::resolve_condition(
-            document.definitions,
+        const auto resolved = resolve_condition_or_throw(
+            definitions,
             Value::make_mapping({{"use", Value::make_scalar(definition.name)}})
         );
         validate_condition_schema(resolved);
     }
     for (const auto& definition : document.definitions.detectors) {
-        const auto resolved = scenario::v2::resolve_detector(
-            document.definitions,
+        const auto resolved = resolve_detector_or_throw(
+            definitions,
             Value::make_mapping({{"use", Value::make_scalar(definition.name)}})
         );
         validate_detector_schema(resolved);

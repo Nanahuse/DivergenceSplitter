@@ -73,6 +73,33 @@ std::string lower_extension(const std::filesystem::path& path) {
     return extension;
 }
 
+std::string read_source_file(
+    const std::filesystem::path& path,
+    std::string_view label
+) {
+    std::ifstream stream{path, std::ios::binary};
+    if (!stream) {
+        throw ScenarioLoadError(
+            ScenarioErrorKind::io,
+            "could not open " + std::string{label} + ": " + path_to_utf8(path)
+        );
+    }
+    std::string source{std::istreambuf_iterator<char>{stream}, std::istreambuf_iterator<char>{}};
+    if (stream.bad()) {
+        throw ScenarioLoadError(
+            ScenarioErrorKind::io,
+            "could not read " + std::string{label} + ": " + path_to_utf8(path)
+        );
+    }
+    if (source.size() >= 3
+        && static_cast<unsigned char>(source[0]) == 0xEF
+        && static_cast<unsigned char>(source[1]) == 0xBB
+        && static_cast<unsigned char>(source[2]) == 0xBF) {
+        source.erase(0, 3);
+    }
+    return source;
+}
+
 ryml::ConstNodeRef require_map(ryml::ConstNodeRef node, std::string_view field) {
     if (node.invalid() || !node.is_map()) {
         schema_error(std::string(field) + " must be a mapping");
@@ -285,6 +312,72 @@ void validate_resolved_yaml(ryml::ConstNodeRef root) {
         }
     };
     visit(visit, root, 0);
+}
+
+ryml::ConstNodeRef first_document_root(ryml::Tree& tree, std::string_view subject) {
+    ryml::ConstNodeRef root = tree.crootref();
+    if (root.is_stream()) {
+        // yaml-cpp loaded the first document only. Keep that behavior, and do
+        // not allow anchors from subsequent documents to affect this one.
+        if (root.num_children() == 0) {
+            schema_error(std::string(subject) + " must be a mapping");
+        }
+        root = root.first_child();
+        while (!root.next_sibling().invalid()) {
+            scenario::remove_yaml_subtree_iteratively(tree, root.next_sibling().id());
+        }
+    }
+    return root;
+}
+
+scenario::v2::Definitions load_shared_definitions(
+    const std::filesystem::path& scenario_directory,
+    const std::string& reference
+) {
+    std::filesystem::path shared_path = path_from_utf8(reference);
+    if (shared_path.is_relative()) {
+        shared_path = scenario_directory / shared_path;
+    }
+    const std::string extension = lower_extension(shared_path);
+    if (extension != ".yaml" && extension != ".yml") {
+        throw ScenarioLoadError(
+            ScenarioErrorKind::schema,
+            "shared definitions must be a .yaml or .yml file: " + reference
+        );
+    }
+    const std::string source = read_source_file(shared_path, "shared definitions file");
+    try {
+        const auto callbacks = yaml_callbacks();
+        ryml::Tree tree{callbacks};
+        ryml::EventHandlerTree handler{callbacks};
+        ryml::Parser parser{&handler};
+        const auto filename = path_to_utf8(shared_path);
+        ryml::parse_in_arena(
+            &parser,
+            ryml::csubstr{filename.data(), filename.size()},
+            ryml::csubstr{source.data(), source.size()},
+            &tree
+        );
+        ryml::ConstNodeRef root = first_document_root(tree, "shared definitions");
+        if (root.invalid() || !root.is_map()) {
+            schema_error("shared definitions must be a mapping");
+        }
+        validate_yaml(tree, root);
+        tree.resolve();
+        validate_resolved_yaml(root);
+        const auto value = scenario::value_from_yaml(root);
+        return scenario::v2::parse_shared_definitions(value);
+    } catch (const ScenarioLoadError& error) {
+        throw ScenarioLoadError(
+            error.kind(),
+            "shared definitions (" + path_to_utf8(shared_path) + "): " + error.what()
+        );
+    } catch (const std::exception& error) {
+        throw ScenarioLoadError(
+            ScenarioErrorKind::schema,
+            "shared definitions (" + path_to_utf8(shared_path) + "): " + error.what()
+        );
+    }
 }
 
 std::chrono::nanoseconds parse_duration(const ryml::ConstNodeRef& node, std::string_view field) {
@@ -781,27 +874,7 @@ LoadedScenario load_scenario(
         );
     }
 
-    std::ifstream stream{path, std::ios::binary};
-    if (!stream) {
-        throw ScenarioLoadError(
-            ScenarioErrorKind::io,
-            "could not open scenario file: " + path_to_utf8(path)
-        );
-    }
-
-    std::string source{std::istreambuf_iterator<char>{stream}, std::istreambuf_iterator<char>{}};
-    if (stream.bad()) {
-        throw ScenarioLoadError(
-            ScenarioErrorKind::io,
-            "could not read scenario file: " + path_to_utf8(path)
-        );
-    }
-    if (source.size() >= 3
-        && static_cast<unsigned char>(source[0]) == 0xEF
-        && static_cast<unsigned char>(source[1]) == 0xBB
-        && static_cast<unsigned char>(source[2]) == 0xBF) {
-        source.erase(0, 3);
-    }
+    const std::string source = read_source_file(path, "scenario file");
     // Parser and Tree own their callbacks. Never change ryml's global handlers.
     const auto callbacks = yaml_callbacks();
     ryml::Tree tree{callbacks};
@@ -810,18 +883,7 @@ LoadedScenario load_scenario(
     const auto filename = path_to_utf8(path);
     ryml::parse_in_arena(&parser, ryml::csubstr{filename.data(), filename.size()},
                         ryml::csubstr{source.data(), source.size()}, &tree);
-    ryml::ConstNodeRef root = tree.crootref();
-    if (root.is_stream()) {
-        // yaml-cpp loaded the first document only. Keep that behavior, and do
-        // not allow anchors from subsequent documents to affect this one.
-        if (root.num_children() == 0) {
-            schema_error("scenario must be a mapping");
-        }
-        root = root.first_child();
-        while (!root.next_sibling().invalid()) {
-            scenario::remove_yaml_subtree_iteratively(tree, root.next_sibling().id());
-        }
-    }
+    ryml::ConstNodeRef root = first_document_root(tree, "scenario");
     validate_yaml(tree, root);
     tree.resolve();
     validate_resolved_yaml(root);
@@ -837,13 +899,23 @@ LoadedScenario load_scenario(
             &traversal_budget,
         };
         const auto schema_version = scenario_yaml::child(root, "schema_version");
+        const auto shared_definitions = scenario_yaml::child(root, "shared_definitions");
+        if (schema_version.invalid() && !shared_definitions.invalid()) {
+            schema_error("shared_definitions requires schema_version: 2");
+        }
         if (!schema_version.invalid()) {
             const auto version = as_string(schema_version, "schema_version");
             if (version != "2") {
                 schema_error("unsupported schema_version: " + version);
             }
             const auto document_value = scenario::value_from_yaml(root);
-            const auto document = scenario::v2::parse_document(document_value);
+            auto document = scenario::v2::parse_document(document_value);
+            if (document.shared_definitions) {
+                document.external_definitions = load_shared_definitions(
+                    path.parent_path(),
+                    *document.shared_definitions
+                );
+            }
             scenario::v2::validate_document(document);
             const auto normalized = scenario::v2::normalize_scenario(document);
             ryml::Tree normalized_tree;

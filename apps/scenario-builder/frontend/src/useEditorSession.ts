@@ -3,6 +3,7 @@ import { isWebViewHost, listenToHost, sendCommand, sendToHost } from "./bridge";
 import { isStatePublicationError } from "./hostError";
 import {
   emptyDemoState,
+  isDefinitionReadOnly,
   type DefinitionKind,
   type EditorState,
   type Path,
@@ -171,6 +172,12 @@ export function useEditorSession() {
     if (preview || from === to) {
       return;
     }
+    const definitions = kind === "condition"
+      ? state?.document.definitions.conditions
+      : state?.document.definitions.detectors;
+    if (isDefinitionReadOnly(definitions?.find((item) => item.name === from))) {
+      return;
+    }
     pendingRename.current = {
       kind: kind === "condition" ? "condition-definition" : "detector-definition",
       to,
@@ -180,7 +187,7 @@ export function useEditorSession() {
       from,
       to,
     });
-  }, [preview, runCommand]);
+  }, [preview, runCommand, state]);
 
   const addAsset = useCallback((apply: (asset: string) => void) => {
     if (!preview) {

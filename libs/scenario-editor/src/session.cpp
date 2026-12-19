@@ -4,14 +4,54 @@
 #include <optional>
 #include <system_error>
 #include <utility>
+#include <vector>
 
 #include "divergencesplitter/scenario/editor/workspace.hpp"
 #include "editor_detail.hpp"
+#include "shared_definitions.hpp"
 
 namespace divergencesplitter::scenario_editor {
 namespace {
 
 constexpr std::size_t max_undo_steps = 256;
+
+void apply_refreshed_shared_definitions(
+    ScenarioDocument& document,
+    const ScenarioDocument& refreshed
+) {
+    document.shared_definitions = refreshed.shared_definitions;
+    document.external_definitions = refreshed.external_definitions;
+}
+
+bool adopts_refreshed_shared_definitions(
+    ScenarioDocument& document,
+    const ScenarioDocument& refreshed
+) {
+    apply_refreshed_shared_definitions(document, refreshed);
+    try {
+        validate_scenario_document(document);
+        return true;
+    } catch (const ScenarioEditorError&) {
+        return false;
+    }
+}
+
+void retain_compatible_history(
+    std::vector<ScenarioDocument>& history,
+    const ScenarioDocument& refreshed
+) {
+    std::size_t kept = 0;
+    for (std::size_t index = 0; index < history.size(); ++index) {
+        if (!adopts_refreshed_shared_definitions(history[index], refreshed)) {
+            continue;
+        }
+        if (kept != index) {
+            history[kept] = std::move(history[index]);
+        }
+        ++kept;
+    }
+    history.resize(kept);
+}
 
 void validate_asset_references(
     const ScenarioDocument& document,
@@ -47,11 +87,12 @@ void validate_asset_references(
         }
     };
 
+    const auto definitions = effective_definitions(document);
     for (const auto& definition : document.definitions.conditions) {
         scan(
             scan,
             scenario::v2::resolve_condition(
-                document.definitions,
+                definitions,
                 Value::make_mapping({{"use", Value::make_scalar(definition.name)}})
             )
         );
@@ -60,7 +101,25 @@ void validate_asset_references(
         scan(
             scan,
             scenario::v2::resolve_detector(
-                document.definitions,
+                definitions,
+                Value::make_mapping({{"use", Value::make_scalar(definition.name)}})
+            )
+        );
+    }
+    for (const auto& definition : document.external_definitions.conditions) {
+        scan(
+            scan,
+            scenario::v2::resolve_condition(
+                document.external_definitions,
+                Value::make_mapping({{"use", Value::make_scalar(definition.name)}})
+            )
+        );
+    }
+    for (const auto& definition : document.external_definitions.detectors) {
+        scan(
+            scan,
+            scenario::v2::resolve_detector(
+                document.external_definitions,
                 Value::make_mapping({{"use", Value::make_scalar(definition.name)}})
             )
         );
@@ -160,13 +219,28 @@ void redo_editor(EditorSession& session) {
 }
 
 void save_editor_session(EditorSession& session, const std::filesystem::path& path) {
+    std::optional<ScenarioWorkspace> workspace;
     if (!session.workspace_root.empty()) {
-        ScenarioWorkspace workspace;
-        workspace.open(session.workspace_root);
-        workspace.validate_scenario_destination(path);
-        validate_asset_references(session.document, workspace);
+        workspace.emplace();
+        workspace->open(session.workspace_root);
+        workspace->validate_scenario_destination(path);
     }
-    save_scenario_document(session.document, path);
+    auto shared_definitions_directory = session.path.parent_path();
+    if (!session.path.empty() && shared_definitions_directory.empty()) {
+        shared_definitions_directory = ".";
+    }
+    const ScenarioDocument current = detail::prepare_scenario_document_for_save(
+        session.document,
+        path,
+        shared_definitions_directory
+    );
+    if (workspace) {
+        validate_asset_references(current, *workspace);
+    }
+    detail::save_prepared_scenario_document(current, path);
+    session.document = current;
+    retain_compatible_history(session.undo_stack, current);
+    retain_compatible_history(session.redo_stack, current);
     session.path = path;
     session.dirty = false;
 }

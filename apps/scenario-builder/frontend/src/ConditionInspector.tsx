@@ -1,6 +1,9 @@
 import { useEffect, useState } from "react";
 import {
+  conditionDefinitionByName,
+  detectorDefinitionByName,
   formatPath,
+  isDefinitionReadOnly,
   isMapping,
   isParameterReference,
   isSharedUse,
@@ -141,6 +144,12 @@ export function ConditionInspector({
 }) {
   const roots = conditionInspectorRoots(document, mode, rootPath);
   const { rawUsage, rawRoot } = roots;
+  const definitionInfo = mode === "definition-condition"
+    ? conditionDefinitionByName(document, String(rootPath[2] ?? ""))
+    : mode === "definition-detector"
+      ? detectorDefinitionByName(document, String(rootPath[2] ?? ""))
+      : undefined;
+  const readOnlyContext = isDefinitionReadOnly(definitionInfo);
   const displayRoot = resolvedRootAtPath(document, rootPath) ?? rawRoot;
   const relative = selectedPath.slice(rootPath.length);
   const selectedRaw = valueAtPath(rawRoot, relative);
@@ -190,7 +199,8 @@ export function ConditionInspector({
           document={document}
           selectedPath={nestedUsage ? selectedPath : (mode === "usage-condition" ? rootPath : selectedPath)}
           selectedValue={nestedUsage ?? (mode === "usage-condition" ? rawUsage : value)}
-          editable={nestedUsage ? true : (mode !== "usage-condition" || relative.length === 0)}
+          editable={!readOnlyContext
+            && (nestedUsage ? true : (mode !== "usage-condition" || relative.length === 0))}
           excludeName={
             mode === "definition-condition" && !nestedUsage
               ? String(rootPath[2] ?? "")

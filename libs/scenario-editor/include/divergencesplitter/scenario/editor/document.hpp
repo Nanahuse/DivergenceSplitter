@@ -22,6 +22,11 @@ namespace divergencesplitter::scenario_editor {
 
 [[nodiscard]] std::string export_scenario_yaml(const ScenarioDocument& document);
 void save_scenario_document(const ScenarioDocument& document, const std::filesystem::path& path);
+void save_scenario_document(
+    const ScenarioDocument& document,
+    const std::filesystem::path& path,
+    const std::filesystem::path& shared_definitions_directory
+);
 
 [[nodiscard]] nlohmann::json value_to_json(const Value& value);
 [[nodiscard]] Value value_from_json(const nlohmann::json& value);
