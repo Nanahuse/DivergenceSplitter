@@ -190,7 +190,9 @@ ScenarioBuilderOperationResult ScenarioBuilderApplication::add_asset() {
     }
     const auto source = platform_.pick_image(workspace_.asset_directory());
     if (source.empty()) {
-        return {};
+        ScenarioBuilderOperationResult result;
+        result.messages.push_back(json{{"type", "cancelled"}});
+        return result;
     }
     const std::string asset = workspace_.import_asset(source);
     ScenarioBuilderOperationResult result;

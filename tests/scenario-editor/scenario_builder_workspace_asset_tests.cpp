@@ -240,6 +240,25 @@ TEST(ScenarioEditorBridge, AddAssetImportsImageAndPublishesMessages) {
     EXPECT_EQ(harness.platform.image_calls, 1);
 }
 
+TEST(ScenarioEditorBridge, AddAssetCancellationReturnsRequestMatchedResponse) {
+    TemporaryDirectory workspace_directory;
+    Harness harness;
+    harness.platform.workspace_path = workspace_directory.path();
+    (void)harness.send(json{{"type", "openWorkspace"}});
+    const auto before = harness.application.state();
+
+    const auto result = harness.send(json{
+        {"type", "addAsset"},
+        {"requestId", 41},
+    });
+    ASSERT_EQ(result.messages.size(), 1U);
+    EXPECT_EQ(result.messages[0]["type"], "cancelled");
+    EXPECT_EQ(result.messages[0]["requestId"], 41);
+    EXPECT_FALSE(result.title.has_value());
+    EXPECT_EQ(harness.application.state(), before);
+    EXPECT_EQ(harness.platform.image_calls, 1);
+}
+
 TEST(ScenarioEditorBridge, AddAssetAcknowledgesImportAfterStatePublicationError) {
 #ifdef _WIN32
     TemporaryDirectory workspace_directory;

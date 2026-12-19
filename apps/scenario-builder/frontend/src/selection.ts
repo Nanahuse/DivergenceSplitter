@@ -304,3 +304,82 @@ export function inferSplitMutation(
   }
   return null;
 }
+
+export function adjustSelectionForSplitIdentity(
+  selection: Selection,
+  selectedPath: Path | null,
+  previousSplitIds: readonly number[],
+  nextSplitIds: readonly number[],
+): { selection: Selection; selectedPath: Path | null } {
+  if (!selection
+      || (selection.kind !== "split" && selection.kind !== "rule"
+        && selection.kind !== "sequence-rule")) {
+    return { selection, selectedPath };
+  }
+  const oldIndex = selectedSplitIndex(selection);
+  if (oldIndex === null || oldIndex < 0 || oldIndex >= previousSplitIds.length) {
+    return { selection, selectedPath };
+  }
+  const selectedId = previousSplitIds[oldIndex];
+  const nextIndex = nextSplitIds.indexOf(selectedId);
+  if (nextIndex === -1) {
+    if (nextSplitIds.length === 0) {
+      return { selection: null, selectedPath: null };
+    }
+    return {
+      selection: {
+        kind: "split",
+        index: Math.min(oldIndex, nextSplitIds.length - 1),
+      },
+      selectedPath: null,
+    };
+  }
+  if (nextIndex === oldIndex) {
+    return { selection, selectedPath };
+  }
+  let nextSelection: Selection;
+  if (selection.kind === "split") {
+    nextSelection = { kind: "split", index: nextIndex };
+  } else if (selection.kind === "rule") {
+    nextSelection = { ...selection, split: nextIndex };
+  } else {
+    nextSelection = { ...selection, split: nextIndex };
+  }
+  const nextPath = selectedPath && selectedPath[0] === "splits"
+    ? selectedPath.map((part, index) => index === 1 ? nextIndex : part)
+    : selectedPath;
+  return { selection: nextSelection, selectedPath: nextPath };
+}
+
+export function adjustSelectionForSplitStateChange(
+  selection: Selection,
+  selectedPath: Path | null,
+  previousSplits: readonly Split[],
+  nextSplits: readonly Split[],
+  previousSplitIds?: readonly number[] | null,
+  nextSplitIds?: readonly number[] | null,
+  fallbackMutation?: SplitMutation | null,
+): { selection: Selection; selectedPath: Path | null } {
+  if (validSplitIds(previousSplits, previousSplitIds)
+      && validSplitIds(nextSplits, nextSplitIds)) {
+    return adjustSelectionForSplitIdentity(
+      selection,
+      selectedPath,
+      previousSplitIds,
+      nextSplitIds,
+    );
+  }
+  return adjustSelectionForSplitMutation(
+    selection,
+    selectedPath,
+    fallbackMutation === undefined
+      ? inferSplitMutation(
+          previousSplits,
+          nextSplits,
+          previousSplitIds,
+          nextSplitIds,
+        )
+      : fallbackMutation,
+    nextSplits.length,
+  );
+}

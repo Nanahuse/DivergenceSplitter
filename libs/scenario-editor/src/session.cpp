@@ -1,6 +1,7 @@
 #include "divergencesplitter/scenario/editor/document.hpp"
 
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <optional>
 #include <string>
@@ -124,6 +125,29 @@ void commit_document(EditorSession& session, ScenarioDocument next) {
     session.document = std::move(next);
     session.redo_stack.clear();
     session.dirty = true;
+}
+
+std::uint64_t next_split_id_for(const EditorSession& session) {
+    std::uint64_t next = session.next_split_id == 0 ? 1 : session.next_split_id;
+    const auto consider = [&](const ScenarioDocument& document) {
+        if (document.split_ids.size() == document.splits.size()) {
+            for (const auto id : document.split_ids) {
+                if (id >= next) {
+                    next = id + 1;
+                }
+            }
+        } else if (document.splits.size() >= next) {
+            next = static_cast<std::uint64_t>(document.splits.size()) + 1;
+        }
+    };
+    consider(session.document);
+    for (const auto& document : session.undo_stack) {
+        consider(document);
+    }
+    for (const auto& document : session.redo_stack) {
+        consider(document);
+    }
+    return next;
 }
 
 bool uses_refreshed_shared_definitions(
@@ -302,6 +326,7 @@ EditorSession open_editor_session(
 ) {
     EditorSession session;
     session.document = load_scenario_document(path);
+    session.next_split_id = next_split_id_for(session);
     session.path = path;
     session.workspace_root = std::move(workspace_root);
     session.shared_definitions_base = normalized_directory(path.parent_path());
@@ -321,10 +346,17 @@ void apply_editor_command(EditorSession& session, const nlohmann::json& command)
         redo_editor(session);
         return;
     }
+    const std::optional<std::uint64_t> allocated_split_id =
+        type == "add_split"
+            ? std::optional<std::uint64_t>{next_split_id_for(session)}
+            : std::nullopt;
     ScenarioDocument next = session.document;
-    detail::mutate_document(next, command);
+    detail::mutate_document(next, command, allocated_split_id);
     validate_scenario_document(next);
     commit_document(session, std::move(next));
+    if (allocated_split_id) {
+        session.next_split_id = *allocated_split_id + 1;
+    }
 }
 
 void set_shared_definitions(

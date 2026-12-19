@@ -24,7 +24,11 @@ void handle_add_condition(ScenarioDocument& document, const nlohmann::json& comm
 void handle_remove_condition(ScenarioDocument& document, const nlohmann::json& command);
 void handle_move_condition(ScenarioDocument& document, const nlohmann::json& command);
 void handle_set_optional_condition(ScenarioDocument& document, const nlohmann::json& command);
-void handle_add_split(ScenarioDocument& document, const nlohmann::json& command);
+void handle_add_split(
+    ScenarioDocument& document,
+    const nlohmann::json& command,
+    std::optional<std::uint64_t> allocated_split_id
+);
 void handle_remove_split(ScenarioDocument& document, const nlohmann::json& command);
 void handle_move_split(ScenarioDocument& document, const nlohmann::json& command);
 void handle_set_split_manual(ScenarioDocument& document, const nlohmann::json& command);

@@ -16,8 +16,7 @@ import {
   type PreviewImage,
 } from "./model.ts";
 import {
-  adjustSelectionForSplitMutation,
-  inferSplitMutation,
+  adjustSelectionForSplitStateChange,
   selectionPath,
   splitMutationForCommand,
   type Selection,
@@ -102,29 +101,16 @@ export function useEditorSession() {
       onState(nextState, requestId) {
         const pending = consumePendingCommand(requestId);
         const previousState = stateRef.current;
-        let mutation: SplitMutation | null | undefined;
-        if (pending?.action === "command") {
-          mutation = pending.mutation;
-        } else if (pending?.action === "shared-definitions") {
-          mutation = null;
-        } else if (pending?.action === "undo" || pending?.action === "redo") {
-          mutation = previousState
-            ? inferSplitMutation(
-                previousState.document.splits,
-                nextState.document.splits,
-                previousState.document.split_ids,
-                nextState.document.split_ids,
-              )
-            : null;
-        }
-
-        if (mutation) {
+        if (previousState && pending && pending.action !== "shared-definitions") {
           const current = locationRef.current;
-          const next = adjustSelectionForSplitMutation(
+          const next = adjustSelectionForSplitStateChange(
             current.selection,
             current.selectedPath,
-            mutation,
-            nextState.document.splits.length,
+            previousState.document.splits,
+            nextState.document.splits,
+            previousState.document.split_ids,
+            nextState.document.split_ids,
+            pending.action === "command" ? pending.mutation : undefined,
           );
           if (next.selection !== current.selection || next.selectedPath !== current.selectedPath) {
             select(next.selection, next.selectedPath);
@@ -164,13 +150,19 @@ export function useEditorSession() {
         setError(hostError.message);
       },
       onCancelled(requestId) {
-        const pending = pendingCommands.current;
         if (requestId === undefined) {
+          const pending = pendingCommands.current;
           if (pending[0]?.action === "shared-definitions") {
             pending.shift();
           }
           return;
         }
+        const assetIndex = pendingAssets.current.findIndex((entry) =>
+          entry.requestId === requestId);
+        if (assetIndex !== -1) {
+          pendingAssets.current.splice(assetIndex, 1);
+        }
+        const pending = pendingCommands.current;
         const index = pending.findIndex((entry) =>
           entry.requestId === requestId && entry.action === "shared-definitions");
         if (index !== -1) {

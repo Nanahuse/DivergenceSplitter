@@ -158,7 +158,11 @@ void handle_set_optional_condition(
     }
 }
 
-void handle_add_split(ScenarioDocument& document, const nlohmann::json& command) {
+void handle_add_split(
+    ScenarioDocument& document,
+    const nlohmann::json& command,
+    std::optional<std::uint64_t> allocated_split_id
+) {
     ensure_split_ids(document);
     const std::size_t index = command.contains("index")
         ? command.at("index").get<std::size_t>()
@@ -166,7 +170,7 @@ void handle_add_split(ScenarioDocument& document, const nlohmann::json& command)
     if (index > document.splits.size()) {
         throw ScenarioEditorError("split index is out of range");
     }
-    const std::uint64_t split_id = next_split_id(document);
+    const std::uint64_t split_id = allocated_split_id.value_or(next_split_id(document));
     if (command.value("manual", false)) {
         document.splits.insert(
             document.splits.begin() + static_cast<std::ptrdiff_t>(index),

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <filesystem>
 #include <stdexcept>
 #include <string>
@@ -37,6 +38,7 @@ struct EditorSession {
     std::filesystem::path workspace_root;
     std::filesystem::path shared_definitions_base;
     bool dirty{false};
+    std::uint64_t next_split_id{1};
     std::vector<ScenarioDocument> undo_stack;
     std::vector<ScenarioDocument> redo_stack;
 };

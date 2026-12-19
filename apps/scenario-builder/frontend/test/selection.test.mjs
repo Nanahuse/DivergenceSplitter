@@ -2,7 +2,9 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import {
+  adjustSelectionForSplitIdentity,
   adjustSelectionForSplitMutation,
+  adjustSelectionForSplitStateChange,
   inferSplitMutation,
   inverseSplitMutation,
   selectedSplitIndex,
@@ -207,4 +209,72 @@ test("uses split identities to disambiguate duplicate native split shapes", () =
     inferSplitMutation([empty], [withRule], [1], [1]),
     null,
   );
+});
+
+test("reconciles selection by split identity across multiple structural edits", () => {
+  const result = adjustSelectionForSplitIdentity(
+    { kind: "rule", split: 2, rule: 1 },
+    ["splits", 2, "rules", 1, "condition"],
+    [3, 2, 1],
+    [1, 2, 3],
+  );
+  assert.deepEqual(result.selection, { kind: "rule", split: 0, rule: 1 });
+  assert.deepEqual(
+    result.selectedPath,
+    ["splits", 0, "rules", 1, "condition"],
+  );
+});
+
+test("clears a nested selection path when the selected split identity disappears", () => {
+  const result = adjustSelectionForSplitIdentity(
+    { kind: "sequence-rule", split: 2, rule: 0, step: 1 },
+    ["splits", 2, "rules", 0, "sequence", 1, "condition"],
+    [1, 2, 4],
+    [1, 2, 3],
+  );
+  assert.deepEqual(result.selection, { kind: "split", index: 2 });
+  assert.equal(result.selectedPath, null);
+
+  const shortened = adjustSelectionForSplitIdentity(
+    { kind: "split", index: 2 },
+    null,
+    [1, 2, 4],
+    [1, 2],
+  );
+  assert.deepEqual(shortened.selection, { kind: "split", index: 1 });
+  assert.equal(shortened.selectedPath, null);
+});
+
+test("reconciles state changes by identity and falls back for legacy snapshots", () => {
+  const empty = { rules: [] };
+  const reordered = adjustSelectionForSplitStateChange(
+    { kind: "split", index: 2 },
+    null,
+    [empty, empty, empty],
+    [empty, empty, empty],
+    [3, 2, 1],
+    [1, 2, 3],
+  );
+  assert.deepEqual(reordered.selection, { kind: "split", index: 0 });
+
+  const first = { rules: [{ action: "first" }] };
+  const second = { rules: [{ action: "second" }] };
+  const inferred = adjustSelectionForSplitStateChange(
+    { kind: "split", index: 1 },
+    null,
+    [first, second],
+    [second, first],
+  );
+  assert.deepEqual(inferred.selection, { kind: "split", index: 0 });
+
+  const hinted = adjustSelectionForSplitStateChange(
+    { kind: "split", index: 0 },
+    null,
+    [empty],
+    [empty, empty],
+    null,
+    null,
+    { kind: "add", index: 1 },
+  );
+  assert.deepEqual(hinted.selection, { kind: "split", index: 0 });
 });

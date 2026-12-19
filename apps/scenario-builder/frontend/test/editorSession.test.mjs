@@ -856,3 +856,101 @@ test("an asset import error cancels only its matching queued callback", () => {
     harness.unmount();
   }
 });
+
+test("pruned undo remaps selection by split identity across several edits", () => {
+  const harness = createEditorSessionHarness();
+  try {
+    harness.send(editorState({
+      splits: ["C", "B", "A"],
+      splitIds: [3, 2, 1],
+      canUndo: true,
+    }));
+    selectSplit(harness, 2);
+
+    harness.posted.length = 0;
+    harness.current.runCommand({ type: "undo" });
+    const undoId = assertPostedRequest(harness, {
+      type: "command",
+      command: { type: "undo" },
+    });
+    harness.send(editorState({
+      splits: ["A", "B", "C"],
+      splitIds: [1, 2, 3],
+      canUndo: false,
+      canRedo: true,
+      requestId: undoId,
+    }));
+    assert.deepEqual(harness.current.selection, { kind: "split", index: 0 });
+  } finally {
+    harness.unmount();
+  }
+});
+
+test("pruned undo clears a nested rule selection when the replacement split disappears", () => {
+  const harness = createEditorSessionHarness();
+  try {
+    const empty = { rules: [] };
+    const withRule = {
+      rules: [{ condition: { type: "elapsed" }, action: "split" }],
+    };
+    harness.send(editorState({
+      splits: [empty, empty, withRule],
+      splitIds: [1, 2, 4],
+      canUndo: true,
+    }));
+    harness.current.select({ kind: "rule", split: 2, rule: 0 });
+    harness.flush();
+    assert.deepEqual(harness.current.selectedPath, [
+      "splits",
+      2,
+      "rules",
+      0,
+      "condition",
+    ]);
+
+    harness.posted.length = 0;
+    harness.current.runCommand({ type: "undo" });
+    const undoId = assertPostedRequest(harness, {
+      type: "command",
+      command: { type: "undo" },
+    });
+    harness.send(editorState({
+      splits: [empty, empty, empty],
+      splitIds: [1, 2, 3],
+      canUndo: false,
+      canRedo: true,
+      requestId: undoId,
+    }));
+    assert.deepEqual(harness.current.selection, { kind: "split", index: 2 });
+    assert.equal(harness.current.selectedPath, null);
+  } finally {
+    harness.unmount();
+  }
+});
+
+test("a cancelled asset import retires only its queued callback before a later import", () => {
+  const harness = createEditorSessionHarness();
+  try {
+    harness.posted.length = 0;
+    const applied = [];
+    harness.current.addAsset((asset) => applied.push(["first", asset]));
+    const firstId = assertPostedRequest(harness, { type: "addAsset" });
+    harness.send({ type: "cancelled", requestId: firstId });
+
+    harness.posted.length = 0;
+    harness.current.addAsset((asset) => applied.push(["second", asset]));
+    const secondId = assertPostedRequest(harness, { type: "addAsset" });
+    harness.send({
+      type: "assetAdded",
+      asset: "Asset/second.png",
+      requestId: secondId,
+    });
+    harness.send({
+      type: "assetAdded",
+      asset: "Asset/stale.png",
+    });
+    assert.deepEqual(applied, [["second", "Asset/second.png"]]);
+  } finally {
+    harness.unmount();
+  }
+});

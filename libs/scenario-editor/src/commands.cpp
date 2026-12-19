@@ -23,7 +23,6 @@ const std::unordered_map<std::string, CommandHandler>& command_registry() {
         {"remove_condition", commands::rules::handle_remove_condition},
         {"move_condition", commands::rules::handle_move_condition},
         {"set_optional_condition", commands::rules::handle_set_optional_condition},
-        {"add_split", commands::rules::handle_add_split},
         {"remove_split", commands::rules::handle_remove_split},
         {"move_split", commands::rules::handle_move_split},
         {"set_split_manual", commands::rules::handle_set_split_manual},
@@ -83,8 +82,20 @@ const std::unordered_map<std::string, CommandHandler>& command_registry() {
 
 }  // namespace
 
-void detail::mutate_document(ScenarioDocument& document, const nlohmann::json& command) {
+void detail::mutate_document(
+    ScenarioDocument& document,
+    const nlohmann::json& command,
+    std::optional<std::uint64_t> allocated_split_id
+) {
     const std::string type = command.at("type").get<std::string>();
+    if (type == "add_split") {
+        commands::rules::handle_add_split(
+            document,
+            command,
+            allocated_split_id
+        );
+        return;
+    }
     const auto& registry = command_registry();
     const auto handler = registry.find(type);
     if (handler == registry.end()) {
