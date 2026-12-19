@@ -234,6 +234,28 @@ function detectorDefinition(name, external = false) {
   };
 }
 
+function sharedResolvedRootSplit(kind, children) {
+  const rule = {
+    condition: { use: "timed" },
+    condition_resolved: { type: "all", conditions: children },
+    action: "continue",
+  };
+  return { rules: kind === "rule" ? [rule] : [{ sequence: [rule] }] };
+}
+
+function sharedRootLocation(kind) {
+  if (kind === "rule") {
+    return {
+      selection: { kind: "rule", split: 0, rule: 0 },
+      rootPath: ["splits", 0, "rules", 0, "condition"],
+    };
+  }
+  return {
+    selection: { kind: "sequence-rule", split: 0, rule: 0, step: 0 },
+    rootPath: ["splits", 0, "rules", 0, "sequence", 0, "condition"],
+  };
+}
+
 function selectSplit(harness, index) {
   harness.current.select({ kind: "split", index });
   harness.flush();
@@ -416,6 +438,98 @@ test("a replacement state keeps a selected definition that still exists", () => 
     ]);
   } finally {
     harness.unmount();
+  }
+});
+
+test("undo and redo keep children of resolved shared rule and sequence-step roots", () => {
+  const children = [
+    { type: "elapsed", duration: "1s" },
+    { type: "elapsed", duration: "2s" },
+  ];
+
+  for (const kind of ["rule", "sequence"]) {
+    const split = sharedResolvedRootSplit(kind, children);
+    const { selection, rootPath } = sharedRootLocation(kind);
+    const selectedPath = [...rootPath, "conditions", 1];
+    for (const action of ["undo", "redo"]) {
+      const harness = createEditorSessionHarness();
+      try {
+        harness.send(editorState({
+          splits: [split, "Other"],
+          splitIds: [10, 20],
+          canUndo: true,
+          canRedo: true,
+        }));
+        harness.current.select(selection, selectedPath);
+        harness.flush();
+        assert.deepEqual(harness.current.selectedPath, selectedPath, `${kind} ${action} before`);
+
+        harness.posted.length = 0;
+        harness.current.runCommand({ type: action });
+        const requestId = assertPostedRequest(harness, {
+          type: "command",
+          command: { type: action },
+        }, `${kind} ${action}`);
+        harness.send(editorState({
+          splits: [split, "Other"],
+          splitIds: [10, 20],
+          canUndo: true,
+          canRedo: true,
+          requestId,
+        }));
+
+        assert.deepEqual(harness.current.selection, selection, `${kind} ${action} selection`);
+        assert.deepEqual(harness.current.selectedPath, selectedPath, `${kind} ${action} path`);
+      } finally {
+        harness.unmount();
+      }
+    }
+  }
+});
+
+test("shared-file replacement preserves or removes selected resolved-root children", () => {
+  const firstChild = { type: "elapsed", duration: "1s" };
+  const secondChild = { type: "elapsed", duration: "2s" };
+  const children = [firstChild, secondChild];
+  const scenarios = [
+    { name: "preserved", replacement: children, removed: false },
+    { name: "removed", replacement: [firstChild], removed: true },
+  ];
+
+  for (const kind of ["rule", "sequence"]) {
+    const { selection, rootPath } = sharedRootLocation(kind);
+    const selectedPath = [...rootPath, "conditions", 1];
+    for (const scenario of scenarios) {
+      const harness = createEditorSessionHarness();
+      try {
+        harness.send(editorState({
+          splits: [sharedResolvedRootSplit(kind, children), "Other"],
+          splitIds: [10, 20],
+          shared: "shared.yaml",
+        }));
+        harness.current.select(selection, selectedPath);
+        harness.flush();
+        assert.deepEqual(harness.current.selectedPath, selectedPath, `${kind} ${scenario.name} before`);
+
+        harness.posted.length = 0;
+        harness.current.pickSharedDefinitions();
+        const requestId = assertPostedRequest(harness, {
+          type: "pickSharedDefinitions",
+        }, `${kind} ${scenario.name}`);
+        harness.send(editorState({
+          splits: [sharedResolvedRootSplit(kind, scenario.replacement), "Other"],
+          splitIds: [10, 20],
+          shared: "replacement.yaml",
+          requestId,
+        }));
+
+        const expectedPath = scenario.removed ? rootPath : selectedPath;
+        assert.deepEqual(harness.current.selection, selection, `${kind} ${scenario.name} selection`);
+        assert.deepEqual(harness.current.selectedPath, expectedPath, `${kind} ${scenario.name} path`);
+      } finally {
+        harness.unmount();
+      }
+    }
   }
 });
 

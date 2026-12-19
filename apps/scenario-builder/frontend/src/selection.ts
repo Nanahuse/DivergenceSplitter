@@ -1,4 +1,4 @@
-import type { JsonValue, Path, ScenarioDocument } from "./model";
+import { isSharedUse, type JsonValue, type Path, type ScenarioDocument } from "./model.ts";
 
 export type SpecialCondition =
   | "start_condition"
@@ -398,6 +398,17 @@ function isConditionNodePath(path: Path): boolean {
   return parent === "conditions" && typeof last === "number";
 }
 
+function displayedConditionRoot(
+  root: { condition?: JsonValue; condition_resolved?: JsonValue } | undefined,
+): JsonValue | undefined {
+  if (!root) {
+    return undefined;
+  }
+  return isSharedUse(root.condition)
+    ? (root.condition_resolved ?? root.condition)
+    : root.condition;
+}
+
 function conditionRootForSelection(
   selection: Selection,
   splits: readonly Split[],
@@ -406,11 +417,12 @@ function conditionRootForSelection(
     return undefined;
   }
   if (selection.kind === "rule") {
-    return splits[selection.split]?.rules[selection.rule]?.condition;
+    return displayedConditionRoot(splits[selection.split]?.rules[selection.rule]);
   }
   if (selection.kind === "sequence-rule") {
-    return splits[selection.split]?.rules[selection.rule]
-      ?.sequence?.[selection.step]?.condition;
+    return displayedConditionRoot(
+      splits[selection.split]?.rules[selection.rule]?.sequence?.[selection.step],
+    );
   }
   return undefined;
 }
@@ -486,5 +498,16 @@ export function adjustSelectionForSplitStateChange(
       adjusted.selectedPath,
       nextSplits,
     ),
+  };
+}
+
+export function reconcileSelectedConditionPath(
+  selection: Selection,
+  selectedPath: Path | null,
+  splits: readonly Split[],
+): { selection: Selection; selectedPath: Path | null } {
+  return {
+    selection,
+    selectedPath: normalizeSelectedConditionPath(selection, selectedPath, splits),
   };
 }

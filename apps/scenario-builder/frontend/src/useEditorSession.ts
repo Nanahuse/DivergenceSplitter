@@ -17,6 +17,7 @@ import {
 } from "./model.ts";
 import {
   adjustSelectionForSplitStateChange,
+  reconcileSelectedConditionPath,
   selectionPath,
   splitMutationForCommand,
   type Selection,
@@ -115,17 +116,23 @@ export function useEditorSession() {
       onState(nextState, requestId) {
         const pending = consumePendingCommand(requestId);
         const previousState = stateRef.current;
-        if (previousState && pending && pending.action !== "shared-definitions") {
+        if (previousState && pending) {
           const current = locationRef.current;
-          const next = adjustSelectionForSplitStateChange(
-            current.selection,
-            current.selectedPath,
-            previousState.document.splits,
-            nextState.document.splits,
-            previousState.document.split_ids,
-            nextState.document.split_ids,
-            pending.action === "command" ? pending.mutation : undefined,
-          );
+          const next = pending.action === "shared-definitions"
+            ? reconcileSelectedConditionPath(
+                current.selection,
+                current.selectedPath,
+                nextState.document.splits,
+              )
+            : adjustSelectionForSplitStateChange(
+                current.selection,
+                current.selectedPath,
+                previousState.document.splits,
+                nextState.document.splits,
+                previousState.document.split_ids,
+                nextState.document.split_ids,
+                pending.action === "command" ? pending.mutation : undefined,
+              );
           if (next.selection !== current.selection || next.selectedPath !== current.selectedPath) {
             select(next.selection, next.selectedPath);
           }

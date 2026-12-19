@@ -381,3 +381,48 @@ test("keeps a valid remapped descendant path in the destination state", () => {
     "duration",
   ]);
 });
+
+test("validates selected children against resolved shared rule trees", () => {
+  const firstChild = { type: "elapsed", duration: "1s" };
+  const secondChild = { type: "elapsed", duration: "2s" };
+  const fullRoot = { type: "all", conditions: [firstChild, secondChild] };
+  const reducedRoot = { type: "all", conditions: [firstChild] };
+
+  for (const kind of ["rule", "sequence"]) {
+    const makeSplit = (resolvedRoot) => {
+      const rule = {
+        condition: { use: "timed" },
+        condition_resolved: resolvedRoot,
+        action: "continue",
+      };
+      return { rules: kind === "rule" ? [rule] : [{ sequence: [rule] }] };
+    };
+    const selection = kind === "rule"
+      ? { kind: "rule", split: 0, rule: 0 }
+      : { kind: "sequence-rule", split: 0, rule: 0, step: 0 };
+    const rootPath = kind === "rule"
+      ? ["splits", 0, "rules", 0, "condition"]
+      : ["splits", 0, "rules", 0, "sequence", 0, "condition"];
+    const selectedPath = [...rootPath, "conditions", 1];
+
+    const preserved = adjustSelectionForSplitStateChange(
+      selection,
+      selectedPath,
+      [makeSplit(fullRoot)],
+      [makeSplit(fullRoot)],
+      [8],
+      [8],
+    );
+    assert.deepEqual(preserved.selectedPath, selectedPath, `${kind} preserved`);
+
+    const removed = adjustSelectionForSplitStateChange(
+      selection,
+      selectedPath,
+      [makeSplit(fullRoot)],
+      [makeSplit(reducedRoot)],
+      [8],
+      [8],
+    );
+    assert.deepEqual(removed.selectedPath, rootPath, `${kind} removed`);
+  }
+});
