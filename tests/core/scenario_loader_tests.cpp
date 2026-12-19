@@ -13,6 +13,7 @@
 #include "divergencesplitter/detector/detectors.hpp"
 #include "divergencesplitter/runtime/session.hpp"
 #include "divergencesplitter/runtime/scenario_runtime.hpp"
+#include "divergencesplitter/text.hpp"
 #include "test_filesystem.hpp"
 #include "test_support.hpp"
 
@@ -1141,7 +1142,7 @@ start_condition:
 splits: []
 )");
     const VideoSourceConfiguration source{
-        (directory.path() / "input.mp4").string(), {},
+        path_to_utf8(directory.path() / "input.mp4"), {},
     };
     const auto loaded = load_profile_scenario(path, source);
     ASSERT_TRUE(loaded.scenario.start_condition);
@@ -1172,7 +1173,7 @@ start_condition: {type: elapsed, duration: 1s}
 splits: []
 )");
     Profile profile;
-    profile.instances.push_back({{54000}, path.string()});
+    profile.instances.push_back({{54000}, path_to_utf8(path)});
     profile.source = VideoSourceConfiguration{"", {}};
 
     try {
