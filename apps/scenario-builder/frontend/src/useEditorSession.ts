@@ -116,9 +116,9 @@ export function useEditorSession() {
       onState(nextState, requestId) {
         const pending = consumePendingCommand(requestId);
         const previousState = stateRef.current;
-        if (previousState && pending) {
+        if (previousState) {
           const current = locationRef.current;
-          const next = pending.action === "shared-definitions"
+          const next = !pending || pending.action === "shared-definitions"
             ? reconcileSelectedConditionPath(
                 current.selection,
                 current.selectedPath,

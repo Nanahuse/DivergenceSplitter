@@ -678,6 +678,109 @@ test("shared-file replacement reconciles same-name external definition children"
   }
 });
 
+test("save and save as reconcile refreshed condition paths", () => {
+  const firstChild = { type: "elapsed", duration: "1s" };
+  const secondChild = { type: "elapsed", duration: "2s" };
+  const fullRoot = { type: "all", conditions: [firstChild, secondChild] };
+  const reducedRoot = { type: "all", conditions: [firstChild] };
+  const operations = [
+    { name: "save", type: "save" },
+    { name: "save as", type: "saveAs" },
+  ];
+  const results = [
+    { name: "preserved", resolved: fullRoot, removed: false },
+    { name: "removed", resolved: reducedRoot, removed: true },
+  ];
+  const locations = [
+    {
+      name: "start condition",
+      selection: { kind: "special", name: "start_condition" },
+      rootPath: ["start_condition"],
+      state: (resolved) => editorState({
+        shared: "shared.yaml",
+        startCondition: { use: "timed" },
+        startResolved: resolved,
+      }),
+    },
+    {
+      name: "reset condition",
+      selection: { kind: "special", name: "reset_condition" },
+      rootPath: ["reset_condition"],
+      state: (resolved) => editorState({
+        shared: "shared.yaml",
+        resetCondition: { use: "timed" },
+        resetResolved: resolved,
+      }),
+    },
+    {
+      name: "incomplete condition",
+      selection: { kind: "special", name: "incomplete_condition" },
+      rootPath: ["incomplete_condition"],
+      state: (resolved) => editorState({
+        shared: "shared.yaml",
+        incompleteCondition: { use: "timed" },
+        incompleteResolved: resolved,
+      }),
+    },
+    {
+      name: "resolved rule condition",
+      selection: { kind: "rule", split: 0, rule: 0 },
+      rootPath: ["splits", 0, "rules", 0, "condition"],
+      state: (resolved) => editorState({
+        shared: "shared.yaml",
+        splits: [sharedResolvedRootSplit("rule", resolved.conditions), "Other"],
+        splitIds: [10, 20],
+      }),
+    },
+    {
+      name: "external condition definition",
+      selection: { kind: "condition-definition", name: "external_condition" },
+      rootPath: ["definitions", "conditions", "external_condition"],
+      state: (resolved) => editorState({
+        shared: "shared.yaml",
+        definitions: {
+          conditions: [conditionDefinition(
+            "external_condition",
+            true,
+            resolved,
+            resolved,
+          )],
+          detectors: [],
+        },
+      }),
+    },
+  ];
+
+  for (const location of locations) {
+    const selectedPath = [...location.rootPath, "conditions", 1];
+    for (const operation of operations) {
+      for (const result of results) {
+        const label = `${location.name} ${operation.name} ${result.name}`;
+        const harness = createEditorSessionHarness();
+        try {
+          harness.send(location.state(fullRoot));
+          harness.current.select(location.selection, selectedPath);
+          harness.flush();
+          assert.deepEqual(harness.current.selectedPath, selectedPath, `${label} before`);
+
+          harness.posted.length = 0;
+          const requestId = sendToHost({ type: operation.type });
+          harness.send({
+            ...location.state(result.resolved),
+            requestId,
+          });
+
+          const expectedPath = result.removed ? location.rootPath : selectedPath;
+          assert.deepEqual(harness.current.selection, location.selection, `${label} selection`);
+          assert.deepEqual(harness.current.selectedPath, expectedPath, `${label} path`);
+        } finally {
+          harness.unmount();
+        }
+      }
+    }
+  }
+});
+
 test("shared-definition undo does not invert an earlier split move", () => {
   const harness = createEditorSessionHarness();
   try {
