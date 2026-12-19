@@ -1462,6 +1462,106 @@ splits: []
     );
 }
 
+TEST(ScenarioEditorSharedDefinitions, PreservesDuplicateSplitIdentityInHistoryAcrossSave)
+{
+    TemporaryDirectory directory;
+    const auto shared_file = directory.path() / "shared.yaml";
+    const auto scenario_file = directory.path() / "scenario.yaml";
+    write_text(shared_file, R"(
+schema_version: 2
+definitions:
+  conditions:
+    wait:
+      condition:
+        type: elapsed
+        duration: 1s
+)");
+    write_text(scenario_file, R"(
+schema_version: 2
+shared_definitions: shared.yaml
+start_condition: {type: elapsed, duration: 1s}
+splits:
+  - rules: []
+  - rules: []
+)");
+    auto session = open_editor_session(scenario_file);
+    ASSERT_EQ(
+        session.document.split_ids,
+        (std::vector<std::uint64_t>{1, 2})
+    );
+    apply_editor_command(session, nlohmann::json{
+        {"type", "add_split"},
+        {"index", 2},
+    });
+    apply_editor_command(session, nlohmann::json{
+        {"type", "move_split"},
+        {"from", 2},
+        {"to", 0},
+    });
+    apply_editor_command(session, nlohmann::json{
+        {"type", "use_condition"},
+        {"path", path({"start_condition"})},
+        {"name", "wait"},
+    });
+    apply_editor_command(session, nlohmann::json{
+        {"type", "inline_condition"},
+        {"path", path({"start_condition"})},
+    });
+    ASSERT_EQ(session.undo_stack.size(), 4U);
+
+    write_text(shared_file, R"(
+schema_version: 2
+definitions:
+  conditions:
+    fallback:
+      condition:
+        type: elapsed
+        duration: 1s
+)");
+    EXPECT_NO_THROW(save_editor_session(session, scenario_file));
+    EXPECT_EQ(session.undo_stack.size(), 3U);
+    EXPECT_EQ(
+        session.document.split_ids,
+        (std::vector<std::uint64_t>{3, 1, 2})
+    );
+    const nlohmann::json empty_split{{"rules", nlohmann::json::array()}};
+    const auto saved_state = editor_state_json(session);
+    ASSERT_EQ(saved_state["document"]["splits"].size(), 3U);
+    EXPECT_EQ(saved_state["document"]["splits"][0], empty_split);
+    EXPECT_EQ(saved_state["document"]["splits"][1], empty_split);
+    EXPECT_EQ(saved_state["document"]["splits"][2], empty_split);
+    EXPECT_EQ(
+        saved_state["document"]["split_ids"],
+        nlohmann::json::array({3, 1, 2})
+    );
+
+    apply_editor_command(session, nlohmann::json{{"type", "undo"}});
+    EXPECT_EQ(
+        editor_state_json(session)["document"]["split_ids"],
+        nlohmann::json::array({3, 1, 2})
+    );
+    apply_editor_command(session, nlohmann::json{{"type", "undo"}});
+    EXPECT_EQ(
+        editor_state_json(session)["document"]["split_ids"],
+        nlohmann::json::array({1, 2, 3})
+    );
+    apply_editor_command(session, nlohmann::json{{"type", "undo"}});
+    EXPECT_EQ(
+        editor_state_json(session)["document"]["split_ids"],
+        nlohmann::json::array({1, 2})
+    );
+    apply_editor_command(session, nlohmann::json{{"type", "redo"}});
+    EXPECT_EQ(
+        editor_state_json(session)["document"]["split_ids"],
+        nlohmann::json::array({1, 2, 3})
+    );
+    apply_editor_command(session, nlohmann::json{{"type", "redo"}});
+    EXPECT_EQ(
+        editor_state_json(session)["document"]["split_ids"],
+        nlohmann::json::array({3, 1, 2})
+    );
+}
+
 TEST(ScenarioEditorSharedDefinitions, RejectsSavingOverSharedDefinitionsThroughEquivalentPath) {
     TemporaryDirectory directory;
     const auto shared_file = directory.path() / "shared.yaml";

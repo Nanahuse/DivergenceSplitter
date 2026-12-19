@@ -78,6 +78,26 @@ test("cancelled responses reach the matching callback", (t) => {
   assert.deepEqual(received, [["cancelled"]]);
 });
 
+test("asset acknowledgments forward their request id", (t) => {
+  const send = webviewMessages(t);
+  const received = [];
+  const detach = listenToHost({
+    onState() {},
+    onError() {},
+    onAssetAdded(asset, requestId) {
+      received.push(["asset", asset, requestId]);
+    },
+    onCancelled() {},
+    onInputImage() {},
+    onReferenceImage() {},
+  });
+  t.after(detach);
+
+  send({ type: "assetAdded", asset: "Asset/source.png", requestId: 31 });
+
+  assert.deepEqual(received, [["asset", "Asset/source.png", 31]]);
+});
+
 test("state publication errors preserve the following asset acknowledgment", (t) => {
   const send = webviewMessages(t);
   const applied = [];

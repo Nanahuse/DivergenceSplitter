@@ -186,10 +186,80 @@ function sameSplits(left: readonly Split[], right: readonly Split[]): boolean {
     && left.every((split, index) => sameJsonValue(split, right[index]));
 }
 
+function validSplitIds(
+  splits: readonly Split[],
+  ids: readonly number[] | null | undefined,
+): ids is readonly number[] {
+  return Array.isArray(ids)
+    && ids.length === splits.length
+    && ids.every((id) => typeof id === "number" && Number.isFinite(id))
+    && new Set(ids).size === ids.length;
+}
+
+function sameSplitIds(left: readonly number[], right: readonly number[]): boolean {
+  return left.length === right.length
+    && left.every((id, index) => Object.is(id, right[index]));
+}
+
+function inferSplitMutationFromIds(
+  previousIds: readonly number[],
+  nextIds: readonly number[],
+): SplitMutation | null {
+  if (sameSplitIds(previousIds, nextIds)) {
+    return null;
+  }
+  if (nextIds.length === previousIds.length + 1) {
+    for (let index = 0; index < nextIds.length; index += 1) {
+      const withoutInserted = [
+        ...nextIds.slice(0, index),
+        ...nextIds.slice(index + 1),
+      ];
+      if (sameSplitIds(previousIds, withoutInserted)) {
+        return { kind: "add", index };
+      }
+    }
+    return null;
+  }
+  if (previousIds.length === nextIds.length + 1) {
+    for (let index = 0; index < previousIds.length; index += 1) {
+      const withoutRemoved = [
+        ...previousIds.slice(0, index),
+        ...previousIds.slice(index + 1),
+      ];
+      if (sameSplitIds(withoutRemoved, nextIds)) {
+        return { kind: "remove", index };
+      }
+    }
+    return null;
+  }
+  if (previousIds.length === nextIds.length) {
+    for (let from = 0; from < previousIds.length; from += 1) {
+      for (let to = 0; to < previousIds.length; to += 1) {
+        if (from === to) {
+          continue;
+        }
+        const reordered = [...previousIds];
+        const [moved] = reordered.splice(from, 1);
+        reordered.splice(to, 0, moved);
+        if (sameSplitIds(reordered, nextIds)) {
+          return { kind: "move", from, to };
+        }
+      }
+    }
+  }
+  return null;
+}
+
 export function inferSplitMutation(
   previousSplits: readonly Split[],
   nextSplits: readonly Split[],
+  previousSplitIds?: readonly number[] | null,
+  nextSplitIds?: readonly number[] | null,
 ): SplitMutation | null {
+  if (validSplitIds(previousSplits, previousSplitIds)
+      && validSplitIds(nextSplits, nextSplitIds)) {
+    return inferSplitMutationFromIds(previousSplitIds, nextSplitIds);
+  }
   if (sameSplits(previousSplits, nextSplits)) {
     return null;
   }

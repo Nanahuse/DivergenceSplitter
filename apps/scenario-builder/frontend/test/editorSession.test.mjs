@@ -173,6 +173,7 @@ function createEditorSessionHarness() {
 
 function editorState({
   splits = ["A", "B"],
+  splitIds,
   shared = null,
   canUndo = false,
   canRedo = false,
@@ -197,7 +198,9 @@ function editorState({
       reset_condition_resolved: null,
       incomplete_condition: null,
       incomplete_condition_resolved: null,
-      splits: splits.map((name) => ({ name, rules: [] })),
+      splits: splits.map((split) =>
+        typeof split === "string" ? { name: split, rules: [] } : split),
+      ...(splitIds === undefined ? {} : { split_ids: splitIds }),
     },
     canUndo,
     canRedo,
@@ -582,6 +585,273 @@ test("an interleaved save reply does not consume a shared-definitions pick", () 
     }));
     assert.deepEqual(splitNames(harness), ["A", "B"]);
     assert.deepEqual(harness.current.selection, { kind: "split", index: 1 });
+  } finally {
+    harness.unmount();
+  }
+});
+
+test("redo keeps selection on the original duplicate split", () => {
+  const empty = { rules: [] };
+  const harness = createEditorSessionHarness();
+  try {
+    harness.send(editorState({ splits: [empty], splitIds: [1] }));
+    selectSplit(harness, 0);
+
+    harness.posted.length = 0;
+    harness.current.runCommand({ type: "add_split", index: 1 });
+    const addId = assertPostedRequest(harness, {
+      type: "command",
+      command: { type: "add_split", index: 1 },
+    });
+    harness.send(editorState({
+      splits: [empty, empty],
+      splitIds: [1, 2],
+      canUndo: true,
+      requestId: addId,
+    }));
+    assert.deepEqual(harness.current.selection, { kind: "split", index: 0 });
+
+    harness.posted.length = 0;
+    harness.current.runCommand({ type: "undo" });
+    const undoId = assertPostedRequest(harness, {
+      type: "command",
+      command: { type: "undo" },
+    });
+    harness.send(editorState({
+      splits: [empty],
+      splitIds: [1],
+      canUndo: false,
+      canRedo: true,
+      requestId: undoId,
+    }));
+    assert.deepEqual(harness.current.selection, { kind: "split", index: 0 });
+
+    harness.posted.length = 0;
+    harness.current.runCommand({ type: "redo" });
+    const redoId = assertPostedRequest(harness, {
+      type: "command",
+      command: { type: "redo" },
+    });
+    harness.send(editorState({
+      splits: [empty, empty],
+      splitIds: [1, 2],
+      canUndo: true,
+      canRedo: false,
+      requestId: redoId,
+    }));
+    assert.deepEqual(harness.current.selection, { kind: "split", index: 0 });
+  } finally {
+    harness.unmount();
+  }
+});
+
+test("undo and redo preserve duplicate split identity for removal and moves", () => {
+  const empty = { rules: [] };
+  const removalHarness = createEditorSessionHarness();
+  try {
+    removalHarness.send(editorState({
+      splits: [empty, empty],
+      splitIds: [1, 2],
+      canUndo: true,
+    }));
+    selectSplit(removalHarness, 0);
+
+    removalHarness.posted.length = 0;
+    removalHarness.current.runCommand({ type: "remove_split", index: 1 });
+    const removeId = assertPostedRequest(removalHarness, {
+      type: "command",
+      command: { type: "remove_split", index: 1 },
+    });
+    removalHarness.send(editorState({
+      splits: [empty],
+      splitIds: [1],
+      canUndo: true,
+      requestId: removeId,
+    }));
+    assert.deepEqual(
+      removalHarness.current.selection,
+      { kind: "split", index: 0 },
+    );
+
+    removalHarness.posted.length = 0;
+    removalHarness.current.runCommand({ type: "undo" });
+    const undoId = assertPostedRequest(removalHarness, {
+      type: "command",
+      command: { type: "undo" },
+    });
+    removalHarness.send(editorState({
+      splits: [empty, empty],
+      splitIds: [1, 2],
+      canUndo: false,
+      canRedo: true,
+      requestId: undoId,
+    }));
+    assert.deepEqual(
+      removalHarness.current.selection,
+      { kind: "split", index: 0 },
+    );
+  } finally {
+    removalHarness.unmount();
+  }
+
+  const moveHarness = createEditorSessionHarness();
+  try {
+    moveHarness.send(editorState({
+      splits: [empty, empty, empty],
+      splitIds: [1, 2, 3],
+      canUndo: true,
+    }));
+    selectSplit(moveHarness, 0);
+
+    moveHarness.posted.length = 0;
+    moveHarness.current.runCommand({ type: "move_split", from: 0, to: 2 });
+    const moveId = assertPostedRequest(moveHarness, {
+      type: "command",
+      command: { type: "move_split", from: 0, to: 2 },
+    });
+    moveHarness.send(editorState({
+      splits: [empty, empty, empty],
+      splitIds: [2, 3, 1],
+      canUndo: true,
+      requestId: moveId,
+    }));
+    assert.deepEqual(moveHarness.current.selection, { kind: "split", index: 2 });
+
+    moveHarness.posted.length = 0;
+    moveHarness.current.runCommand({ type: "undo" });
+    const undoId = assertPostedRequest(moveHarness, {
+      type: "command",
+      command: { type: "undo" },
+    });
+    moveHarness.send(editorState({
+      splits: [empty, empty, empty],
+      splitIds: [1, 2, 3],
+      canUndo: false,
+      canRedo: true,
+      requestId: undoId,
+    }));
+    assert.deepEqual(moveHarness.current.selection, { kind: "split", index: 0 });
+
+    moveHarness.posted.length = 0;
+    moveHarness.current.runCommand({ type: "redo" });
+    const redoId = assertPostedRequest(moveHarness, {
+      type: "command",
+      command: { type: "redo" },
+    });
+    moveHarness.send(editorState({
+      splits: [empty, empty, empty],
+      splitIds: [2, 3, 1],
+      canUndo: true,
+      canRedo: false,
+      requestId: redoId,
+    }));
+    assert.deepEqual(moveHarness.current.selection, { kind: "split", index: 2 });
+  } finally {
+    moveHarness.unmount();
+  }
+});
+
+test("a failed shared-definitions clear keeps a queued asset callback", () => {
+  const harness = createEditorSessionHarness();
+  try {
+    harness.send(editorState({ shared: "shared.yaml" }));
+    harness.posted.length = 0;
+    harness.current.clearSharedDefinitions();
+    assert.equal(harness.posted.length, 1);
+    const clearId = harness.posted[0].requestId;
+    assert.equal(typeof clearId, "number");
+    assert.deepEqual(
+      { ...harness.posted[0], requestId: undefined },
+      { type: "clearSharedDefinitions", requestId: undefined },
+    );
+
+    const applied = [];
+    harness.current.addAsset((asset) => applied.push(asset));
+    assert.equal(harness.posted.length, 2);
+    const assetId = harness.posted[1].requestId;
+    assert.equal(typeof assetId, "number");
+    assert.notEqual(assetId, clearId);
+    assert.deepEqual(
+      { ...harness.posted[1], requestId: undefined },
+      { type: "addAsset", requestId: undefined },
+    );
+
+    harness.send({
+      type: "error",
+      message: "could not clear shared definitions",
+      requestId: clearId,
+    });
+    harness.send({
+      type: "assetAdded",
+      asset: "Asset/mismatched.png",
+      requestId: clearId,
+    });
+    assert.deepEqual(applied, []);
+
+    harness.send({
+      type: "assetAdded",
+      asset: "Asset/source.png",
+      requestId: assetId,
+    });
+    assert.deepEqual(applied, ["Asset/source.png"]);
+  } finally {
+    harness.unmount();
+  }
+});
+
+test("a state-publication error still delivers the matching asset acknowledgment", () => {
+  const harness = createEditorSessionHarness();
+  try {
+    harness.posted.length = 0;
+    const applied = [];
+    harness.current.addAsset((asset) => applied.push(asset));
+    const assetId = assertPostedRequest(harness, { type: "addAsset" });
+
+    harness.send({
+      type: "error",
+      message: "could not list workspace scenarios",
+      scope: "state",
+      requestId: assetId,
+    });
+    harness.send({
+      type: "assetAdded",
+      asset: "Asset/source.png",
+      requestId: assetId,
+    });
+    assert.deepEqual(applied, ["Asset/source.png"]);
+  } finally {
+    harness.unmount();
+  }
+});
+
+test("an asset import error cancels only its matching queued callback", () => {
+  const harness = createEditorSessionHarness();
+  try {
+    harness.posted.length = 0;
+    const applied = [];
+    harness.current.addAsset((asset) => applied.push(["first", asset]));
+    const firstId = assertPostedRequest(harness, { type: "addAsset" });
+
+    harness.posted.length = 0;
+    harness.current.addAsset((asset) => applied.push(["second", asset]));
+    const secondId = assertPostedRequest(harness, { type: "addAsset" });
+
+    harness.send({
+      type: "error",
+      message: "could not import image",
+      requestId: firstId,
+    });
+    harness.send({
+      type: "assetAdded",
+      asset: "Asset/first.png",
+      requestId: firstId,
+    });
+    harness.send({
+      type: "assetAdded",
+      asset: "Asset/second.png",
+      requestId: secondId,
+    });
+    assert.deepEqual(applied, [["second", "Asset/second.png"]]);
   } finally {
     harness.unmount();
   }

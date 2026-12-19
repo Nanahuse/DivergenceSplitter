@@ -21,7 +21,7 @@ type HostRequest =
 interface HostListeners {
   onState: (state: EditorState, requestId?: number) => void;
   onError: (error: HostError, requestId?: number) => void;
-  onAssetAdded: (asset: string) => void;
+  onAssetAdded: (asset: string, requestId?: number) => void;
   onCancelled: (requestId?: number) => void;
   onInputImage: (image: PreviewImage) => void;
   onReferenceImage: (reference: string, url: string) => void;
@@ -81,7 +81,7 @@ export function listenToHost(listeners: HostListeners): () => void {
     } else if (message.type === "assetAdded") {
       const asset = (event.data as { asset?: string }).asset;
       if (typeof asset === "string") {
-        listeners.onAssetAdded(asset);
+        listeners.onAssetAdded(asset, requestId);
       }
     } else if (message.type === "cancelled") {
       listeners.onCancelled(requestId);

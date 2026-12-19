@@ -268,6 +268,10 @@ ScenarioDocument document_from_v2(scenario::v2::Document source) {
         document.incomplete_condition = ConditionUsage{std::move(*source.incomplete_condition)};
     }
     document.splits = parse_splits(source.splits);
+    document.split_ids.reserve(document.splits.size());
+    for (std::size_t index = 0; index < document.splits.size(); ++index) {
+        document.split_ids.push_back(static_cast<std::uint64_t>(index + 1));
+    }
     document.extra_root = std::move(source.extra_root);
     return document;
 }

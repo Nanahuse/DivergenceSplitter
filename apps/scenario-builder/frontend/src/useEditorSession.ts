@@ -40,6 +40,11 @@ interface EditorSelection {
   selectedPath: Path | null;
 }
 
+type PendingAsset = {
+  requestId: number;
+  apply: (asset: string) => void;
+};
+
 export function useEditorSession() {
   const preview = !isWebViewHost();
   const [state, setState] = useState<EditorState | null>(() =>
@@ -53,7 +58,7 @@ export function useEditorSession() {
     selectedPath: null,
   });
   const locationRef = useRef(location);
-  const pendingAsset = useRef<((asset: string) => void) | null>(null);
+  const pendingAssets = useRef<PendingAsset[]>([]);
   const pendingRename = useRef<PendingRename | null>(null);
   const pendingCommands = useRef<PendingCommand[]>([]);
   const stateRef = useRef<EditorState | null>(state);
@@ -81,6 +86,18 @@ export function useEditorSession() {
       return pending.splice(index, 1)[0];
     };
 
+    const consumePendingAsset = (requestId?: number): ((asset: string) => void) | null => {
+      const pending = pendingAssets.current;
+      if (requestId === undefined) {
+        return pending.shift()?.apply ?? null;
+      }
+      const index = pending.findIndex((entry) => entry.requestId === requestId);
+      if (index === -1) {
+        return null;
+      }
+      return pending.splice(index, 1)[0].apply;
+    };
+
     const detach = listenToHost({
       onState(nextState, requestId) {
         const pending = consumePendingCommand(requestId);
@@ -95,6 +112,8 @@ export function useEditorSession() {
             ? inferSplitMutation(
                 previousState.document.splits,
                 nextState.document.splits,
+                previousState.document.split_ids,
+                nextState.document.split_ids,
               )
             : null;
         }
@@ -127,7 +146,15 @@ export function useEditorSession() {
       },
       onError(hostError, requestId) {
         if (!isStatePublicationError(hostError)) {
-          pendingAsset.current = null;
+          const pending = pendingAssets.current;
+          if (requestId === undefined) {
+            pending.splice(0);
+          } else {
+            const index = pending.findIndex((entry) => entry.requestId === requestId);
+            if (index !== -1) {
+              pending.splice(index, 1);
+            }
+          }
         }
         const rename = pendingRename.current;
         if (requestId === undefined || (rename && rename.requestId === requestId)) {
@@ -150,9 +177,8 @@ export function useEditorSession() {
           pending.splice(index, 1);
         }
       },
-      onAssetAdded(asset) {
-        const apply = pendingAsset.current;
-        pendingAsset.current = null;
+      onAssetAdded(asset, requestId) {
+        const apply = consumePendingAsset(requestId);
         apply?.(asset);
       },
       onInputImage: setInputImage,
@@ -243,8 +269,9 @@ export function useEditorSession() {
 
   const addAsset = useCallback((apply: (asset: string) => void) => {
     if (!preview) {
-      pendingAsset.current = apply;
-      sendToHost({ type: "addAsset" });
+      const requestId = reserveHostRequestId();
+      pendingAssets.current.push({ requestId, apply });
+      sendToHost({ type: "addAsset" }, requestId);
     }
   }, [preview]);
 

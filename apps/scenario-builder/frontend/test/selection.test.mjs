@@ -177,3 +177,34 @@ test("differs split snapshots to recover add, remove, move, and content edits", 
     null,
   );
 });
+
+test("uses split identities to disambiguate duplicate native split shapes", () => {
+  const empty = { rules: [] };
+  const withRule = { rules: [{ condition: { type: "elapsed" }, action: "A" }] };
+
+  assert.deepEqual(
+    inferSplitMutation([empty], [empty, empty], [1], [1, 2]),
+    { kind: "add", index: 1 },
+  );
+  assert.deepEqual(
+    inferSplitMutation([empty, empty], [empty], [1, 2], [1]),
+    { kind: "remove", index: 1 },
+  );
+  assert.deepEqual(
+    inferSplitMutation(
+      [empty, empty, empty],
+      [empty, empty, empty],
+      [1, 2, 3],
+      [2, 3, 1],
+    ),
+    { kind: "move", from: 0, to: 2 },
+  );
+  assert.equal(
+    inferSplitMutation([empty, empty, empty], [empty, empty, empty]),
+    null,
+  );
+  assert.equal(
+    inferSplitMutation([empty], [withRule], [1], [1]),
+    null,
+  );
+});

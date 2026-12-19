@@ -280,8 +280,10 @@ ScenarioBuilderOperationResult ScenarioBuilderApplication::load_reference_image(
 
 ScenarioBuilderOperationResult ScenarioBuilderApplication::save(bool force_picker) {
     ScenarioBuilderOperationResult result;
+    scenario_editor::ScenarioWorkspace candidate_workspace = workspace_;
+    EditorSession candidate_session = session_;
     std::filesystem::path path = session_.path;
-    if (!workspace_.is_open()) {
+    if (!candidate_workspace.is_open()) {
         if (force_picker || path.empty()) {
             path = platform_.pick_save_scenario(path, {});
         }
@@ -289,20 +291,22 @@ ScenarioBuilderOperationResult ScenarioBuilderApplication::save(bool force_picke
             result.proceed = false;
             return result;
         }
-        workspace_.open(path.parent_path());
-        session_.workspace_root = workspace_.root();
+        candidate_workspace.open(path.parent_path());
+        candidate_session.workspace_root = candidate_workspace.root();
     } else {
         if (force_picker || path.empty()) {
-            path = platform_.pick_save_scenario(path, workspace_.root());
+            path = platform_.pick_save_scenario(path, candidate_workspace.root());
         }
         if (path.empty()) {
             result.proceed = false;
             return result;
         }
-        workspace_.validate_scenario_destination(path);
-        session_.workspace_root = workspace_.root();
+        candidate_workspace.validate_scenario_destination(path);
+        candidate_session.workspace_root = candidate_workspace.root();
     }
-    save_editor_session(session_, path);
+    save_editor_session(candidate_session, path);
+    workspace_ = std::move(candidate_workspace);
+    session_ = std::move(candidate_session);
     result.title = window_title();
     append_state_or_error(result, true);
     return result;
