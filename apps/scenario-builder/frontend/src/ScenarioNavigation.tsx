@@ -256,7 +256,15 @@ function SplitList({
   );
 }
 
-function SharedDefinitionsSection({ document }: { document: ScenarioDocument }) {
+function SharedDefinitionsSection({
+  document,
+  pickSharedDefinitions,
+  clearSharedDefinitions,
+}: {
+  document: ScenarioDocument;
+  pickSharedDefinitions: () => void;
+  clearSharedDefinitions: () => void;
+}) {
   const reference = document.shared_definitions;
   return (
     <section className="shared-definitions-section">
@@ -283,11 +291,11 @@ function SharedDefinitionsSection({ document }: { document: ScenarioDocument }) 
         </p>
       )}
       <div className="shared-definitions-actions">
-        <button onClick={() => sendToHost({ type: "pickSharedDefinitions" })}>
+        <button onClick={pickSharedDefinitions}>
           {reference ? "ファイルを変更" : "ファイルを選択"}
         </button>
         {reference ? (
-          <button onClick={() => sendToHost({ type: "clearSharedDefinitions" })}>
+          <button onClick={clearSharedDefinitions}>
             解除
           </button>
         ) : null}
@@ -302,12 +310,16 @@ export function ScenarioNavigation({
   selection,
   chooseSelection,
   runCommand,
+  pickSharedDefinitions,
+  clearSharedDefinitions,
 }: {
   document: ScenarioDocument;
   workspace: WorkspaceInfo | null;
   selection: Selection;
   chooseSelection: ChooseSelection;
   runCommand: RunCommand;
+  pickSharedDefinitions: () => void;
+  clearSharedDefinitions: () => void;
 }) {
   return (
     <aside className="pane left-pane">
@@ -354,7 +366,11 @@ export function ScenarioNavigation({
           </p>
         )}
       </section>
-      <SharedDefinitionsSection document={document} />
+      <SharedDefinitionsSection
+        document={document}
+        pickSharedDefinitions={pickSharedDefinitions}
+        clearSharedDefinitions={clearSharedDefinitions}
+      />
       <DefinitionList
         kind="condition"
         definitions={document.definitions.conditions}

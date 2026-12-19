@@ -220,7 +220,9 @@ ScenarioBuilderOperationResult ScenarioBuilderApplication::pick_shared_definitio
         : (session_.path.empty() ? std::filesystem::path{} : session_.path.parent_path());
     const auto selected = platform_.pick_shared_definitions(initial_directory);
     if (selected.empty()) {
-        return {};
+        ScenarioBuilderOperationResult result;
+        result.messages.push_back(json{{"type", "cancelled"}});
+        return result;
     }
     ScenarioBuilderOperationResult result;
     try {
@@ -238,7 +240,9 @@ ScenarioBuilderOperationResult ScenarioBuilderApplication::pick_shared_definitio
 
 ScenarioBuilderOperationResult ScenarioBuilderApplication::clear_shared_definitions() {
     if (!session_.document.shared_definitions) {
-        return {};
+        ScenarioBuilderOperationResult result;
+        result.messages.push_back(json{{"type", "cancelled"}});
+        return result;
     }
     ScenarioBuilderOperationResult result;
     try {

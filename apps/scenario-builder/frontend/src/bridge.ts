@@ -22,6 +22,7 @@ interface HostListeners {
   onState: (state: EditorState) => void;
   onError: (error: HostError) => void;
   onAssetAdded: (asset: string) => void;
+  onCancelled: () => void;
   onInputImage: (image: PreviewImage) => void;
   onReferenceImage: (reference: string, url: string) => void;
 }
@@ -65,6 +66,8 @@ export function listenToHost(listeners: HostListeners): () => void {
       if (typeof asset === "string") {
         listeners.onAssetAdded(asset);
       }
+    } else if (message.type === "cancelled") {
+      listeners.onCancelled();
     } else if (message.type === "inputImage") {
       const image = event.data as Partial<PreviewImage>;
       if (typeof image.url === "string" && typeof image.name === "string") {

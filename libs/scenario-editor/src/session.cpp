@@ -69,19 +69,22 @@ void commit_document(EditorSession& session, ScenarioDocument next) {
     session.dirty = true;
 }
 
-void apply_refreshed_shared_definitions(
-    ScenarioDocument& document,
+bool uses_refreshed_shared_definitions(
+    const ScenarioDocument& document,
     const ScenarioDocument& refreshed
 ) {
-    document.shared_definitions = refreshed.shared_definitions;
-    document.external_definitions = refreshed.external_definitions;
+    return document.shared_definitions.has_value()
+        && refreshed.shared_definitions.has_value()
+        && *document.shared_definitions == *refreshed.shared_definitions;
 }
 
-bool adopts_refreshed_shared_definitions(
+bool retains_history_snapshot(
     ScenarioDocument& document,
     const ScenarioDocument& refreshed
 ) {
-    apply_refreshed_shared_definitions(document, refreshed);
+    if (uses_refreshed_shared_definitions(document, refreshed)) {
+        document.external_definitions = refreshed.external_definitions;
+    }
     try {
         validate_scenario_document(document);
         return true;
@@ -96,7 +99,7 @@ void retain_compatible_history(
 ) {
     std::size_t kept = 0;
     for (std::size_t index = 0; index < history.size(); ++index) {
-        if (!adopts_refreshed_shared_definitions(history[index], refreshed)) {
+        if (!retains_history_snapshot(history[index], refreshed)) {
             continue;
         }
         if (kept != index) {

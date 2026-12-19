@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { isWebViewHost, listenToHost, sendCommand, sendToHost } from "./bridge";
-import { isStatePublicationError } from "./hostError";
+import { isWebViewHost, listenToHost, sendCommand, sendToHost } from "./bridge.ts";
+import { isStatePublicationError } from "./hostError.ts";
 import {
   emptyDemoState,
   isDefinitionReadOnly,
@@ -8,7 +8,7 @@ import {
   type EditorState,
   type Path,
   type PreviewImage,
-} from "./model";
+} from "./model.ts";
 import {
   adjustSelectionForSplitMutation,
   inverseSplitMutation,
@@ -16,10 +16,11 @@ import {
   splitMutationForCommand,
   type Selection,
   type SplitMutation,
-} from "./selection";
+} from "./selection.ts";
 
 type PendingCommand =
   | { action: "command"; mutation: SplitMutation | null }
+  | { action: "shared-definitions" }
   | { action: "undo" | "redo" };
 
 type PendingRename = {
@@ -69,6 +70,10 @@ export function useEditorSession() {
         if (pending?.action === "command") {
           mutation = pending.mutation;
           undoHistory.current.push(mutation);
+          redoHistory.current = [];
+        } else if (pending?.action === "shared-definitions") {
+          mutation = null;
+          undoHistory.current.push(null);
           redoHistory.current = [];
         } else if (pending?.action === "undo") {
           const entry = undoHistory.current.pop();
@@ -121,6 +126,11 @@ export function useEditorSession() {
         pendingCommands.current.shift();
         setError(hostError.message);
       },
+      onCancelled() {
+        if (pendingCommands.current[0]?.action === "shared-definitions") {
+          pendingCommands.current.shift();
+        }
+      },
       onAssetAdded(asset) {
         const apply = pendingAsset.current;
         pendingAsset.current = null;
@@ -166,6 +176,22 @@ export function useEditorSession() {
       ? { action }
       : { action: "command", mutation: splitMutationForCommand(command) });
     sendCommand(command);
+  }, [preview]);
+
+  const pickSharedDefinitions = useCallback(() => {
+    if (preview) {
+      return;
+    }
+    pendingCommands.current.push({ action: "shared-definitions" });
+    sendToHost({ type: "pickSharedDefinitions" });
+  }, [preview]);
+
+  const clearSharedDefinitions = useCallback(() => {
+    if (preview) {
+      return;
+    }
+    pendingCommands.current.push({ action: "shared-definitions" });
+    sendToHost({ type: "clearSharedDefinitions" });
   }, [preview]);
 
   const requestRenameDefinition = useCallback((kind: DefinitionKind, from: string, to: string) => {
@@ -251,5 +277,7 @@ export function useEditorSession() {
     referenceImages,
     pickInputImage,
     requestReferenceImage,
+    pickSharedDefinitions,
+    clearSharedDefinitions,
   };
 }

@@ -466,7 +466,8 @@ TEST(ScenarioEditorBridge, PickSharedDefinitionsCancellationKeepsState) {
     const auto before = harness.application.state();
 
     const auto result = harness.send(json{{"type", "pickSharedDefinitions"}});
-    EXPECT_TRUE(result.messages.empty());
+    ASSERT_EQ(result.messages.size(), 1U);
+    EXPECT_EQ(result.messages[0]["type"], "cancelled");
     EXPECT_FALSE(result.title.has_value());
     EXPECT_EQ(harness.application.state(), before);
     EXPECT_EQ(harness.platform.shared_definitions_calls, 1);
@@ -527,7 +528,8 @@ TEST(ScenarioEditorBridge, ClearSharedDefinitionsIsUndoableAndRedoable) {
     (void)harness.send(json{{"type", "openWorkspace"}});
 
     const auto no_reference = harness.send(json{{"type", "clearSharedDefinitions"}});
-    EXPECT_TRUE(no_reference.messages.empty());
+    ASSERT_EQ(no_reference.messages.size(), 1U);
+    EXPECT_EQ(no_reference.messages[0]["type"], "cancelled");
     EXPECT_FALSE(no_reference.title.has_value());
 
     harness.platform.shared_definitions_path = shared_file;
