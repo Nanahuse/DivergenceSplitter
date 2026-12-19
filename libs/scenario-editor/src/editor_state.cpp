@@ -537,7 +537,16 @@ nlohmann::json editor_state_json(const EditorSession& session) {
         });
     }
     nlohmann::json splits = nlohmann::json::array();
-    for (const auto& split : session.document.splits) {
+    nlohmann::json split_ids = nlohmann::json::array();
+    const bool has_split_ids =
+        session.document.split_ids.size() == session.document.splits.size();
+    for (std::size_t split_index = 0;
+         split_index < session.document.splits.size();
+         ++split_index) {
+        const auto& split = session.document.splits[split_index];
+        split_ids.push_back(has_split_ids
+                ? session.document.split_ids[split_index]
+                : static_cast<std::uint64_t>(split_index + 1));
         if (!split) {
             splits.push_back(nullptr);
             continue;
@@ -582,6 +591,7 @@ nlohmann::json editor_state_json(const EditorSession& session) {
         {"incomplete_condition_resolved", resolved_usage_json(
                 session.document, session.document.incomplete_condition)},
         {"splits", std::move(splits)},
+        {"split_ids", std::move(split_ids)},
     };
     return nlohmann::json{
         {"version", 3},

@@ -1,10 +1,16 @@
 #pragma once
 
 #include <filesystem>
+#include <string_view>
 
 #include "divergencesplitter/scenario/editor/document.hpp"
 
 namespace divergencesplitter::scenario_editor::detail {
+
+[[nodiscard]] scenario::v2::Definitions load_shared_definitions_file(
+    const std::filesystem::path& shared_path,
+    std::string_view display_reference = {}
+);
 
 // Re-reads the referenced shared definitions from disk so save validation uses
 // the current file instead of the definitions cached when the scenario opened.

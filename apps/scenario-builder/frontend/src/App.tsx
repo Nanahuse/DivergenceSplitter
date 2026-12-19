@@ -32,6 +32,8 @@ export default function App() {
     referenceImages,
     pickInputImage,
     requestReferenceImage,
+    pickSharedDefinitions,
+    clearSharedDefinitions,
   } = useEditorSession();
 
   const document = state?.document;
@@ -110,6 +112,8 @@ export default function App() {
             selection={selection}
             chooseSelection={select}
             runCommand={runCommand}
+            pickSharedDefinitions={pickSharedDefinitions}
+            clearSharedDefinitions={clearSharedDefinitions}
           />
 
           <section className="pane center-pane">

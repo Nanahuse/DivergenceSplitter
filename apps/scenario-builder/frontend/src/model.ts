@@ -79,6 +79,7 @@ export interface ScenarioDocument {
   incomplete_condition: JsonValue | null;
   incomplete_condition_resolved: JsonValue | null;
   splits: (SplitDefinition | null)[];
+  split_ids?: number[];
 }
 
 export interface FieldSchema {
@@ -648,6 +649,7 @@ export function emptyDemoState(): EditorState {
       incomplete_condition: null,
       incomplete_condition_resolved: null,
       splits: [{ rules: [] }],
+      split_ids: [1],
     },
   };
 }

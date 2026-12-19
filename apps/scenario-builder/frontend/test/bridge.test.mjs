@@ -22,6 +22,7 @@ function editorMessages(received) {
     onState: (state) => received.push(["state", state]),
     onError: (error) => received.push(["error", error]),
     onAssetAdded: (asset) => received.push(["asset", asset]),
+    onCancelled: () => received.push(["cancelled"]),
     onInputImage: (image) => received.push(["input", image]),
     onReferenceImage: (reference, url) => received.push(["reference", reference, url]),
   };
@@ -66,6 +67,37 @@ test("preview messages reach the matching callback when their data is usable", (
   ]);
 });
 
+test("cancelled responses reach the matching callback", (t) => {
+  const send = webviewMessages(t);
+  const received = [];
+  const detach = listenToHost(editorMessages(received));
+  t.after(detach);
+
+  send({ type: "cancelled" });
+
+  assert.deepEqual(received, [["cancelled"]]);
+});
+
+test("asset acknowledgments forward their request id", (t) => {
+  const send = webviewMessages(t);
+  const received = [];
+  const detach = listenToHost({
+    onState() {},
+    onError() {},
+    onAssetAdded(asset, requestId) {
+      received.push(["asset", asset, requestId]);
+    },
+    onCancelled() {},
+    onInputImage() {},
+    onReferenceImage() {},
+  });
+  t.after(detach);
+
+  send({ type: "assetAdded", asset: "Asset/source.png", requestId: 31 });
+
+  assert.deepEqual(received, [["asset", "Asset/source.png", 31]]);
+});
+
 test("state publication errors preserve the following asset acknowledgment", (t) => {
   const send = webviewMessages(t);
   const applied = [];
@@ -82,6 +114,7 @@ test("state publication errors preserve the following asset acknowledgment", (t)
       pendingAsset = null;
       apply?.(asset);
     },
+    onCancelled() {},
     onInputImage() {},
     onReferenceImage() {},
   });
@@ -112,6 +145,7 @@ test("import errors cancel the pending asset action", (t) => {
       pendingAsset = null;
       apply?.(asset);
     },
+    onCancelled() {},
     onInputImage() {},
     onReferenceImage() {},
   });

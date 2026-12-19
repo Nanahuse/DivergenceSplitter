@@ -256,18 +256,70 @@ function SplitList({
   );
 }
 
+function SharedDefinitionsSection({
+  document,
+  pickSharedDefinitions,
+  clearSharedDefinitions,
+}: {
+  document: ScenarioDocument;
+  pickSharedDefinitions: () => void;
+  clearSharedDefinitions: () => void;
+}) {
+  const reference = document.shared_definitions;
+  return (
+    <section className="shared-definitions-section">
+      <div className="section-title">
+        <h2>共有定義</h2>
+        {reference ? <span className="override-badge">参照のみ</span> : null}
+      </div>
+      {reference ? (
+        <>
+          <p
+            className="shared-definitions-file"
+            title={reference}
+            aria-label="選択中の共有定義ファイル"
+          >
+            {reference}
+          </p>
+          <p className="muted shared-definitions-hint">
+            このファイルの共通Condition・共通Detectorを参照しています。
+          </p>
+        </>
+      ) : (
+        <p className="muted shared-definitions-empty">
+          共有定義ファイルは選択されていません。
+        </p>
+      )}
+      <div className="shared-definitions-actions">
+        <button onClick={pickSharedDefinitions}>
+          {reference ? "ファイルを変更" : "ファイルを選択"}
+        </button>
+        {reference ? (
+          <button onClick={clearSharedDefinitions}>
+            解除
+          </button>
+        ) : null}
+      </div>
+    </section>
+  );
+}
+
 export function ScenarioNavigation({
   document,
   workspace,
   selection,
   chooseSelection,
   runCommand,
+  pickSharedDefinitions,
+  clearSharedDefinitions,
 }: {
   document: ScenarioDocument;
   workspace: WorkspaceInfo | null;
   selection: Selection;
   chooseSelection: ChooseSelection;
   runCommand: RunCommand;
+  pickSharedDefinitions: () => void;
+  clearSharedDefinitions: () => void;
 }) {
   return (
     <aside className="pane left-pane">
@@ -314,11 +366,11 @@ export function ScenarioNavigation({
           </p>
         )}
       </section>
-      {document.shared_definitions ? (
-        <p className="muted shared-definitions-hint">
-          共有定義ファイル: {document.shared_definitions}（参照のみ）
-        </p>
-      ) : null}
+      <SharedDefinitionsSection
+        document={document}
+        pickSharedDefinitions={pickSharedDefinitions}
+        clearSharedDefinitions={clearSharedDefinitions}
+      />
       <DefinitionList
         kind="condition"
         definitions={document.definitions.conditions}

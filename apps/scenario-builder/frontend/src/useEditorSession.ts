@@ -1,6 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { isWebViewHost, listenToHost, sendCommand, sendToHost } from "./bridge";
-import { isStatePublicationError } from "./hostError";
+import {
+  isWebViewHost,
+  listenToHost,
+  reserveHostRequestId,
+  sendCommand,
+  sendToHost,
+} from "./bridge.ts";
+import { isStatePublicationError } from "./hostError.ts";
 import {
   emptyDemoState,
   isDefinitionReadOnly,
@@ -8,28 +14,49 @@ import {
   type EditorState,
   type Path,
   type PreviewImage,
-} from "./model";
+} from "./model.ts";
 import {
-  adjustSelectionForSplitMutation,
-  inverseSplitMutation,
+  adjustSelectionForSplitStateChange,
+  reconcileSelectedConditionPath,
   selectionPath,
   splitMutationForCommand,
   type Selection,
   type SplitMutation,
-} from "./selection";
+} from "./selection.ts";
 
 type PendingCommand =
-  | { action: "command"; mutation: SplitMutation | null }
-  | { action: "undo" | "redo" };
+  | { action: "command"; mutation: SplitMutation | null; requestId: number }
+  | { action: "shared-definitions"; requestId: number }
+  | { action: "undo" | "redo"; requestId: number };
 
 type PendingRename = {
   kind: "condition-definition" | "detector-definition";
   to: string;
+  requestId: number;
 };
 
 interface EditorSelection {
   selection: Selection;
   selectedPath: Path | null;
+}
+
+type PendingAsset = {
+  requestId: number;
+  apply: (asset: string) => void;
+};
+
+function selectedDefinitionExists(state: EditorState, selection: Selection): boolean {
+  if (selection?.kind === "condition-definition") {
+    return state.document.definitions.conditions.some(
+      (definition) => definition.name === selection.name,
+    );
+  }
+  if (selection?.kind === "detector-definition") {
+    return state.document.definitions.detectors.some(
+      (definition) => definition.name === selection.name,
+    );
+  }
+  return true;
 }
 
 export function useEditorSession() {
@@ -45,11 +72,10 @@ export function useEditorSession() {
     selectedPath: null,
   });
   const locationRef = useRef(location);
-  const pendingAsset = useRef<((asset: string) => void) | null>(null);
+  const pendingAssets = useRef<PendingAsset[]>([]);
   const pendingRename = useRef<PendingRename | null>(null);
   const pendingCommands = useRef<PendingCommand[]>([]);
-  const undoHistory = useRef<(SplitMutation | null)[]>([]);
-  const redoHistory = useRef<(SplitMutation | null)[]>([]);
+  const stateRef = useRef<EditorState | null>(state);
 
   const select = useCallback((selection: Selection, selectedPath = selectionPath(selection)) => {
     const next = { selection, selectedPath };
@@ -62,46 +88,58 @@ export function useEditorSession() {
   }, [select]);
 
   useEffect(() => {
-    const detach = listenToHost({
-      onState(nextState) {
-        const pending = pendingCommands.current.shift();
-        let mutation: SplitMutation | null | undefined;
-        if (pending?.action === "command") {
-          mutation = pending.mutation;
-          undoHistory.current.push(mutation);
-          redoHistory.current = [];
-        } else if (pending?.action === "undo") {
-          const entry = undoHistory.current.pop();
-          if (entry !== undefined) {
-            redoHistory.current.push(entry);
-            mutation = entry && inverseSplitMutation(entry);
-          }
-        } else if (pending?.action === "redo") {
-          mutation = redoHistory.current.pop();
-          if (mutation !== undefined) {
-            undoHistory.current.push(mutation);
-          }
-        }
+    const consumePendingCommand = (requestId?: number): PendingCommand | null => {
+      const pending = pendingCommands.current;
+      if (requestId === undefined) {
+        return pending.shift() ?? null;
+      }
+      const index = pending.findIndex((entry) => entry.requestId === requestId);
+      if (index === -1) {
+        return null;
+      }
+      return pending.splice(index, 1)[0];
+    };
 
-        if (mutation) {
+    const consumePendingAsset = (requestId?: number): ((asset: string) => void) | null => {
+      const pending = pendingAssets.current;
+      if (requestId === undefined) {
+        return pending.shift()?.apply ?? null;
+      }
+      const index = pending.findIndex((entry) => entry.requestId === requestId);
+      if (index === -1) {
+        return null;
+      }
+      return pending.splice(index, 1)[0].apply;
+    };
+
+    const detach = listenToHost({
+      onState(nextState, requestId) {
+        const pending = consumePendingCommand(requestId);
+        const previousState = stateRef.current;
+        if (previousState) {
           const current = locationRef.current;
-          const next = adjustSelectionForSplitMutation(
-            current.selection,
-            current.selectedPath,
-            mutation,
-            nextState.document.splits.length,
-          );
+          const next = !pending || pending.action === "shared-definitions"
+            ? reconcileSelectedConditionPath(
+                current.selection,
+                current.selectedPath,
+                nextState.document,
+              )
+            : adjustSelectionForSplitStateChange(
+                current.selection,
+                current.selectedPath,
+                previousState.document.splits,
+                nextState.document.splits,
+                previousState.document.split_ids,
+                nextState.document.split_ids,
+                pending.action === "command" ? pending.mutation : undefined,
+                nextState.document,
+              );
           if (next.selection !== current.selection || next.selectedPath !== current.selectedPath) {
             select(next.selection, next.selectedPath);
           }
         }
-        if (!nextState.canUndo && !nextState.canRedo && pendingCommands.current.length === 0) {
-          undoHistory.current = [];
-          redoHistory.current = [];
-        }
-
         const rename = pendingRename.current;
-        if (rename) {
+        if (rename && (requestId === undefined || rename.requestId === requestId)) {
           const definitions = rename.kind === "condition-definition"
             ? nextState.document.definitions.conditions
             : nextState.document.definitions.detectors;
@@ -110,20 +148,54 @@ export function useEditorSession() {
             select({ kind: rename.kind, name: rename.to });
           }
         }
+        if (!selectedDefinitionExists(nextState, locationRef.current.selection)) {
+          select(null);
+        }
+        stateRef.current = nextState;
         setState(nextState);
         setError(nextState.warning ?? null);
       },
-      onError(hostError) {
+      onError(hostError, requestId) {
         if (!isStatePublicationError(hostError)) {
-          pendingAsset.current = null;
+          const pending = pendingAssets.current;
+          if (requestId === undefined) {
+            pending.splice(0);
+          } else {
+            const index = pending.findIndex((entry) => entry.requestId === requestId);
+            if (index !== -1) {
+              pending.splice(index, 1);
+            }
+          }
         }
-        pendingRename.current = null;
-        pendingCommands.current.shift();
+        const rename = pendingRename.current;
+        if (requestId === undefined || (rename && rename.requestId === requestId)) {
+          pendingRename.current = null;
+        }
+        consumePendingCommand(requestId);
         setError(hostError.message);
       },
-      onAssetAdded(asset) {
-        const apply = pendingAsset.current;
-        pendingAsset.current = null;
+      onCancelled(requestId) {
+        if (requestId === undefined) {
+          const pending = pendingCommands.current;
+          if (pending[0]?.action === "shared-definitions") {
+            pending.shift();
+          }
+          return;
+        }
+        const assetIndex = pendingAssets.current.findIndex((entry) =>
+          entry.requestId === requestId);
+        if (assetIndex !== -1) {
+          pendingAssets.current.splice(assetIndex, 1);
+        }
+        const pending = pendingCommands.current;
+        const index = pending.findIndex((entry) =>
+          entry.requestId === requestId && entry.action === "shared-definitions");
+        if (index !== -1) {
+          pending.splice(index, 1);
+        }
+      },
+      onAssetAdded(asset, requestId) {
+        const apply = consumePendingAsset(requestId);
         apply?.(asset);
       },
       onInputImage: setInputImage,
@@ -159,13 +231,33 @@ export function useEditorSession() {
 
   const runCommand = useCallback((command: Record<string, unknown>) => {
     if (preview) {
-      return;
+      return undefined;
     }
     const action = command.type;
+    const requestId = reserveHostRequestId();
     pendingCommands.current.push(action === "undo" || action === "redo"
-      ? { action }
-      : { action: "command", mutation: splitMutationForCommand(command) });
-    sendCommand(command);
+      ? { action, requestId }
+      : { action: "command", mutation: splitMutationForCommand(command), requestId });
+    sendCommand(command, requestId);
+    return requestId;
+  }, [preview]);
+
+  const pickSharedDefinitions = useCallback(() => {
+    if (preview) {
+      return;
+    }
+    const requestId = reserveHostRequestId();
+    pendingCommands.current.push({ action: "shared-definitions", requestId });
+    sendToHost({ type: "pickSharedDefinitions" }, requestId);
+  }, [preview]);
+
+  const clearSharedDefinitions = useCallback(() => {
+    if (preview) {
+      return;
+    }
+    const requestId = reserveHostRequestId();
+    pendingCommands.current.push({ action: "shared-definitions", requestId });
+    sendToHost({ type: "clearSharedDefinitions" }, requestId);
   }, [preview]);
 
   const requestRenameDefinition = useCallback((kind: DefinitionKind, from: string, to: string) => {
@@ -178,21 +270,25 @@ export function useEditorSession() {
     if (isDefinitionReadOnly(definitions?.find((item) => item.name === from))) {
       return;
     }
-    pendingRename.current = {
-      kind: kind === "condition" ? "condition-definition" : "detector-definition",
-      to,
-    };
-    runCommand({
+    const requestId = runCommand({
       type: kind === "condition" ? "rename_condition_definition" : "rename_detector_definition",
       from,
       to,
     });
+    if (requestId !== undefined) {
+      pendingRename.current = {
+        kind: kind === "condition" ? "condition-definition" : "detector-definition",
+        to,
+        requestId,
+      };
+    }
   }, [preview, runCommand, state]);
 
   const addAsset = useCallback((apply: (asset: string) => void) => {
     if (!preview) {
-      pendingAsset.current = apply;
-      sendToHost({ type: "addAsset" });
+      const requestId = reserveHostRequestId();
+      pendingAssets.current.push({ requestId, apply });
+      sendToHost({ type: "addAsset" }, requestId);
     }
   }, [preview]);
 
@@ -251,5 +347,7 @@ export function useEditorSession() {
     referenceImages,
     pickInputImage,
     requestReferenceImage,
+    pickSharedDefinitions,
+    clearSharedDefinitions,
   };
 }

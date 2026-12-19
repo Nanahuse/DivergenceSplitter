@@ -268,6 +268,10 @@ ScenarioDocument document_from_v2(scenario::v2::Document source) {
         document.incomplete_condition = ConditionUsage{std::move(*source.incomplete_condition)};
     }
     document.splits = parse_splits(source.splits);
+    document.split_ids.reserve(document.splits.size());
+    for (std::size_t index = 0; index < document.splits.size(); ++index) {
+        document.split_ids.push_back(static_cast<std::uint64_t>(index + 1));
+    }
     document.extra_root = std::move(source.extra_root);
     return document;
 }
@@ -349,29 +353,7 @@ scenario::v2::Definitions load_shared_definitions_from_directory(
     if (shared_path.is_relative()) {
         shared_path = scenario_directory / shared_path;
     }
-    const std::string extension = lower_extension(shared_path);
-    if (extension != ".yaml" && extension != ".yml") {
-        throw ScenarioEditorError(
-            "shared definitions must be a .yaml or .yml file: " + reference
-        );
-    }
-    try {
-        const std::string source = read_shared_file(shared_path);
-        const Value value = parse_yaml_root_value(
-            source,
-            path_to_utf8(shared_path),
-            "shared definitions"
-        );
-        return scenario::v2::parse_shared_definitions(value);
-    } catch (const ScenarioEditorError& error) {
-        throw ScenarioEditorError(
-            "shared definitions (" + path_to_utf8(shared_path) + "): " + error.what()
-        );
-    } catch (const std::exception& error) {
-        throw ScenarioEditorError(
-            "shared definitions (" + path_to_utf8(shared_path) + "): " + error.what()
-        );
-    }
+    return detail::load_shared_definitions_file(shared_path, reference);
 }
 
 ScenarioDocument import_scenario_yaml_impl(
@@ -413,6 +395,38 @@ ScenarioDocument import_scenario_yaml_impl(
 }  // namespace
 
 namespace detail {
+
+scenario::v2::Definitions load_shared_definitions_file(
+    const std::filesystem::path& shared_path,
+    std::string_view display_reference
+) {
+    const std::string extension = lower_extension(shared_path);
+    if (extension != ".yaml" && extension != ".yml") {
+        const std::string shown = display_reference.empty()
+            ? path_to_utf8(shared_path)
+            : std::string{display_reference};
+        throw ScenarioEditorError(
+            "shared definitions must be a .yaml or .yml file: " + shown
+        );
+    }
+    try {
+        const std::string source = read_shared_file(shared_path);
+        const Value value = parse_yaml_root_value(
+            source,
+            path_to_utf8(shared_path),
+            "shared definitions"
+        );
+        return scenario::v2::parse_shared_definitions(value);
+    } catch (const ScenarioEditorError& error) {
+        throw ScenarioEditorError(
+            "shared definitions (" + path_to_utf8(shared_path) + "): " + error.what()
+        );
+    } catch (const std::exception& error) {
+        throw ScenarioEditorError(
+            "shared definitions (" + path_to_utf8(shared_path) + "): " + error.what()
+        );
+    }
+}
 
 ScenarioDocument refresh_shared_definitions_for_save(
     const ScenarioDocument& document,

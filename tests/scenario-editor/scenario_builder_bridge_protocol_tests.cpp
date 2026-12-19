@@ -85,6 +85,22 @@ TEST(ScenarioEditorBridge, ResponseSerializationKeepsMessagesAfterInvalidUtf8) {
     EXPECT_EQ(added["asset"], "Asset/source.png");
 }
 
+TEST(ScenarioEditorBridge, ResponseSerializationPreservesRequestIdForErrors) {
+    ScenarioBuilderBridgeResult response;
+    response.messages.push_back(json{
+        {"type", "state"},
+        {"requestId", 37},
+        {"extra_root", json{{"memo", std::string{"\x81\x40", 2}}}},
+    });
+
+    const auto prepared = prepare_response(std::move(response));
+    ASSERT_EQ(prepared.messages.size(), 1U);
+    const auto error = json::parse(prepared.messages[0]);
+    EXPECT_EQ(error["type"], "error");
+    EXPECT_EQ(error["scope"], "state");
+    EXPECT_EQ(error["requestId"], 37);
+}
+
 TEST(ScenarioEditorBridge, NativeDiagnosticsFallbackOnMalformedUtf8) {
     const std::string malformed{"\x81\x40", 2};
     EXPECT_EQ(
@@ -147,6 +163,47 @@ TEST(ScenarioEditorBridge, MissingCommandAndMalformedMessagesBecomeErrors) {
     const auto unknown = harness.send(json{{"type", "unknown"}});
     EXPECT_TRUE(unknown.messages.empty());
     EXPECT_FALSE(unknown.exit_code.has_value());
+}
+
+TEST(ScenarioEditorBridge, PreservesRequestIdsOnStateErrorsAndCancellations) {
+    Harness harness;
+    const auto ready = harness.send(json{
+        {"type", "ready"},
+        {"requestId", 7},
+    });
+    ASSERT_EQ(ready.messages.size(), 1U);
+    EXPECT_EQ(ready.messages[0]["type"], "state");
+    EXPECT_EQ(ready.messages[0]["requestId"], 7);
+
+    const auto accepted = harness.send(json{
+        {"type", "command"},
+        {"requestId", "save-1"},
+        {"command", json{
+            {"type", "set_value"},
+            {"path", json::array({"start_condition", "duration"})},
+            {"value", "3s"},
+        }},
+    });
+    ASSERT_EQ(accepted.messages.size(), 1U);
+    EXPECT_EQ(accepted.messages[0]["type"], "state");
+    EXPECT_EQ(accepted.messages[0]["requestId"], "save-1");
+
+    const auto rejected = harness.send(json{
+        {"type", "command"},
+        {"requestId", 23},
+        {"command", json{{"type", "not_a_command"}}},
+    });
+    ASSERT_EQ(rejected.messages.size(), 1U);
+    EXPECT_EQ(rejected.messages[0]["type"], "error");
+    EXPECT_EQ(rejected.messages[0]["requestId"], 23);
+
+    const auto cancelled = harness.send(json{
+        {"type", "clearSharedDefinitions"},
+        {"requestId", 29},
+    });
+    ASSERT_EQ(cancelled.messages.size(), 1U);
+    EXPECT_EQ(cancelled.messages[0]["type"], "cancelled");
+    EXPECT_EQ(cancelled.messages[0]["requestId"], 29);
 }
 
 }  // namespace
