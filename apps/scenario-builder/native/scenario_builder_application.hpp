@@ -46,6 +46,8 @@ public:
     [[nodiscard]] ScenarioBuilderOperationResult open_scenario_dialog();
     [[nodiscard]] ScenarioBuilderOperationResult add_asset();
     [[nodiscard]] ScenarioBuilderOperationResult pick_input_image();
+    [[nodiscard]] ScenarioBuilderOperationResult pick_shared_definitions();
+    [[nodiscard]] ScenarioBuilderOperationResult clear_shared_definitions();
     [[nodiscard]] ScenarioBuilderOperationResult load_reference_image(
         std::string_view reference
     );

@@ -11,16 +11,18 @@ interface WebView2Api {
 type HostRequest =
   | {
       type: "ready" | "new" | "open" | "save" | "saveAs" | "openWorkspace"
-        | "addAsset" | "pickInputImage";
+        | "addAsset" | "pickInputImage" | "pickSharedDefinitions"
+        | "clearSharedDefinitions";
     }
   | { type: "openScenario"; name: string }
   | { type: "loadReferenceImage"; reference: string }
   | { type: "command"; command: Record<string, unknown> };
 
 interface HostListeners {
-  onState: (state: EditorState) => void;
-  onError: (error: HostError) => void;
-  onAssetAdded: (asset: string) => void;
+  onState: (state: EditorState, requestId?: number) => void;
+  onError: (error: HostError, requestId?: number) => void;
+  onAssetAdded: (asset: string, requestId?: number) => void;
+  onCancelled: (requestId?: number) => void;
   onInputImage: (image: PreviewImage) => void;
   onReferenceImage: (reference: string, url: string) => void;
 }
@@ -37,12 +39,26 @@ export function isWebViewHost(): boolean {
   return Boolean(window.chrome?.webview);
 }
 
-export function sendToHost(message: HostRequest): void {
-  window.chrome?.webview?.postMessage(message);
+let nextHostRequestId = 0;
+
+export function reserveHostRequestId(): number {
+  nextHostRequestId += 1;
+  return nextHostRequestId;
 }
 
-export function sendCommand(command: Record<string, unknown>): void {
-  sendToHost({ type: "command", command });
+export function sendToHost(
+  message: HostRequest,
+  requestId = reserveHostRequestId(),
+): number {
+  window.chrome?.webview?.postMessage({ ...message, requestId });
+  return requestId;
+}
+
+export function sendCommand(
+  command: Record<string, unknown>,
+  requestId = reserveHostRequestId(),
+): number {
+  return sendToHost({ type: "command", command }, requestId);
 }
 
 export function listenToHost(listeners: HostListeners): () => void {
@@ -54,16 +70,21 @@ export function listenToHost(listeners: HostListeners): () => void {
     if (typeof event.data !== "object" || event.data === null) {
       return;
     }
-    const message = event.data as { type?: string };
+    const message = event.data as { type?: string; requestId?: unknown };
+    const requestId = typeof message.requestId === "number"
+      ? message.requestId
+      : undefined;
     if (message.type === "state") {
-      listeners.onState(event.data as EditorState);
+      listeners.onState(event.data as EditorState, requestId);
     } else if (message.type === "error") {
-      listeners.onError(event.data as HostError);
+      listeners.onError(event.data as HostError, requestId);
     } else if (message.type === "assetAdded") {
       const asset = (event.data as { asset?: string }).asset;
       if (typeof asset === "string") {
-        listeners.onAssetAdded(asset);
+        listeners.onAssetAdded(asset, requestId);
       }
+    } else if (message.type === "cancelled") {
+      listeners.onCancelled(requestId);
     } else if (message.type === "inputImage") {
       const image = event.data as Partial<PreviewImage>;
       if (typeof image.url === "string" && typeof image.name === "string") {

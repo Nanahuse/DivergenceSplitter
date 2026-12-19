@@ -1,6 +1,7 @@
 #include "scenario_builder_bridge.hpp"
 
 #include <exception>
+#include <optional>
 #include <string>
 #include <utility>
 
@@ -11,14 +12,28 @@ namespace {
 
 using nlohmann::json;
 
-std::string serialized_error(const std::string& message, bool state_publication) noexcept {
-    try {
-        json error = error_message(message, state_publication);
-        return error.dump();
-    } catch (...) {
-        return state_publication
-            ? R"({"type":"error","message":"could not serialize response","scope":"state"})"
-            : R"({"type":"error","message":"could not serialize response"})";
+std::optional<json> request_id_from(const json& message) {
+    if (!message.is_object() || !message.contains("requestId")) {
+        return std::nullopt;
+    }
+    const json& request_id = message["requestId"];
+    if (!request_id.is_number_integer() && !request_id.is_string()) {
+        return std::nullopt;
+    }
+    return std::optional<json>{json{request_id}};
+}
+
+void attach_request_id(
+    ScenarioBuilderBridgeResult& result,
+    const std::optional<json>& request_id
+) {
+    if (!request_id) {
+        return;
+    }
+    for (auto& message : result.messages) {
+        if (message.is_object()) {
+            message["requestId"] = *request_id;
+        }
     }
 }
 
@@ -30,6 +45,24 @@ bool is_state_message(const json& message) noexcept {
     }
 }
 
+std::string serialized_error(
+    const std::string& message,
+    const json& response
+) noexcept {
+    try {
+        json error = error_message(message, is_state_message(response));
+        const auto request_id = request_id_from(response);
+        if (request_id) {
+            error["requestId"] = *request_id;
+        }
+        return error.dump();
+    } catch (...) {
+        return is_state_message(response)
+            ? R"({"type":"error","message":"could not serialize response","scope":"state"})"
+            : R"({"type":"error","message":"could not serialize response"})";
+    }
+}
+
 }  // namespace
 
 ScenarioBuilderPreparedResponse prepare_response(ScenarioBuilderBridgeResult result) {
@@ -38,7 +71,7 @@ ScenarioBuilderPreparedResponse prepare_response(ScenarioBuilderBridgeResult res
         try {
             prepared.messages.push_back(message.dump());
         } catch (const std::exception& error) {
-            prepared.messages.push_back(serialized_error(error.what(), is_state_message(message)));
+            prepared.messages.push_back(serialized_error(error.what(), message));
         }
     }
     prepared.title = std::move(result.title);
@@ -55,8 +88,10 @@ ScenarioBuilderPreparedResponse prepare_response(ScenarioBuilderOperationResult 
 
 ScenarioBuilderBridgeResult ScenarioBuilderBridge::handle_message(std::string_view text) {
     ScenarioBuilderBridgeResult result;
+    std::optional<json> request_id;
     try {
         const json message = json::parse(text.begin(), text.end());
+        request_id = request_id_from(message);
         const std::string type = message.value("type", std::string{});
         if (type == "ready") {
             if (application_.smoke_test()) {
@@ -67,6 +102,7 @@ ScenarioBuilderBridgeResult ScenarioBuilderBridge::handle_message(std::string_vi
             } catch (const std::exception& error) {
                 result.messages.push_back(error_message(error.what(), true));
             }
+            attach_request_id(result, request_id);
             return result;
         }
 
@@ -87,6 +123,10 @@ ScenarioBuilderBridgeResult ScenarioBuilderBridge::handle_message(std::string_vi
             operation = application_.add_asset();
         } else if (type == "pickInputImage") {
             operation = application_.pick_input_image();
+        } else if (type == "pickSharedDefinitions") {
+            operation = application_.pick_shared_definitions();
+        } else if (type == "clearSharedDefinitions") {
+            operation = application_.clear_shared_definitions();
         } else if (type == "loadReferenceImage") {
             operation = application_.load_reference_image(
                 message.value("reference", std::string{})
@@ -99,9 +139,11 @@ ScenarioBuilderBridgeResult ScenarioBuilderBridge::handle_message(std::string_vi
 
         result.messages = std::move(operation.messages);
         result.title = std::move(operation.title);
+        attach_request_id(result, request_id);
         return result;
     } catch (const std::exception& error) {
         result.messages.push_back(error_message(error.what()));
+        attach_request_id(result, request_id);
         return result;
     }
 }

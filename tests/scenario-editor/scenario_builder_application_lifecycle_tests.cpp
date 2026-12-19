@@ -515,6 +515,71 @@ splits: []
     EXPECT_TRUE(reopened.start_condition.has_value());
 }
 
+TEST(ScenarioEditorBridge, RejectedFirstSaveDoesNotBindWorkspaceForRetry) {
+    TemporaryDirectory directory;
+    const auto shared_directory = directory.path() / "shared";
+    const auto scenario_directory = directory.path() / "scenarios";
+    ASSERT_TRUE(std::filesystem::create_directories(shared_directory));
+    ASSERT_TRUE(std::filesystem::create_directories(scenario_directory));
+    const auto shared_file = shared_directory / "shared.yaml";
+    divergencesplitter::test::write_text(shared_file, R"(
+schema_version: 2
+definitions:
+  conditions:
+    wait:
+      condition:
+        type: elapsed
+        duration: 1s
+)");
+
+    Harness harness;
+    EXPECT_FALSE(harness.application.workspace().is_open());
+    harness.platform.shared_definitions_path = shared_file;
+    const auto selected = harness.send(json{{"type", "pickSharedDefinitions"}});
+    ASSERT_EQ(selected.messages.size(), 1U);
+    ASSERT_EQ(selected.messages[0]["type"], "state");
+    ASSERT_TRUE(
+        harness.application.session().document.shared_definitions.has_value()
+    );
+    EXPECT_EQ(
+        *harness.application.session().document.shared_definitions,
+        path_to_utf8(std::filesystem::weakly_canonical(shared_file))
+    );
+    EXPECT_FALSE(harness.application.workspace().is_open());
+    EXPECT_TRUE(harness.application.session().path.empty());
+    EXPECT_TRUE(harness.application.session().dirty);
+
+    harness.platform.save_path = shared_file;
+    const auto rejected = harness.send(json{{"type", "save"}});
+    ASSERT_EQ(rejected.messages.size(), 1U);
+    ASSERT_EQ(rejected.messages[0]["type"], "error");
+    const std::string message = rejected.messages[0]["message"].get<std::string>();
+    EXPECT_NE(
+        message.find("cannot save over the referenced shared definitions file"),
+        std::string::npos
+    ) << message;
+    EXPECT_FALSE(harness.application.workspace().is_open());
+    EXPECT_TRUE(harness.application.session().path.empty());
+    EXPECT_TRUE(harness.application.session().dirty);
+
+    const auto scenario_file = scenario_directory / "level.yaml";
+    harness.platform.save_path = scenario_file;
+    const auto saved = harness.send(json{{"type", "save"}});
+    ASSERT_EQ(saved.messages.size(), 1U);
+    ASSERT_EQ(saved.messages[0]["type"], "state");
+    EXPECT_EQ(saved.messages[0]["document"]["path"], path_to_utf8(scenario_file));
+    EXPECT_FALSE(saved.messages[0]["document"]["dirty"].get<bool>());
+    ASSERT_FALSE(saved.messages[0]["workspace"].is_null());
+    EXPECT_EQ(
+        saved.messages[0]["workspace"]["root"],
+        path_to_utf8(canonical_path(scenario_directory))
+    );
+    EXPECT_TRUE(harness.application.workspace().is_open());
+    EXPECT_EQ(harness.application.session().path, scenario_file);
+    EXPECT_FALSE(harness.application.session().dirty);
+    EXPECT_TRUE(std::filesystem::is_regular_file(scenario_file));
+}
+
 TEST(ScenarioEditorBridge, SaveAsPublishesDocumentStateWhenListingFails) {
 #ifdef _WIN32
     TemporaryDirectory workspace_directory;

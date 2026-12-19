@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <map>
 #include <optional>
 #include <stdexcept>
@@ -52,6 +53,7 @@ struct ScenarioDocument {
     std::optional<ConditionUsage> reset_condition;
     std::optional<ConditionUsage> incomplete_condition;
     std::vector<std::optional<SplitDefinition>> splits;
+    std::vector<std::uint64_t> split_ids;
     std::vector<std::pair<std::string, Value>> extra_root;
 };
 

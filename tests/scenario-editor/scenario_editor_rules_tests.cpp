@@ -62,6 +62,151 @@ splits:
     EXPECT_FALSE(session.document.splits[0].has_value());
 }
 
+TEST(ScenarioEditorV2, SplitIdsSurviveDuplicateSplitMutationsUndoAndRedo) {
+    EditorSession session;
+    session.document = import_scenario_yaml(R"(
+schema_version: 2
+start_condition: {type: elapsed, duration: 1s}
+splits:
+  - rules: []
+  - rules: []
+)");
+    const nlohmann::json empty_split{{"rules", nlohmann::json::array()}};
+    ASSERT_EQ(session.document.splits.size(), 2U);
+    EXPECT_EQ(
+        session.document.split_ids,
+        (std::vector<std::uint64_t>{1, 2})
+    );
+    const auto initial_state = editor_state_json(session);
+    EXPECT_EQ(initial_state["document"]["splits"][0], empty_split);
+    EXPECT_EQ(initial_state["document"]["splits"][1], empty_split);
+    EXPECT_EQ(
+        initial_state["document"]["split_ids"],
+        nlohmann::json::array({1, 2})
+    );
+
+    apply_editor_command(session, nlohmann::json{{"type", "add_split"}, {"index", 2}});
+    EXPECT_EQ(
+        session.document.split_ids,
+        (std::vector<std::uint64_t>{1, 2, 3})
+    );
+    apply_editor_command(session, nlohmann::json{
+        {"type", "move_split"},
+        {"from", 2},
+        {"to", 0},
+    });
+    EXPECT_EQ(
+        session.document.split_ids,
+        (std::vector<std::uint64_t>{3, 1, 2})
+    );
+    apply_editor_command(session, nlohmann::json{
+        {"type", "remove_split"},
+        {"index", 1},
+    });
+    EXPECT_EQ(
+        session.document.split_ids,
+        (std::vector<std::uint64_t>{3, 2})
+    );
+    const auto removed_state = editor_state_json(session);
+    EXPECT_EQ(removed_state["document"]["splits"][0], empty_split);
+    EXPECT_EQ(removed_state["document"]["splits"][1], empty_split);
+    EXPECT_EQ(
+        removed_state["document"]["split_ids"],
+        nlohmann::json::array({3, 2})
+    );
+
+    apply_editor_command(session, nlohmann::json{{"type", "undo"}});
+    EXPECT_EQ(
+        session.document.split_ids,
+        (std::vector<std::uint64_t>{3, 1, 2})
+    );
+    apply_editor_command(session, nlohmann::json{{"type", "undo"}});
+    EXPECT_EQ(
+        session.document.split_ids,
+        (std::vector<std::uint64_t>{1, 2, 3})
+    );
+    apply_editor_command(session, nlohmann::json{{"type", "redo"}});
+    EXPECT_EQ(
+        session.document.split_ids,
+        (std::vector<std::uint64_t>{3, 1, 2})
+    );
+    apply_editor_command(session, nlohmann::json{{"type", "redo"}});
+    EXPECT_EQ(
+        session.document.split_ids,
+        (std::vector<std::uint64_t>{3, 2})
+    );
+
+    apply_editor_command(session, nlohmann::json{
+        {"type", "set_split_manual"},
+        {"index", 0},
+        {"manual", true},
+    });
+    EXPECT_EQ(
+        session.document.split_ids,
+        (std::vector<std::uint64_t>{3, 2})
+    );
+    const auto manual_state = editor_state_json(session);
+    EXPECT_EQ(manual_state["document"]["splits"][0], nlohmann::json(nullptr));
+    EXPECT_EQ(manual_state["document"]["splits"][1], empty_split);
+    EXPECT_EQ(
+        manual_state["document"]["split_ids"],
+        nlohmann::json::array({3, 2})
+    );
+    apply_editor_command(session, nlohmann::json{{"type", "undo"}});
+    EXPECT_EQ(editor_state_json(session)["document"]["splits"][0], empty_split);
+    EXPECT_EQ(
+        session.document.split_ids,
+        (std::vector<std::uint64_t>{3, 2})
+    );
+}
+
+TEST(ScenarioEditorV2, SplitIdsDistinguishDuplicateNullSplits) {
+    EditorSession session;
+    session.document = import_scenario_yaml(R"(
+schema_version: 2
+start_condition: {type: elapsed, duration: 1s}
+splits:
+  - null
+  - null
+)");
+    ASSERT_EQ(session.document.splits.size(), 2U);
+    EXPECT_EQ(
+        session.document.split_ids,
+        (std::vector<std::uint64_t>{1, 2})
+    );
+    const auto initial_state = editor_state_json(session);
+    EXPECT_EQ(initial_state["document"]["splits"][0], nlohmann::json(nullptr));
+    EXPECT_EQ(initial_state["document"]["splits"][1], nlohmann::json(nullptr));
+    EXPECT_EQ(
+        initial_state["document"]["split_ids"],
+        nlohmann::json::array({1, 2})
+    );
+
+    apply_editor_command(session, nlohmann::json{
+        {"type", "move_split"},
+        {"from", 0},
+        {"to", 1},
+    });
+    EXPECT_EQ(
+        session.document.split_ids,
+        (std::vector<std::uint64_t>{2, 1})
+    );
+    apply_editor_command(session, nlohmann::json{{"type", "undo"}});
+    EXPECT_EQ(
+        session.document.split_ids,
+        (std::vector<std::uint64_t>{1, 2})
+    );
+    apply_editor_command(session, nlohmann::json{{"type", "redo"}});
+    EXPECT_EQ(
+        session.document.split_ids,
+        (std::vector<std::uint64_t>{2, 1})
+    );
+    EXPECT_EQ(
+        editor_state_json(session)["document"]["split_ids"],
+        nlohmann::json::array({2, 1})
+    );
+}
+
 TEST(ScenarioEditorV2, InlineConditionExpandsOnlyOneLevelAndPreservesNestedUses) {
     EditorSession session;
     session.document = import_scenario_yaml(R"(

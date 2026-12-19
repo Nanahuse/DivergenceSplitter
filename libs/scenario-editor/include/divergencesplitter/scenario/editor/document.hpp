@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <filesystem>
 #include <stdexcept>
 #include <string>
@@ -35,7 +36,9 @@ struct EditorSession {
     ScenarioDocument document;
     std::filesystem::path path;
     std::filesystem::path workspace_root;
+    std::filesystem::path shared_definitions_base;
     bool dirty{false};
+    std::uint64_t next_split_id{1};
     std::vector<ScenarioDocument> undo_stack;
     std::vector<ScenarioDocument> redo_stack;
 };
@@ -53,6 +56,11 @@ struct EditorSession {
 void apply_editor_command(EditorSession& session, const nlohmann::json& command);
 void undo_editor(EditorSession& session);
 void redo_editor(EditorSession& session);
+void set_shared_definitions(
+    EditorSession& session,
+    const std::filesystem::path& selected_path
+);
+void clear_shared_definitions(EditorSession& session);
 void save_editor_session(EditorSession& session, const std::filesystem::path& path);
 
 [[nodiscard]] nlohmann::json editor_state_json(const EditorSession& session);
