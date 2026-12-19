@@ -1,4 +1,4 @@
-import type { Path, ScenarioDocument } from "./model";
+import type { JsonValue, Path, ScenarioDocument } from "./model";
 
 export type SpecialCondition =
   | "start_condition"
@@ -351,6 +351,101 @@ export function adjustSelectionForSplitIdentity(
   return { selection: nextSelection, selectedPath: nextPath };
 }
 
+function pathStartsWith(path: Path, prefix: Path): boolean {
+  return path.length >= prefix.length
+    && prefix.every((part, index) => Object.is(part, path[index]));
+}
+
+function jsonPathExists(root: JsonValue | undefined, path: Path): boolean {
+  let current = root;
+  if (current === undefined) {
+    return false;
+  }
+  for (const part of path) {
+    if (typeof part === "number") {
+      if (!Array.isArray(current)
+          || !Number.isInteger(part)
+          || part < 0
+          || part >= current.length) {
+        return false;
+      }
+      current = current[part];
+    } else {
+      if (current === null
+          || Array.isArray(current)
+          || typeof current !== "object"
+          || !Object.prototype.hasOwnProperty.call(current, part)) {
+        return false;
+      }
+      current = current[part];
+    }
+    if (current === undefined) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function isConditionNodePath(path: Path): boolean {
+  if (path.length === 0) {
+    return true;
+  }
+  const last = path[path.length - 1];
+  const parent = path[path.length - 2];
+  if (last === "condition" || last === "reset_condition") {
+    return true;
+  }
+  return parent === "conditions" && typeof last === "number";
+}
+
+function conditionRootForSelection(
+  selection: Selection,
+  splits: readonly Split[],
+): JsonValue | undefined {
+  if (!selection) {
+    return undefined;
+  }
+  if (selection.kind === "rule") {
+    return splits[selection.split]?.rules[selection.rule]?.condition;
+  }
+  if (selection.kind === "sequence-rule") {
+    return splits[selection.split]?.rules[selection.rule]
+      ?.sequence?.[selection.step]?.condition;
+  }
+  return undefined;
+}
+
+function normalizeSelectedConditionPath(
+  selection: Selection,
+  selectedPath: Path | null,
+  splits: readonly Split[],
+): Path | null {
+  if (!selectedPath
+      || !selection
+      || (selection.kind !== "rule" && selection.kind !== "sequence-rule")) {
+    return selectedPath;
+  }
+  const rootPath = selectionPath(selection);
+  if (!rootPath) {
+    return selectedPath;
+  }
+  if (!pathStartsWith(selectedPath, rootPath)) {
+    return rootPath;
+  }
+  const conditionRoot = conditionRootForSelection(selection, splits);
+  const relative = selectedPath.slice(rootPath.length);
+  if (jsonPathExists(conditionRoot, relative)) {
+    return selectedPath;
+  }
+  for (let length = relative.length - 1; length >= 0; length -= 1) {
+    const candidate = relative.slice(0, length);
+    if (isConditionNodePath(candidate) && jsonPathExists(conditionRoot, candidate)) {
+      return [...rootPath, ...candidate];
+    }
+  }
+  return rootPath;
+}
+
 export function adjustSelectionForSplitStateChange(
   selection: Selection,
   selectedPath: Path | null,
@@ -360,26 +455,36 @@ export function adjustSelectionForSplitStateChange(
   nextSplitIds?: readonly number[] | null,
   fallbackMutation?: SplitMutation | null,
 ): { selection: Selection; selectedPath: Path | null } {
+  let adjusted: { selection: Selection; selectedPath: Path | null };
   if (validSplitIds(previousSplits, previousSplitIds)
       && validSplitIds(nextSplits, nextSplitIds)) {
-    return adjustSelectionForSplitIdentity(
+    adjusted = adjustSelectionForSplitIdentity(
       selection,
       selectedPath,
       previousSplitIds,
       nextSplitIds,
     );
+  } else {
+    adjusted = adjustSelectionForSplitMutation(
+      selection,
+      selectedPath,
+      fallbackMutation === undefined
+        ? inferSplitMutation(
+            previousSplits,
+            nextSplits,
+            previousSplitIds,
+            nextSplitIds,
+          )
+        : fallbackMutation,
+      nextSplits.length,
+    );
   }
-  return adjustSelectionForSplitMutation(
-    selection,
-    selectedPath,
-    fallbackMutation === undefined
-      ? inferSplitMutation(
-          previousSplits,
-          nextSplits,
-          previousSplitIds,
-          nextSplitIds,
-        )
-      : fallbackMutation,
-    nextSplits.length,
-  );
+  return {
+    selection: adjusted.selection,
+    selectedPath: normalizeSelectedConditionPath(
+      adjusted.selection,
+      adjusted.selectedPath,
+      nextSplits,
+    ),
+  };
 }

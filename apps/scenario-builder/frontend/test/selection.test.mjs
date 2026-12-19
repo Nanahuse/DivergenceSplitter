@@ -278,3 +278,106 @@ test("reconciles state changes by identity and falls back for legacy snapshots",
   );
   assert.deepEqual(hinted.selection, { kind: "split", index: 0 });
 });
+
+test("falls back to the rule root when a remapped condition child disappears", () => {
+  const firstChild = { type: "elapsed", duration: "1s" };
+  const removedChild = { type: "elapsed", duration: "2s" };
+  const previous = [
+    {
+      rules: [{
+        condition: { type: "all", conditions: [firstChild, removedChild] },
+        action: "continue",
+      }],
+    },
+    { rules: [] },
+  ];
+  const next = [
+    { rules: [] },
+    {
+      rules: [{
+        condition: { type: "all", conditions: [firstChild] },
+        action: "continue",
+      }],
+    },
+  ];
+
+  const result = adjustSelectionForSplitStateChange(
+    { kind: "rule", split: 0, rule: 0 },
+    ["splits", 0, "rules", 0, "condition", "conditions", 1],
+    previous,
+    next,
+    [2, 1],
+    [1, 2],
+  );
+
+  assert.deepEqual(result.selection, { kind: "rule", split: 1, rule: 0 });
+  assert.deepEqual(result.selectedPath, ["splits", 1, "rules", 0, "condition"]);
+});
+
+test("falls back to the nearest surviving nested condition", () => {
+  const previous = [{
+    rules: [{
+      condition: {
+        type: "not",
+        condition: { type: "elapsed", duration: "1s" },
+      },
+      action: "continue",
+    }],
+  }];
+  const next = [{
+    rules: [{
+      condition: {
+        type: "not",
+        condition: { type: "elapsed" },
+      },
+      action: "continue",
+    }],
+  }];
+
+  const result = adjustSelectionForSplitStateChange(
+    { kind: "rule", split: 0, rule: 0 },
+    ["splits", 0, "rules", 0, "condition", "condition", "duration"],
+    previous,
+    next,
+    [5],
+    [5],
+  );
+
+  assert.deepEqual(result.selection, { kind: "rule", split: 0, rule: 0 });
+  assert.deepEqual(
+    result.selectedPath,
+    ["splits", 0, "rules", 0, "condition", "condition"],
+  );
+});
+
+test("keeps a valid remapped descendant path in the destination state", () => {
+  const firstChild = { type: "elapsed", duration: "1s" };
+  const secondChild = { type: "elapsed", duration: "2s" };
+  const moved = {
+    rules: [{
+      condition: { type: "all", conditions: [firstChild, secondChild] },
+      action: "continue",
+    }],
+  };
+
+  const result = adjustSelectionForSplitStateChange(
+    { kind: "rule", split: 0, rule: 0 },
+    ["splits", 0, "rules", 0, "condition", "conditions", 1, "duration"],
+    [moved, { rules: [] }],
+    [{ rules: [] }, moved],
+    [4, 3],
+    [3, 4],
+  );
+
+  assert.deepEqual(result.selection, { kind: "rule", split: 1, rule: 0 });
+  assert.deepEqual(result.selectedPath, [
+    "splits",
+    1,
+    "rules",
+    0,
+    "condition",
+    "conditions",
+    1,
+    "duration",
+  ]);
+});

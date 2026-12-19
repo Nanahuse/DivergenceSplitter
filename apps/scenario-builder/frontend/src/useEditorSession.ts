@@ -44,6 +44,20 @@ type PendingAsset = {
   apply: (asset: string) => void;
 };
 
+function selectedDefinitionExists(state: EditorState, selection: Selection): boolean {
+  if (selection?.kind === "condition-definition") {
+    return state.document.definitions.conditions.some(
+      (definition) => definition.name === selection.name,
+    );
+  }
+  if (selection?.kind === "detector-definition") {
+    return state.document.definitions.detectors.some(
+      (definition) => definition.name === selection.name,
+    );
+  }
+  return true;
+}
+
 export function useEditorSession() {
   const preview = !isWebViewHost();
   const [state, setState] = useState<EditorState | null>(() =>
@@ -125,6 +139,9 @@ export function useEditorSession() {
             pendingRename.current = null;
             select({ kind: rename.kind, name: rename.to });
           }
+        }
+        if (!selectedDefinitionExists(nextState, locationRef.current.selection)) {
+          select(null);
         }
         stateRef.current = nextState;
         setState(nextState);

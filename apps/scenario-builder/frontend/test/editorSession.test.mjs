@@ -175,6 +175,7 @@ function editorState({
   splits = ["A", "B"],
   splitIds,
   shared = null,
+  definitions = { conditions: [], detectors: [] },
   canUndo = false,
   canRedo = false,
   requestId,
@@ -191,7 +192,7 @@ function editorState({
       shared_definitions: shared,
       extra_root: {},
       condition_usages: [],
-      definitions: { conditions: [], detectors: [] },
+      definitions,
       start_condition: null,
       start_condition_resolved: null,
       reset_condition: null,
@@ -209,6 +210,28 @@ function editorState({
 
 function splitNames(harness) {
   return harness.current.state.document.splits.map((split) => split.name);
+}
+
+function conditionDefinition(name, external = false) {
+  return {
+    name,
+    parameters: [],
+    condition: { type: "elapsed", duration: "1s" },
+    condition_resolved: { type: "elapsed", duration: "1s" },
+    read_only: external,
+    external,
+  };
+}
+
+function detectorDefinition(name, external = false) {
+  return {
+    name,
+    parameters: [],
+    detector: { type: "mean_brightness" },
+    detector_resolved: { type: "mean_brightness" },
+    read_only: external,
+    external,
+  };
 }
 
 function selectSplit(harness, index) {
@@ -243,6 +266,158 @@ function assertPostedRequest(harness, expected, message) {
   assert.deepEqual(request, expected, message);
   return requestId;
 }
+
+test("successful definition removal clears condition and detector selections", () => {
+  const scenarios = [
+    {
+      name: "clear condition",
+      selection: { kind: "condition-definition", name: "external_condition" },
+      selectedPath: ["definitions", "conditions", "external_condition"],
+      before: {
+        conditions: [
+          conditionDefinition("local_condition"),
+          conditionDefinition("external_condition", true),
+        ],
+        detectors: [],
+      },
+      after: {
+        conditions: [conditionDefinition("local_condition")],
+        detectors: [],
+      },
+      invoke: (current) => current.clearSharedDefinitions(),
+      request: { type: "clearSharedDefinitions" },
+      shared: null,
+    },
+    {
+      name: "replace condition",
+      selection: { kind: "condition-definition", name: "external_condition" },
+      selectedPath: ["definitions", "conditions", "external_condition"],
+      before: {
+        conditions: [
+          conditionDefinition("local_condition"),
+          conditionDefinition("external_condition", true),
+        ],
+        detectors: [],
+      },
+      after: {
+        conditions: [
+          conditionDefinition("local_condition"),
+          conditionDefinition("replacement_condition"),
+        ],
+        detectors: [],
+      },
+      invoke: (current) => current.pickSharedDefinitions(),
+      request: { type: "pickSharedDefinitions" },
+      shared: "replacement.yaml",
+    },
+    {
+      name: "clear detector",
+      selection: { kind: "detector-definition", name: "external_detector" },
+      selectedPath: ["definitions", "detectors", "external_detector"],
+      before: {
+        conditions: [],
+        detectors: [
+          detectorDefinition("local_detector"),
+          detectorDefinition("external_detector", true),
+        ],
+      },
+      after: {
+        conditions: [],
+        detectors: [detectorDefinition("local_detector")],
+      },
+      invoke: (current) => current.clearSharedDefinitions(),
+      request: { type: "clearSharedDefinitions" },
+      shared: null,
+    },
+    {
+      name: "replace detector",
+      selection: { kind: "detector-definition", name: "external_detector" },
+      selectedPath: ["definitions", "detectors", "external_detector"],
+      before: {
+        conditions: [],
+        detectors: [
+          detectorDefinition("local_detector"),
+          detectorDefinition("external_detector", true),
+        ],
+      },
+      after: {
+        conditions: [],
+        detectors: [
+          detectorDefinition("local_detector"),
+          detectorDefinition("replacement_detector"),
+        ],
+      },
+      invoke: (current) => current.pickSharedDefinitions(),
+      request: { type: "pickSharedDefinitions" },
+      shared: "replacement.yaml",
+    },
+  ];
+
+  for (const scenario of scenarios) {
+    const harness = createEditorSessionHarness();
+    try {
+      harness.send(editorState({
+        shared: "shared.yaml",
+        definitions: scenario.before,
+      }));
+      harness.current.select(scenario.selection);
+      harness.flush();
+      assert.deepEqual(harness.current.selection, scenario.selection, scenario.name);
+      assert.deepEqual(harness.current.selectedPath, scenario.selectedPath, scenario.name);
+
+      harness.posted.length = 0;
+      scenario.invoke(harness.current);
+      const requestId = assertPostedRequest(harness, scenario.request, scenario.name);
+      harness.send(editorState({
+        shared: scenario.shared,
+        definitions: scenario.after,
+        requestId,
+      }));
+
+      assert.equal(harness.current.selection, null, scenario.name);
+      assert.equal(harness.current.selectedPath, null, scenario.name);
+    } finally {
+      harness.unmount();
+    }
+  }
+});
+
+test("a replacement state keeps a selected definition that still exists", () => {
+  const harness = createEditorSessionHarness();
+  try {
+    const selected = conditionDefinition("external_condition", true);
+    harness.send(editorState({
+      shared: "shared.yaml",
+      definitions: { conditions: [selected], detectors: [] },
+    }));
+    harness.current.select({
+      kind: "condition-definition",
+      name: "external_condition",
+    });
+    harness.flush();
+
+    harness.posted.length = 0;
+    harness.current.pickSharedDefinitions();
+    const requestId = assertPostedRequest(harness, { type: "pickSharedDefinitions" });
+    harness.send(editorState({
+      shared: "replacement.yaml",
+      definitions: { conditions: [selected], detectors: [] },
+      requestId,
+    }));
+
+    assert.deepEqual(harness.current.selection, {
+      kind: "condition-definition",
+      name: "external_condition",
+    });
+    assert.deepEqual(harness.current.selectedPath, [
+      "definitions",
+      "conditions",
+      "external_condition",
+    ]);
+  } finally {
+    harness.unmount();
+  }
+});
 
 test("shared-definition undo does not invert an earlier split move", () => {
   const harness = createEditorSessionHarness();
@@ -925,6 +1100,77 @@ test("pruned undo clears a nested rule selection when the replacement split disa
     assert.equal(harness.current.selectedPath, null);
   } finally {
     harness.unmount();
+  }
+});
+
+test("pruned undo and redo validate remapped condition child paths", () => {
+  const firstChild = { type: "elapsed", duration: "1s" };
+  const removedChild = { type: "elapsed", duration: "2s" };
+  const expanded = {
+    rules: [{
+      condition: { type: "all", conditions: [firstChild, removedChild] },
+      action: "continue",
+    }],
+  };
+  const reduced = {
+    rules: [{
+      condition: { type: "all", conditions: [firstChild] },
+      action: "continue",
+    }],
+  };
+  const empty = { rules: [] };
+
+  for (const action of ["undo", "redo"]) {
+    const harness = createEditorSessionHarness();
+    try {
+      harness.send(editorState({
+        splits: [expanded, empty],
+        splitIds: [2, 1],
+        canUndo: true,
+        canRedo: true,
+      }));
+      harness.current.select(
+        { kind: "rule", split: 0, rule: 0 },
+        ["splits", 0, "rules", 0, "condition", "conditions", 1],
+      );
+      harness.flush();
+      assert.deepEqual(harness.current.selectedPath, [
+        "splits",
+        0,
+        "rules",
+        0,
+        "condition",
+        "conditions",
+        1,
+      ]);
+
+      harness.posted.length = 0;
+      harness.current.runCommand({ type: action });
+      const requestId = assertPostedRequest(harness, {
+        type: "command",
+        command: { type: action },
+      }, action);
+      harness.send(editorState({
+        splits: [empty, reduced],
+        splitIds: [1, 2],
+        canUndo: false,
+        canRedo: false,
+        requestId,
+      }));
+
+      assert.deepEqual(
+        harness.current.selection,
+        { kind: "rule", split: 1, rule: 0 },
+        action,
+      );
+      assert.deepEqual(
+        harness.current.selectedPath,
+        ["splits", 1, "rules", 0, "condition"],
+        action,
+      );
+    } finally {
+      harness.unmount();
+    }
   }
 });
 
