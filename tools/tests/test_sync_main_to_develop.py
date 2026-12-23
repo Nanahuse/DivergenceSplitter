@@ -91,6 +91,9 @@ class FakeGitHub:
         pull = self.pulls[number]
         pull["base"] = {"ref": base, "sha": self.refs[base]}
 
+    def mark_pull_conflicted(self, number: int) -> None:
+        self.pulls[number]["_merge_conflict"] = True
+
     def is_ancestor(self, ancestor: str, descendant: str) -> bool:
         stack = [descendant]
         seen: set[str] = set()
@@ -189,20 +192,22 @@ class FakeGitHub:
         name: str = sync_main_to_develop.REQUIRED_CHECK,
         event: str = "push",
         pull_number: int | None = None,
+        check_sha: str | None = None,
     ) -> None:
+        target_sha = check_sha or sha
         run = self.add_workflow_run(
             sha,
             event=event,
             status="in_progress",
             pull_number=pull_number,
-            check_sha=sha,
+            check_sha=target_sha,
         )
         run["_frozen"] = True
         if status == "completed":
             run["status"] = "completed"
             run["conclusion"] = conclusion
         self._append_check(
-            sha,
+            target_sha,
             run["check_suite_id"],
             name=name,
             status=status,
@@ -493,7 +498,10 @@ class FakeGitHub:
             pull["head"]["sha"] = self.refs[pull["head"]["ref"]]
             pull["base"]["sha"] = self.refs[pull["base"]["ref"]]
             pull["_mergeable_polls"] = pull.get("_mergeable_polls", 0) + 1
-            if pull["_mergeable_polls"] <= self.mergeability_ticks:
+            if pull.get("_merge_conflict"):
+                pull["mergeable"] = False
+                pull["mergeable_state"] = "dirty"
+            elif pull["_mergeable_polls"] <= self.mergeability_ticks:
                 pull["mergeable"] = None
                 pull["mergeable_state"] = "unknown"
             else:
@@ -660,6 +668,55 @@ class SyncMainToDevelopTests(unittest.TestCase):
         pull = self.remote.pulls[1]
         self.assertEqual(self.remote.check_runs.get(main_sha, []), [])
         self.assertTrue(self.remote.check_runs.get(pull["merge_commit_sha"]))
+        self.assertEqual(self.remote.merge_calls, 0)
+        self.assertEqual(pull["state"], "open")
+        self.assertIn("automatic merging is disabled", self.stdout.getvalue())
+
+    def test_failed_merge_commit_check_is_not_masked_by_passing_head_check(
+        self,
+    ) -> None:
+        main_sha = self.remote.refs["main"]
+        self.remote.auto_pull_request_runs = False
+        pull = self.remote.create_pull(
+            sync_main_to_develop.SYNC_TITLE,
+            f"Existing sync\n{sync_main_to_develop.SYNC_MARKER}",
+        )
+        self.remote.add_check(
+            main_sha,
+            conclusion="failure",
+            event="pull_request",
+            pull_number=pull["number"],
+            check_sha=pull["merge_commit_sha"],
+        )
+        self.remote.add_check(main_sha, conclusion="success", event="push")
+
+        with self.assertRaisesRegex(RuntimeError, "Windows x64 check failed"):
+            self.sync(max_attempts=1, timeout_seconds=30)
+
+        self.assertEqual(self.remote.merge_calls, 0)
+        self.assertEqual(pull["state"], "open")
+        self.assertNotIn("automatic merging is disabled", self.stdout.getvalue())
+
+    def test_passing_merge_commit_check_takes_precedence_over_head_failure(
+        self,
+    ) -> None:
+        main_sha = self.remote.refs["main"]
+        self.remote.auto_pull_request_runs = False
+        pull = self.remote.create_pull(
+            sync_main_to_develop.SYNC_TITLE,
+            f"Existing sync\n{sync_main_to_develop.SYNC_MARKER}",
+        )
+        self.remote.add_check(
+            main_sha,
+            conclusion="success",
+            event="pull_request",
+            pull_number=pull["number"],
+            check_sha=pull["merge_commit_sha"],
+        )
+        self.remote.add_check(main_sha, conclusion="failure", event="push")
+
+        self.sync(max_attempts=1, timeout_seconds=30)
+
         self.assertEqual(self.remote.merge_calls, 0)
         self.assertEqual(pull["state"], "open")
         self.assertIn("automatic merging is disabled", self.stdout.getvalue())
@@ -856,6 +913,28 @@ class SyncMainToDevelopTests(unittest.TestCase):
         self.assertEqual(self.remote.refs["develop"], develop_before)
         self.assertEqual(self.remote.pulls[1]["state"], "open")
         self.assertGreaterEqual(self.clock.sleeps.count(1), 2)
+
+    def test_conflict_introduced_during_ci_blocks_handoff(self) -> None:
+        main_sha = self.remote.refs["main"]
+        develop_before = self.remote.refs["develop"]
+
+        def introduce_conflict(remote: FakeGitHub, run: dict[str, Any]) -> None:
+            if run.get("event") == "pull_request":
+                remote.advance("develop", "conflicting develop change")
+                remote.mark_pull_conflicted(1)
+
+        self.remote.on_workflow_run_completed = introduce_conflict
+
+        with self.assertRaisesRegex(RuntimeError, "merge conflicts"):
+            self.sync(max_attempts=1, timeout_seconds=30)
+
+        self.assertNotEqual(self.remote.refs["develop"], develop_before)
+        self.assertEqual(self.remote.merge_calls, 0)
+        self.assertEqual(self.remote.pulls[1]["state"], "open")
+        self.assertFalse(
+            self.remote.is_ancestor(main_sha, self.remote.refs["develop"])
+        )
+        self.assertNotIn("automatic merging is disabled", self.stdout.getvalue())
 
     def test_retarget_before_handoff_blocks_new_destination(self) -> None:
         main_sha = self.remote.refs["main"]

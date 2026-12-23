@@ -158,15 +158,17 @@ def _required_check_state(
 ) -> tuple[str, Any]:
     head_sha = (pull.get("head") or {}).get("sha")
     merge_sha = pull.get("merge_commit_sha")
-    runs = _eligible_check_runs(
+    head_runs = _eligible_check_runs(
         repository,
         head_sha,
         push_suite_ids | pull_request_suite_ids,
     )
-    if merge_sha != head_sha:
-        runs.extend(
-            _eligible_check_runs(repository, merge_sha, pull_request_suite_ids)
+    merge_runs = []
+    if merge_sha and merge_sha != head_sha:
+        merge_runs = _eligible_check_runs(
+            repository, merge_sha, pull_request_suite_ids
         )
+    runs = merge_runs or head_runs
     if not runs:
         return "missing", None
 
@@ -419,8 +421,15 @@ def _sync_once(
 
     if _get_ref(repository, "main") != main_sha:
         return False, "main advanced before handoff"
-    current_pull = _get_pr(repository, number)
-    if current_pull.get("state") != "open":
+    current_pull = _wait_for_mergeable_pr(
+        repository,
+        number,
+        clock=clock,
+        sleep=sleep,
+        timeout_seconds=timeout_seconds,
+        poll_seconds=poll_seconds,
+    )
+    if current_pull is None:
         return False, f"pull request #{number} changed state before handoff"
     if (current_pull.get("head") or {}).get("sha") != main_sha:
         return False, f"pull request #{number} head changed before handoff"
