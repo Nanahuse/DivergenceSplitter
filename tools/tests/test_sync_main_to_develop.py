@@ -1233,6 +1233,47 @@ class SyncMainToDevelopTests(unittest.TestCase):
             output.index("automatic merging is disabled"),
         )
 
+    def test_ordinary_api_pacing_counts_toward_ci_poll_timeout(self) -> None:
+        self.remote.clock = self.clock
+        self.remote.request_limit = (
+            sync_main_to_develop.GITHUB_TOKEN_HOURLY_REQUEST_LIMIT
+        )
+        self.remote.request_window_seconds = (
+            sync_main_to_develop.GITHUB_TOKEN_RATE_WINDOW_SECONDS
+        )
+        self.remote.auto_pull_request_runs = False
+        pull = self.remote.create_pull(
+            sync_main_to_develop.SYNC_TITLE,
+            f"Existing sync\n{sync_main_to_develop.SYNC_MARKER}",
+        )
+        simulated_limit = (
+            3 * sync_main_to_develop.DEFAULT_WAIT_TIMEOUT_SECONDS
+        )
+
+        def bounded_sleep(seconds: float) -> None:
+            if self.clock.now + seconds > simulated_limit:
+                self.fail("CI polling exceeded the simulated time limit")
+            self.clock.sleep(seconds)
+
+        with self.assertRaisesRegex(
+            RuntimeError,
+            "Timed out waiting for the required Windows x64 check",
+        ):
+            sync_main_to_develop.sync(
+                REPOSITORY,
+                max_attempts=1,
+                clock=self.clock.time,
+                sleep=bounded_sleep,
+            )
+
+        self.assertEqual(self.remote.rate_limit_errors, 0)
+        self.assertGreaterEqual(
+            self.clock.now,
+            sync_main_to_develop.DEFAULT_WAIT_TIMEOUT_SECONDS,
+        )
+        self.assertLess(self.clock.now, simulated_limit)
+        self.assertEqual(pull["state"], "open")
+
     def test_paces_partially_used_quota_before_delayed_approval(self) -> None:
         pull, pending_run = self._prepare_delayed_approval_window(
             seed_requests=400

@@ -58,6 +58,7 @@ RATE_LIMIT_HTTP_STATUSES = {403, 429}
 RATE_LIMIT_MAX_RETRIES = 5
 RATE_LIMIT_RESET_PADDING_SECONDS = 1.0
 DEFAULT_RATE_LIMIT_BACKOFF_SECONDS = 60.0
+MAX_POLL_TIMEOUT_EXTENSION_SECONDS = GITHUB_TOKEN_RATE_WINDOW_SECONDS
 
 
 def _response_epoch(headers: Mapping[str, str]) -> float:
@@ -100,6 +101,7 @@ class _RequestPacer:
         self._reported_remaining: float | None = None
         self._reported_reset_at: float | None = None
         self.waited_seconds = 0.0
+        self.extension_waited_seconds = 0.0
 
     def _refill(self) -> None:
         now = self._clock()
@@ -110,14 +112,16 @@ class _RequestPacer:
             )
             self._last_refill = now
 
-    def _wait(self, seconds: float) -> None:
+    def _wait(self, seconds: float, *, extend_timeout: bool = False) -> None:
         if seconds <= 0:
             return
         self._sleep(seconds)
         self.waited_seconds += seconds
+        if extend_timeout:
+            self.extension_waited_seconds += seconds
 
     def sleep(self, seconds: float) -> None:
-        self._wait(seconds)
+        self._wait(seconds, extend_timeout=True)
 
     def observe(self, headers: Mapping[str, str]) -> None:
         """Apply GitHub's reported remaining quota and reset time."""
@@ -172,7 +176,10 @@ class _RequestPacer:
             ):
                 wait = self._reported_reset_at - now
                 if wait > 0:
-                    self._wait(wait + RATE_LIMIT_RESET_PADDING_SECONDS)
+                    self._wait(
+                        wait + RATE_LIMIT_RESET_PADDING_SECONDS,
+                        extend_timeout=True,
+                    )
                     self._refill()
                     continue
             if self._tokens >= 1.0:
@@ -182,7 +189,10 @@ class _RequestPacer:
                 if self._reported_reset_at is not None:
                     wait = self._reported_reset_at - now
                     if wait > 0:
-                        self._wait(wait + RATE_LIMIT_RESET_PADDING_SECONDS)
+                        self._wait(
+                            wait + RATE_LIMIT_RESET_PADDING_SECONDS,
+                            extend_timeout=True,
+                        )
                         self._refill()
                         continue
                     self._refresh_reported_budget(self._clock())
@@ -235,6 +245,11 @@ def _pacer_waited_seconds() -> float:
     return pacer.waited_seconds if pacer is not None else 0.0
 
 
+def _pacer_extension_waited_seconds() -> float:
+    pacer = _active_request_pacer.get()
+    return pacer.extension_waited_seconds if pacer is not None else 0.0
+
+
 def _sleep_until_next_poll(
     sleep: Callable[[float], None],
     poll_seconds: float,
@@ -248,12 +263,18 @@ def _sleep_until_next_poll(
 
 def _effective_polling_time(
     started_at: float,
-    pacer_waited_at_start: float,
+    extension_waited_at_start: float,
     clock: Callable[[], float],
 ) -> float:
-    """Return time charged to polling, excluding GitHub quota waits."""
-    pacing_wait = max(0.0, _pacer_waited_seconds() - pacer_waited_at_start)
-    return clock() - pacing_wait
+    """Return time charged to polling, excluding bounded quota waits."""
+    extension_wait = min(
+        MAX_POLL_TIMEOUT_EXTENSION_SECONDS,
+        max(
+            0.0,
+            _pacer_extension_waited_seconds() - extension_waited_at_start,
+        ),
+    )
+    return clock() - extension_wait
 
 
 def _gh(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
@@ -692,7 +713,7 @@ def _wait_for_mergeable_pr(
     poll_seconds: float,
 ) -> dict[str, Any] | None:
     started_at = clock()
-    pacer_waited_at_start = _pacer_waited_seconds()
+    extension_waited_at_start = _pacer_extension_waited_seconds()
     deadline = started_at + timeout_seconds
     while True:
         pacer_waited_before = _pacer_waited_seconds()
@@ -711,7 +732,7 @@ def _wait_for_mergeable_pr(
         if mergeable_state in {None, "", "unknown"} or mergeable is None:
             if (
                 _effective_polling_time(
-                    started_at, pacer_waited_at_start, clock
+                    started_at, extension_waited_at_start, clock
                 )
                 >= deadline
             ):
@@ -735,7 +756,7 @@ def _wait_for_windows_check(
     poll_seconds: float,
 ) -> tuple[bool, str | None, tuple[Any, Any] | None]:
     started_at = clock()
-    pacer_waited_at_start = _pacer_waited_seconds()
+    extension_waited_at_start = _pacer_extension_waited_seconds()
     deadline = started_at + timeout_seconds
     approval_attempted: set[Any] = set()
     announced_wait = False
@@ -876,7 +897,7 @@ def _wait_for_windows_check(
 
         if (
             _effective_polling_time(
-                started_at, pacer_waited_at_start, clock
+                started_at, extension_waited_at_start, clock
             )
             >= deadline
         ):
