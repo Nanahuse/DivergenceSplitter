@@ -127,12 +127,15 @@ class FakeGitHub:
         status: str = "in_progress",
         pull_number: int | None = None,
         check_sha: str | None = None,
+        tested_sha: str | None = None,
         requires_approval: bool = False,
     ) -> dict[str, Any]:
         run_id = self.next_workflow_run
         self.next_workflow_run += 1
         suite_id = self.next_check_suite
         self.next_check_suite += 1
+        target_check_sha = check_sha or sha
+        target_tested_sha = tested_sha or target_check_sha
         run = {
             "id": run_id,
             "name": "CI",
@@ -147,7 +150,7 @@ class FakeGitHub:
                 [{"number": pull_number}] if pull_number is not None else []
             ),
             "_ticks": 0,
-            "_check_sha": check_sha or sha,
+            "_check_sha": target_check_sha,
             "_pull_number": pull_number,
         }
         if requires_approval and self.use_action_required_conclusion:
@@ -157,7 +160,7 @@ class FakeGitHub:
             "event": event,
             "pull_number": pull_number,
             "run_id": run_id,
-            "head_sha": check_sha or sha,
+            "head_sha": target_tested_sha,
         }
         self.workflow_runs.setdefault(sha, []).append(run)
         return run
@@ -195,6 +198,7 @@ class FakeGitHub:
         event: str = "push",
         pull_number: int | None = None,
         check_sha: str | None = None,
+        tested_sha: str | None = None,
     ) -> None:
         target_sha = check_sha or sha
         run = self.add_workflow_run(
@@ -203,6 +207,7 @@ class FakeGitHub:
             status="in_progress",
             pull_number=pull_number,
             check_sha=target_sha,
+            tested_sha=tested_sha,
         )
         run["_frozen"] = True
         if status == "completed":
@@ -254,6 +259,7 @@ class FakeGitHub:
                 check_sha=(
                     head_sha if self.pull_request_checks_on_head else merge_sha
                 ),
+                tested_sha=merge_sha,
                 requires_approval=True,
             )
         return pull
@@ -377,6 +383,7 @@ class FakeGitHub:
             if event == "pull_request":
                 if (
                     suite.get("pull_number") != pull["number"]
+                    or suite.get("head_sha") != merge_sha
                     or check_sha not in {head_sha, merge_sha}
                 ):
                     continue
@@ -748,6 +755,46 @@ class SyncMainToDevelopTests(unittest.TestCase):
         self.assertEqual(pull["state"], "open")
         self.assertIn("automatic merging is disabled", self.stdout.getvalue())
 
+    def test_newer_approval_gated_suite_blocks_older_passing_merge_check(
+        self,
+    ) -> None:
+        main_sha = self.remote.refs["main"]
+        self.remote.auto_pull_request_runs = False
+        pull = self.remote.create_pull(
+            sync_main_to_develop.SYNC_TITLE,
+            f"Existing sync\n{sync_main_to_develop.SYNC_MARKER}",
+        )
+        merge_sha = pull["merge_commit_sha"]
+        self.remote.add_check(
+            main_sha,
+            conclusion="success",
+            event="pull_request",
+            pull_number=pull["number"],
+            check_sha=merge_sha,
+        )
+        newer_run = self.remote.add_workflow_run(
+            main_sha,
+            event="pull_request",
+            status="waiting",
+            pull_number=pull["number"],
+            check_sha=merge_sha,
+            requires_approval=True,
+        )
+
+        self.sync()
+
+        self.assertEqual(self.remote.approve_attempts, 1)
+        self.assertEqual(self.remote.approve_calls, 1)
+        self.assertEqual(self.remote.merge_calls, 0)
+        self.assertEqual(pull["state"], "open")
+        output = self.stdout.getvalue()
+        approval = f"Approving ci.yml pull_request run {newer_run['id']}"
+        self.assertIn(approval, output)
+        self.assertLess(
+            output.index(approval),
+            output.index("automatic merging is disabled"),
+        )
+
     def test_passing_head_check_waits_for_delayed_pull_request_merge_check(
         self,
     ) -> None:
@@ -797,11 +844,12 @@ class SyncMainToDevelopTests(unittest.TestCase):
         self.assertEqual(len(self.remote.pulls), 0)
         self.assertIn("nothing to sync", self.stdout.getvalue())
 
-    def test_reuses_open_pr_and_passing_push_check_without_approving_pr_run(
+    def test_reuses_open_pr_and_passing_push_check_without_current_pr_run(
         self,
     ) -> None:
         main_sha = self.remote.refs["main"]
         develop_before = self.remote.refs["develop"]
+        self.remote.auto_pull_request_runs = False
         self.remote.create_pull(
             sync_main_to_develop.SYNC_TITLE,
             f"Previously opened\n{sync_main_to_develop.SYNC_MARKER}",
@@ -818,7 +866,7 @@ class SyncMainToDevelopTests(unittest.TestCase):
         self.assertIn("Reusing pull request #1", self.stdout.getvalue())
         self.assertIn("automatic merging is disabled", self.stdout.getvalue())
 
-    def test_waits_for_existing_active_push_run_without_approving_pr_run(
+    def test_waits_for_active_push_run_before_approving_pr_run(
         self,
     ) -> None:
         main_sha = self.remote.refs["main"]
@@ -828,7 +876,8 @@ class SyncMainToDevelopTests(unittest.TestCase):
 
         self.sync()
 
-        self.assertEqual(self.remote.approve_calls, 0)
+        self.assertEqual(self.remote.approve_attempts, 1)
+        self.assertEqual(self.remote.approve_calls, 1)
         self.assertEqual(self.remote.merge_calls, 0)
         self.assertEqual(self.remote.refs["develop"], develop_before)
         self.assertEqual(self.remote.pulls[1]["state"], "open")
@@ -836,6 +885,7 @@ class SyncMainToDevelopTests(unittest.TestCase):
 
     def test_failed_windows_check_blocks_merge(self) -> None:
         main_sha = self.remote.refs["main"]
+        self.remote.auto_pull_request_runs = False
         self.remote.add_check(main_sha, conclusion="failure", event="push")
 
         with self.assertRaisesRegex(RuntimeError, "Windows x64 check failed"):
@@ -1035,6 +1085,79 @@ class SyncMainToDevelopTests(unittest.TestCase):
         )
         self.assertIn("re-evaluating required checks", self.stdout.getvalue())
         self.assertNotIn("automatic merging is disabled", self.stdout.getvalue())
+
+    def test_develop_advance_does_not_reuse_stale_head_pull_request_check(
+        self,
+    ) -> None:
+        main_sha = self.remote.refs["main"]
+
+        def advance_without_replacement(
+            remote: FakeGitHub, run: dict[str, Any]
+        ) -> None:
+            if run.get("event") == "pull_request":
+                remote.advance("develop", "nonconflicting develop change")
+                remote._refresh_pull_merge_commit(remote.pulls[1])
+
+        self.remote.on_workflow_run_completed = advance_without_replacement
+
+        with self.assertRaisesRegex(RuntimeError, "ruleset-eligible"):
+            self.sync(max_attempts=1, timeout_seconds=4)
+
+        pull = self.remote.pulls[1]
+        self.assertTrue(self.remote.check_runs.get(main_sha))
+        self.assertFalse(self.remote.check_runs.get(pull["merge_commit_sha"]))
+        self.assertEqual(self.remote.approve_attempts, 1)
+        self.assertEqual(self.remote.merge_calls, 0)
+        self.assertEqual(pull["state"], "open")
+        self.assertIn("re-evaluating required checks", self.stdout.getvalue())
+        self.assertNotIn("automatic merging is disabled", self.stdout.getvalue())
+
+    def test_develop_advance_waits_for_replacement_head_pull_request_check(
+        self,
+    ) -> None:
+        main_sha = self.remote.refs["main"]
+        replacement_runs: list[dict[str, Any]] = []
+
+        def add_replacement(remote: FakeGitHub) -> None:
+            remote.advance("develop", "nonconflicting develop change")
+            pull = remote.pulls[1]
+            remote._refresh_pull_merge_commit(pull)
+            replacement_runs.append(
+                remote.add_workflow_run(
+                    main_sha,
+                    event="pull_request",
+                    status="waiting",
+                    pull_number=pull["number"],
+                    check_sha=main_sha,
+                    tested_sha=pull["merge_commit_sha"],
+                    requires_approval=True,
+                )
+            )
+
+        def arm_replacement(remote: FakeGitHub, run: dict[str, Any]) -> None:
+            if run.get("event") == "pull_request" and not replacement_runs:
+                remote.on_get_ref_main = add_replacement
+
+        self.remote.on_workflow_run_completed = arm_replacement
+
+        self.sync(max_attempts=1, timeout_seconds=30)
+
+        self.assertEqual(len(replacement_runs), 1)
+        replacement = replacement_runs[0]
+        replacement_checks = [
+            check
+            for check in self.remote.check_runs.get(main_sha, [])
+            if (check.get("check_suite") or {}).get("id")
+            == replacement["check_suite_id"]
+        ]
+        self.assertEqual(len(replacement_checks), 1)
+        self.assertEqual(replacement_checks[0]["conclusion"], "success")
+        self.assertEqual(self.remote.approve_attempts, 2)
+        self.assertEqual(self.remote.approve_calls, 2)
+        self.assertEqual(self.remote.merge_calls, 0)
+        self.assertEqual(self.remote.pulls[1]["state"], "open")
+        self.assertIn("re-evaluating required checks", self.stdout.getvalue())
+        self.assertIn("automatic merging is disabled", self.stdout.getvalue())
 
     def test_retarget_before_handoff_blocks_new_destination(self) -> None:
         main_sha = self.remote.refs["main"]

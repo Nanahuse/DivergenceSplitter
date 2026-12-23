@@ -133,6 +133,20 @@ def _check_run_suite_id(run: dict[str, Any]) -> Any:
     return None
 
 
+def _latest_workflow_run(
+    runs: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    if not runs:
+        return None
+    return max(
+        runs,
+        key=lambda run: (
+            run.get("check_suite_id") or 0,
+            run.get("id") or 0,
+        ),
+    )
+
+
 def _eligible_check_runs(
     repository: str,
     sha: str | None,
@@ -167,24 +181,25 @@ def _required_check_state(
 ) -> tuple[str, Any]:
     head_sha = (pull.get("head") or {}).get("sha")
     merge_sha = pull.get("merge_commit_sha")
-    head_runs = _eligible_check_runs(
+    head_pull_request_runs = _eligible_check_runs(
         repository,
         head_sha,
-        push_suite_ids | pull_request_suite_ids,
+        pull_request_suite_ids,
     )
     merge_runs = []
     if merge_sha and merge_sha != head_sha:
         merge_runs = _eligible_check_runs(
             repository, merge_sha, pull_request_suite_ids
         )
-    if merge_runs:
-        runs = merge_runs
+    pull_request_runs = merge_runs or head_pull_request_runs
+    if pull_request_runs:
+        runs = pull_request_runs
     elif defer_head_fallback:
         # A pull_request run for the test merge commit can still publish the
         # authoritative required check, so head fallback must not conclude.
         return "pending", None
     else:
-        runs = head_runs
+        runs = _eligible_check_runs(repository, head_sha, push_suite_ids)
     if not runs:
         return "missing", None
 
@@ -307,6 +322,7 @@ def _wait_for_windows_check(
     deadline = clock() + timeout_seconds
     approval_attempted: set[Any] = set()
     announced_wait = False
+    suite_head_shas: dict[Any, str | None] = {}
 
     while True:
         if _get_ref(repository, "main") != main_sha:
@@ -343,23 +359,37 @@ def _wait_for_windows_check(
             if run.get("event") == "pull_request"
             and _run_for_pull_request(run, number)
         ]
-        push_suite_ids = {
-            run.get("check_suite_id")
-            for run in push_runs
-            if run.get("check_suite_id") is not None
-        }
-        pull_request_suite_ids = {
-            run.get("check_suite_id")
-            for run in pull_request_runs
-            if run.get("check_suite_id") is not None
-        }
+        latest_push_run = _latest_workflow_run(push_runs)
+        push_suite_ids = (
+            {latest_push_run.get("check_suite_id")}
+            if latest_push_run is not None
+            and latest_push_run.get("check_suite_id") is not None
+            else set()
+        )
         merge_sha = pull.get("merge_commit_sha")
-        defer_head_fallback = any(
-            _run_active(run)
-            and merge_sha
-            and merge_sha != main_sha
-            and _check_suite_head_sha(repository, run) == merge_sha
-            for run in pull_request_runs
+        tested_pull_request_runs = []
+        for run in pull_request_runs:
+            suite_id = run.get("check_suite_id")
+            if suite_id is None:
+                continue
+            if suite_id not in suite_head_shas:
+                suite_head_shas[suite_id] = _check_suite_head_sha(
+                    repository, run
+                )
+            if merge_sha and suite_head_shas[suite_id] == merge_sha:
+                tested_pull_request_runs.append(run)
+        latest_pull_request_run = _latest_workflow_run(
+            tested_pull_request_runs
+        )
+        pull_request_suite_ids = (
+            {latest_pull_request_run.get("check_suite_id")}
+            if latest_pull_request_run is not None
+            and latest_pull_request_run.get("check_suite_id") is not None
+            else set()
+        )
+        defer_head_fallback = bool(
+            latest_pull_request_run is not None
+            and _run_active(latest_pull_request_run)
         )
 
         state, detail = _required_check_state(
@@ -379,19 +409,21 @@ def _wait_for_windows_check(
                 f"({conclusion}): {url}"
             )
 
-        push_active = any(_run_active(run) for run in push_runs)
-        if not push_active:
-            for run in pull_request_runs:
-                run_id = run.get("id")
-                if (
-                    _run_awaiting_approval(run)
-                    and run_id not in approval_attempted
-                ):
-                    approval_attempted.add(run_id)
-                    _approve_workflow_run(repository, run)
+        push_active = latest_push_run is not None and _run_active(
+            latest_push_run
+        )
+        if not push_active and latest_pull_request_run is not None:
+            run_id = latest_pull_request_run.get("id")
+            if (
+                _run_awaiting_approval(latest_pull_request_run)
+                and run_id not in approval_attempted
+            ):
+                approval_attempted.add(run_id)
+                _approve_workflow_run(repository, latest_pull_request_run)
 
         eligible_active = any(
-            _run_active(run) for run in [*push_runs, *pull_request_runs]
+            run is not None and _run_active(run)
+            for run in (latest_push_run, latest_pull_request_run)
         )
         if not eligible_active and not announced_wait:
             print(
