@@ -307,15 +307,18 @@ class _PollDeadline:
         _active_poll_deadline.reset(self._token)
 
     def check(self) -> None:
-        if (
-            _effective_polling_time(
-                self._started_at,
-                self._extension_waited_at_start,
-                self._clock,
-            )
-            >= self._deadline
-        ):
-            raise RuntimeError(self._timeout_message())
+        if self.remaining_active_seconds() <= 0:
+            raise self.timeout_error()
+
+    def remaining_active_seconds(self) -> float:
+        return self._deadline - _effective_polling_time(
+            self._started_at,
+            self._extension_waited_at_start,
+            self._clock,
+        )
+
+    def timeout_error(self) -> RuntimeError:
+        return RuntimeError(self._timeout_message())
 
     def before_wait(self, seconds: float, *, extend_timeout: bool) -> None:
         if seconds <= 0:
@@ -359,13 +362,25 @@ def _enforce_poll_wait(seconds: float, *, extend_timeout: bool) -> None:
 
 
 def _gh(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        ["gh", *args],
-        check=check,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-    )
+    poll_deadline = _active_poll_deadline.get()
+    timeout: float | None = None
+    if poll_deadline is not None:
+        timeout = poll_deadline.remaining_active_seconds()
+        if timeout <= 0:
+            raise poll_deadline.timeout_error()
+    try:
+        return subprocess.run(
+            ["gh", *args],
+            check=check,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as error:
+        if poll_deadline is None:
+            raise
+        raise poll_deadline.timeout_error() from error
 
 
 def _read_http_line(text: str, index: int) -> tuple[str, int]:
@@ -483,6 +498,7 @@ def _api_call(
         _pace_api_request()
         _check_poll_deadline()
         result = _gh(*arguments, check=False)
+        _check_poll_deadline()
         status, headers, body = _parse_api_output(result.stdout)
         if status is None and result.returncode == 0:
             status = 200

@@ -82,6 +82,9 @@ class FakeGitHub:
         ] = []
         self.request_epoch_base = 1_700_000_000.0
         self.manual_approval_after_seconds: float | None = None
+        self.slow_requests: list[tuple[str, float]] = []
+        self.api_request_timeouts: list[float | None] = []
+        self.enforce_subprocess_timeout = True
 
     def add_commit(self, label: str, parents: tuple[str, ...] = ()) -> str:
         self._commit_counter += 1
@@ -794,6 +797,21 @@ class FakeGitHub:
     ) -> subprocess.CompletedProcess[str]:
         assert command[0] == "gh", command
         assert options.get("capture_output") is True, options
+        timeout = options.get("timeout")
+        self.api_request_timeouts.append(timeout)
+        if self.slow_requests:
+            fragment, delay = self.slow_requests[0]
+            if fragment in " ".join(command):
+                self.slow_requests.pop(0)
+                if self.clock is not None:
+                    if (
+                        self.enforce_subprocess_timeout
+                        and timeout is not None
+                        and delay > timeout
+                    ):
+                        self.clock.now += timeout
+                        raise subprocess.TimeoutExpired(command, timeout)
+                    self.clock.now += delay
         argv = command[1:]
         if argv[0] == "api":
             result = self._api_command(command, argv, check)
@@ -1521,6 +1539,82 @@ class SyncMainToDevelopTests(unittest.TestCase):
         self.assertEqual(self.clock.sleeps, [1800.0] * 4)
         self.assertEqual(len(self.remote.forced_endpoint_errors), 1)
         self.assertEqual(pull["state"], "open")
+
+    def test_mergeability_poll_timeout_interrupts_slow_api_request(
+        self,
+    ) -> None:
+        self.remote.clock = self.clock
+        self.remote.mergeability_ticks = 1
+        self.remote.slow_requests = [
+            ("pulls/1", 0.0),
+            ("pulls/1", 7201.0),
+        ]
+
+        with self.assertRaisesRegex(
+            RuntimeError,
+            "Timed out waiting for pull request #1 mergeability",
+        ):
+            self.sync(max_attempts=2, timeout_seconds=60, poll_seconds=1)
+
+        self.assertEqual(self.clock.now, 60.0)
+        self.assertEqual(self.clock.sleeps, [1.0])
+        self.assertEqual(self.remote.api_request_timeouts[-1], 59.0)
+        self.assertEqual(self.remote.pulls[1]["state"], "open")
+        self.assertNotIn("Retrying sync", self.stdout.getvalue())
+
+    def test_ci_poll_timeout_interrupts_slow_api_request(self) -> None:
+        self.remote.clock = self.clock
+        self.remote.slow_requests = [
+            ("git/ref/heads/main", 0.0),
+            ("git/ref/heads/main", 0.0),
+            ("git/ref/heads/main", 0.0),
+            ("git/ref/heads/main", 7201.0),
+        ]
+
+        with self.assertRaisesRegex(
+            RuntimeError,
+            "Timed out waiting for the required Windows x64 check",
+        ):
+            self.sync(max_attempts=2, timeout_seconds=60, poll_seconds=1)
+
+        self.assertEqual(self.clock.now, 60.0)
+        self.assertEqual(self.clock.sleeps, [1.0])
+        self.assertEqual(self.remote.api_request_timeouts[-1], 59.0)
+        self.assertEqual(self.remote.pulls[1]["state"], "open")
+        self.assertNotIn("Retrying sync", self.stdout.getvalue())
+
+    def test_late_ci_branch_ref_response_reports_deadline_before_retry(
+        self,
+    ) -> None:
+        self.remote.clock = self.clock
+        self.remote.enforce_subprocess_timeout = False
+        self.remote.slow_requests = [
+            ("git/ref/heads/main", 0.0),
+            ("git/ref/heads/main", 0.0),
+            ("git/ref/heads/main", 61.0),
+        ]
+        ref_reads = 0
+
+        def advance_main(remote: FakeGitHub) -> None:
+            nonlocal ref_reads
+            ref_reads += 1
+            if ref_reads == 3:
+                remote.advance("main", "main advanced during CI poll")
+            else:
+                remote.on_get_ref_main = advance_main
+
+        self.remote.on_get_ref_main = advance_main
+
+        with self.assertRaisesRegex(
+            RuntimeError,
+            "Timed out waiting for the required Windows x64 check",
+        ):
+            self.sync(max_attempts=2, timeout_seconds=60, poll_seconds=1)
+
+        self.assertEqual(ref_reads, 3)
+        self.assertEqual(self.clock.now, 61.0)
+        self.assertEqual(self.remote.api_request_timeouts[-1], 60.0)
+        self.assertNotIn("Retrying sync", self.stdout.getvalue())
 
     def test_rate_limit_backoff_longer_than_deadline_is_not_shortened(
         self,
