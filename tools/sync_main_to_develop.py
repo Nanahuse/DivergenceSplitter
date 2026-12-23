@@ -516,6 +516,7 @@ def _api_call(
                     break
         _check_poll_deadline()
         _observe_api_headers(headers)
+        _check_poll_deadline()
         failed = result.returncode != 0 or (
             status is not None and status >= 400
         )
@@ -545,7 +546,11 @@ def _api(
     method: str | None = None,
 ) -> Any:
     _, body = _api_call(repository, endpoint, *fields, method=method)
-    data = json.loads(body) if body else None
+    try:
+        data = json.loads(body) if body else None
+    except json.JSONDecodeError:
+        _check_poll_deadline()
+        raise
     _check_poll_deadline()
     return data
 

@@ -1663,6 +1663,109 @@ class SyncMainToDevelopTests(unittest.TestCase):
         self.assertEqual(self.remote.api_request_timeouts[-1], 1.0)
         self.assertNotIn("Retrying sync", self.stdout.getvalue())
 
+    def test_late_ci_branch_ref_failed_http_response_reports_deadline(
+        self,
+    ) -> None:
+        self.remote.clock = self.clock
+        self.remote.request_limit = (
+            sync_main_to_develop.GITHUB_TOKEN_HOURLY_REQUEST_LIMIT
+        )
+        self.remote.report_rate_limit_headers = False
+        self.remote.slow_requests = [
+            ("git/ref/heads/main", 0.0),
+            ("git/ref/heads/main", 0.0),
+            ("git/ref/heads/main", 0.99),
+        ]
+        ref_hook_calls = 0
+
+        def fail_third_ref_read(remote: FakeGitHub) -> None:
+            nonlocal ref_hook_calls
+            ref_hook_calls += 1
+            if ref_hook_calls == 2:
+                remote.forced_endpoint_errors.append(
+                    ("git/ref/heads/main", 500, "Internal Server Error", {})
+                )
+            else:
+                remote.on_get_ref_main = fail_third_ref_read
+
+        self.remote.on_get_ref_main = fail_third_ref_read
+        observe_api_headers = sync_main_to_develop._observe_api_headers
+        observed_failed_headers: list[dict[str, str]] = []
+
+        def slow_observe_api_headers(headers: dict[str, str]) -> None:
+            observe_api_headers(headers)
+            if "date" in headers:
+                observed_failed_headers.append(dict(headers))
+                self.clock.now += 0.02
+
+        with patch.object(
+            sync_main_to_develop,
+            "_observe_api_headers",
+            side_effect=slow_observe_api_headers,
+        ):
+            with self.assertRaisesRegex(
+                RuntimeError,
+                "Timed out waiting for the required Windows x64 check",
+            ):
+                self.sync(max_attempts=2, timeout_seconds=1, poll_seconds=1)
+
+        self.assertEqual(ref_hook_calls, 2)
+        self.assertEqual(len(observed_failed_headers), 1)
+        self.assertEqual(self.remote.forced_endpoint_errors, [])
+        self.assertEqual(self.clock.now, 1.01)
+        self.assertEqual(self.remote.api_request_timeouts[-1], 1.0)
+        self.assertNotIn("Retrying sync", self.stdout.getvalue())
+
+    def test_early_ci_branch_ref_failed_http_response_reports_original_error(
+        self,
+    ) -> None:
+        self.remote.clock = self.clock
+        self.remote.request_limit = (
+            sync_main_to_develop.GITHUB_TOKEN_HOURLY_REQUEST_LIMIT
+        )
+        self.remote.report_rate_limit_headers = False
+        self.remote.slow_requests = [
+            ("git/ref/heads/main", 0.0),
+            ("git/ref/heads/main", 0.0),
+            ("git/ref/heads/main", 0.97),
+        ]
+        ref_hook_calls = 0
+
+        def fail_third_ref_read(remote: FakeGitHub) -> None:
+            nonlocal ref_hook_calls
+            ref_hook_calls += 1
+            if ref_hook_calls == 2:
+                remote.forced_endpoint_errors.append(
+                    ("git/ref/heads/main", 500, "Internal Server Error", {})
+                )
+            else:
+                remote.on_get_ref_main = fail_third_ref_read
+
+        self.remote.on_get_ref_main = fail_third_ref_read
+        observe_api_headers = sync_main_to_develop._observe_api_headers
+        observed_failed_headers: list[dict[str, str]] = []
+
+        def slow_observe_api_headers(headers: dict[str, str]) -> None:
+            observe_api_headers(headers)
+            if "date" in headers:
+                observed_failed_headers.append(dict(headers))
+                self.clock.now += 0.02
+
+        with patch.object(
+            sync_main_to_develop,
+            "_observe_api_headers",
+            side_effect=slow_observe_api_headers,
+        ):
+            with self.assertRaises(subprocess.CalledProcessError) as raised:
+                self.sync(max_attempts=2, timeout_seconds=1, poll_seconds=1)
+
+        self.assertEqual(ref_hook_calls, 2)
+        self.assertEqual(len(observed_failed_headers), 1)
+        self.assertEqual(raised.exception.returncode, 500)
+        self.assertIn("Internal Server Error", raised.exception.stderr)
+        self.assertEqual(self.clock.now, 0.99)
+        self.assertNotIn("Retrying sync", self.stdout.getvalue())
+
     def test_late_ci_branch_ref_decoding_reports_deadline_before_retry(
         self,
     ) -> None:
@@ -1706,6 +1809,92 @@ class SyncMainToDevelopTests(unittest.TestCase):
         self.assertEqual(ref_reads, 3)
         self.assertEqual(self.clock.now, 1.01)
         self.assertEqual(self.remote.api_request_timeouts[-1], 1.0)
+        self.assertNotIn("Retrying sync", self.stdout.getvalue())
+
+    def test_late_ci_branch_ref_malformed_json_reports_deadline(
+        self,
+    ) -> None:
+        self.remote.clock = self.clock
+        self.remote.slow_requests = [
+            ("git/ref/heads/main", 0.0),
+            ("git/ref/heads/main", 0.0),
+            ("git/ref/heads/main", 0.99),
+        ]
+        advanced_sha: list[str] = []
+        ref_reads = 0
+
+        def advance_main(remote: FakeGitHub) -> None:
+            nonlocal ref_reads
+            ref_reads += 1
+            if ref_reads == 3:
+                advanced_sha.append(
+                    remote.advance("main", "main advanced during CI poll")
+                )
+            else:
+                remote.on_get_ref_main = advance_main
+
+        self.remote.on_get_ref_main = advance_main
+        real_loads = json.loads
+
+        def malformed_loads(body: str) -> Any:
+            if advanced_sha and advanced_sha[0] in body:
+                self.clock.now += 0.02
+                raise json.JSONDecodeError("Expecting value", body, 0)
+            return real_loads(body)
+
+        with patch.object(
+            sync_main_to_develop.json, "loads", side_effect=malformed_loads
+        ):
+            with self.assertRaisesRegex(
+                RuntimeError,
+                "Timed out waiting for the required Windows x64 check",
+            ):
+                self.sync(max_attempts=2, timeout_seconds=1, poll_seconds=1)
+
+        self.assertEqual(ref_reads, 3)
+        self.assertEqual(self.clock.now, 1.01)
+        self.assertEqual(self.remote.api_request_timeouts[-1], 1.0)
+        self.assertNotIn("Retrying sync", self.stdout.getvalue())
+
+    def test_early_ci_branch_ref_malformed_json_reports_original_error(
+        self,
+    ) -> None:
+        self.remote.clock = self.clock
+        self.remote.slow_requests = [
+            ("git/ref/heads/main", 0.0),
+            ("git/ref/heads/main", 0.0),
+            ("git/ref/heads/main", 0.97),
+        ]
+        advanced_sha: list[str] = []
+        ref_reads = 0
+
+        def advance_main(remote: FakeGitHub) -> None:
+            nonlocal ref_reads
+            ref_reads += 1
+            if ref_reads == 3:
+                advanced_sha.append(
+                    remote.advance("main", "main advanced during CI poll")
+                )
+            else:
+                remote.on_get_ref_main = advance_main
+
+        self.remote.on_get_ref_main = advance_main
+        real_loads = json.loads
+
+        def malformed_loads(body: str) -> Any:
+            if advanced_sha and advanced_sha[0] in body:
+                self.clock.now += 0.02
+                raise json.JSONDecodeError("Expecting value", body, 0)
+            return real_loads(body)
+
+        with patch.object(
+            sync_main_to_develop.json, "loads", side_effect=malformed_loads
+        ):
+            with self.assertRaises(json.JSONDecodeError):
+                self.sync(max_attempts=2, timeout_seconds=1, poll_seconds=1)
+
+        self.assertEqual(ref_reads, 3)
+        self.assertEqual(self.clock.now, 0.99)
         self.assertNotIn("Retrying sync", self.stdout.getvalue())
 
     def test_late_ci_pull_decoding_reports_deadline_before_retry(
