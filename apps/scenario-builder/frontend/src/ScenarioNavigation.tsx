@@ -84,6 +84,7 @@ function DefinitionList({
         {definitions.map((definition) => {
           const { name, parameters } = definition;
           const readOnly = isDefinitionReadOnly(definition);
+          const anchorMark = readOnly ? "◆" : isCondition ? "◇" : "#";
           return (
             <li
               key={name}
@@ -91,13 +92,12 @@ function DefinitionList({
             >
               <button
                 className="link-row"
-                title={readOnly ? "外部ファイルの共通定義（参照のみ）" : undefined}
+                title={readOnly ? "外部ファイルの共通定義" : undefined}
                 onClick={() => chooseSelection({ kind: selectionKind, name })}
               >
-                <span className="anchor-mark">{isCondition ? "◇" : "#"}</span>
+                <span className="anchor-mark">{anchorMark}</span>
                 {name}
                 <span className="mode-hint">{parameters.length} params</span>
-                {readOnly ? <span className="mode-hint">参照のみ</span> : null}
               </button>
               {readOnly ? null : (
                 <button
