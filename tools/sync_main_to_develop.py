@@ -306,13 +306,26 @@ def _approve_workflow_run(repository: str, run: dict[str, Any]) -> None:
 
 
 def _ci_runs(repository: str, sha: str) -> list[dict[str, Any]]:
-    data = _api(
-        repository,
-        f"actions/workflows/{CI_WORKFLOW}/runs?head_sha={sha}&per_page=100",
-    )
+    page_size = 100
+    workflow_runs: list[dict[str, Any]] = []
+    page = 1
+    while True:
+        data = _api(
+            repository,
+            f"actions/workflows/{CI_WORKFLOW}/runs?head_sha={sha}"
+            f"&per_page={page_size}&page={page}",
+        )
+        runs = list(data.get("workflow_runs", []))
+        workflow_runs.extend(runs)
+        total_count = data.get("total_count")
+        if len(runs) < page_size:
+            break
+        if isinstance(total_count, int) and len(workflow_runs) >= total_count:
+            break
+        page += 1
     return [
         run
-        for run in data.get("workflow_runs", [])
+        for run in workflow_runs
         if run.get("head_sha") == sha
     ]
 
