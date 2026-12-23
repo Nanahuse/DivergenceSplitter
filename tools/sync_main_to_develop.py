@@ -150,11 +150,20 @@ def _eligible_check_runs(
     ]
 
 
+def _ci_identity(pull: dict[str, Any]) -> tuple[Any, Any]:
+    return (
+        (pull.get("base") or {}).get("sha"),
+        pull.get("merge_commit_sha"),
+    )
+
+
 def _required_check_state(
     repository: str,
     pull: dict[str, Any],
     push_suite_ids: set[Any],
     pull_request_suite_ids: set[Any],
+    *,
+    defer_head_fallback: bool = False,
 ) -> tuple[str, Any]:
     head_sha = (pull.get("head") or {}).get("sha")
     merge_sha = pull.get("merge_commit_sha")
@@ -168,7 +177,14 @@ def _required_check_state(
         merge_runs = _eligible_check_runs(
             repository, merge_sha, pull_request_suite_ids
         )
-    runs = merge_runs or head_runs
+    if merge_runs:
+        runs = merge_runs
+    elif defer_head_fallback:
+        # A pull_request run for the test merge commit can still publish the
+        # authoritative required check, so head fallback must not conclude.
+        return "pending", None
+    else:
+        runs = head_runs
     if not runs:
         return "missing", None
 
@@ -235,6 +251,15 @@ def _ci_runs(repository: str, sha: str) -> list[dict[str, Any]]:
     ]
 
 
+def _check_suite_head_sha(repository: str, run: dict[str, Any]) -> str | None:
+    suite_id = run.get("check_suite_id")
+    if suite_id is None:
+        return None
+    data = _api(repository, f"check-suites/{suite_id}")
+    sha = data.get("head_sha")
+    return str(sha) if sha else None
+
+
 def _wait_for_mergeable_pr(
     repository: str,
     number: int,
@@ -278,22 +303,34 @@ def _wait_for_windows_check(
     sleep: Callable[[float], None],
     timeout_seconds: float,
     poll_seconds: float,
-) -> tuple[bool, str | None]:
+) -> tuple[bool, str | None, tuple[Any, Any] | None]:
     deadline = clock() + timeout_seconds
     approval_attempted: set[Any] = set()
     announced_wait = False
 
     while True:
         if _get_ref(repository, "main") != main_sha:
-            return False, "main advanced while waiting for CI"
+            return False, "main advanced while waiting for CI", None
 
         pull = _get_pr(repository, number)
         if pull.get("state") != "open":
-            return False, f"pull request #{number} changed state while waiting for CI"
+            return (
+                False,
+                f"pull request #{number} changed state while waiting for CI",
+                None,
+            )
         if (pull.get("head") or {}).get("sha") != main_sha:
-            return False, f"pull request #{number} head changed while waiting for CI"
+            return (
+                False,
+                f"pull request #{number} head changed while waiting for CI",
+                None,
+            )
         if (pull.get("base") or {}).get("ref") != TARGET_BASE_REF:
-            return False, f"pull request #{number} no longer targets {TARGET_BASE_REF}"
+            return (
+                False,
+                f"pull request #{number} no longer targets {TARGET_BASE_REF}",
+                None,
+            )
 
         runs = _ci_runs(repository, main_sha)
         eligible_runs = [
@@ -316,13 +353,25 @@ def _wait_for_windows_check(
             for run in pull_request_runs
             if run.get("check_suite_id") is not None
         }
+        merge_sha = pull.get("merge_commit_sha")
+        defer_head_fallback = any(
+            _run_active(run)
+            and merge_sha
+            and merge_sha != main_sha
+            and _check_suite_head_sha(repository, run) == merge_sha
+            for run in pull_request_runs
+        )
 
         state, detail = _required_check_state(
-            repository, pull, push_suite_ids, pull_request_suite_ids
+            repository,
+            pull,
+            push_suite_ids,
+            pull_request_suite_ids,
+            defer_head_fallback=defer_head_fallback,
         )
         if state == "success":
             print(f"Required {REQUIRED_CHECK} check passed for {main_sha}.")
-            return True, None
+            return True, None, _ci_identity(pull)
         if state == "failure":
             url, conclusion = detail
             raise RuntimeError(
@@ -407,38 +456,46 @@ def _sync_once(
     if _get_ref(repository, "main") != main_sha:
         return False, "main advanced before required CI finished"
 
-    ready, reason = _wait_for_windows_check(
-        repository,
-        number,
-        main_sha,
-        clock=clock,
-        sleep=sleep,
-        timeout_seconds=timeout_seconds,
-        poll_seconds=poll_seconds,
-    )
-    if not ready:
-        return False, reason
-
-    if _get_ref(repository, "main") != main_sha:
-        return False, "main advanced before handoff"
-    current_pull = _wait_for_mergeable_pr(
-        repository,
-        number,
-        clock=clock,
-        sleep=sleep,
-        timeout_seconds=timeout_seconds,
-        poll_seconds=poll_seconds,
-    )
-    if current_pull is None:
-        return False, f"pull request #{number} changed state before handoff"
-    if (current_pull.get("head") or {}).get("sha") != main_sha:
-        return False, f"pull request #{number} head changed before handoff"
-    if (current_pull.get("base") or {}).get("ref") != TARGET_BASE_REF:
-        return (
-            False,
-            f"pull request #{number} no longer targets {TARGET_BASE_REF} "
-            "before handoff",
+    while True:
+        ready, reason, checked_identity = _wait_for_windows_check(
+            repository,
+            number,
+            main_sha,
+            clock=clock,
+            sleep=sleep,
+            timeout_seconds=timeout_seconds,
+            poll_seconds=poll_seconds,
         )
+        if not ready:
+            return False, reason
+
+        if _get_ref(repository, "main") != main_sha:
+            return False, "main advanced before handoff"
+        current_pull = _wait_for_mergeable_pr(
+            repository,
+            number,
+            clock=clock,
+            sleep=sleep,
+            timeout_seconds=timeout_seconds,
+            poll_seconds=poll_seconds,
+        )
+        if current_pull is None:
+            return False, f"pull request #{number} changed state before handoff"
+        if (current_pull.get("head") or {}).get("sha") != main_sha:
+            return False, f"pull request #{number} head changed before handoff"
+        if (current_pull.get("base") or {}).get("ref") != TARGET_BASE_REF:
+            return (
+                False,
+                f"pull request #{number} no longer targets {TARGET_BASE_REF} "
+                "before handoff",
+            )
+        if _ci_identity(current_pull) != checked_identity:
+            print(
+                f"Pull request #{number} base or test merge commit changed "
+                "after CI passed; re-evaluating required checks."
+            )
+            continue
+        break
 
     _handoff_to_maintainer(number, current_pull)
     return True, None
