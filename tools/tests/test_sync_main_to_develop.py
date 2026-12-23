@@ -607,8 +607,16 @@ class FakeGitHub:
             sha = route.split("/")[1]
             self._tick_workflow_runs()
             runs = [dict(run) for run in self.check_runs.get(sha, [])]
+            parameters = dict(
+                item.split("=", 1) for item in query.split("&") if "=" in item
+            )
+            per_page = int(parameters.get("per_page", "30"))
+            page = int(parameters.get("page", "1"))
+            start = (page - 1) * per_page
+            page_runs = runs[start : start + per_page]
             return self._json(
-                command, {"total_count": len(runs), "check_runs": runs}
+                command,
+                {"total_count": len(runs), "check_runs": page_runs},
             )
 
         if (
@@ -884,6 +892,114 @@ class SyncMainToDevelopTests(unittest.TestCase):
         self.assertEqual(self.remote.merge_calls, 0)
         self.assertEqual(pull["state"], "open")
         self.assertNotIn("automatic merging is disabled", self.stdout.getvalue())
+
+    def test_paginated_metadata_only_marker_does_not_mask_failing_pull_request_check(
+        self,
+    ) -> None:
+        main_sha = self.remote.refs["main"]
+        self.remote.auto_pull_request_runs = False
+        pull = self.remote.create_pull(
+            sync_main_to_develop.SYNC_TITLE,
+            f"Existing sync\n{sync_main_to_develop.SYNC_MARKER}",
+        )
+        self.remote.add_check(
+            main_sha,
+            conclusion="failure",
+            event="pull_request",
+            pull_number=pull["number"],
+        )
+        for index in range(105):
+            self.remote._append_check(
+                main_sha,
+                900_000 + index,
+                name=f"Other check {index}",
+            )
+        self.remote.add_check(
+            main_sha,
+            name=sync_main_to_develop.METADATA_ONLY_CHECK,
+            conclusion="skipped",
+            event="pull_request",
+            pull_number=pull["number"],
+        )
+        self.remote.add_check(main_sha, conclusion="success", event="push")
+
+        with self.assertRaisesRegex(RuntimeError, "Windows x64 check failed"):
+            self.sync(max_attempts=1, timeout_seconds=30)
+
+        self.assertEqual(self.remote.approve_attempts, 0)
+        self.assertEqual(self.remote.merge_calls, 0)
+        self.assertEqual(pull["state"], "open")
+        self.assertNotIn("automatic merging is disabled", self.stdout.getvalue())
+
+    def test_delayed_metadata_only_marker_does_not_mask_failing_pull_request_check(
+        self,
+    ) -> None:
+        main_sha = self.remote.refs["main"]
+        self.remote.auto_pull_request_runs = False
+        pull = self.remote.create_pull(
+            sync_main_to_develop.SYNC_TITLE,
+            f"Existing sync\n{sync_main_to_develop.SYNC_MARKER}",
+        )
+        self.remote.add_check(
+            main_sha,
+            conclusion="failure",
+            event="pull_request",
+            pull_number=pull["number"],
+        )
+        delayed_metadata_run = self.remote.add_workflow_run(
+            main_sha,
+            event="pull_request",
+            status="completed",
+            pull_number=pull["number"],
+        )
+        delayed_metadata_run["conclusion"] = "skipped"
+        self.remote.add_check(main_sha, conclusion="success", event="push")
+
+        with self.assertRaisesRegex(RuntimeError, "Windows x64 check failed"):
+            self.sync(max_attempts=1, timeout_seconds=30)
+
+        self.assertEqual(self.remote.approve_attempts, 0)
+        self.assertEqual(self.remote.merge_calls, 0)
+        self.assertEqual(pull["state"], "open")
+        self.assertNotIn("automatic merging is disabled", self.stdout.getvalue())
+
+    def test_delayed_metadata_only_marker_preserves_approval_gated_run(
+        self,
+    ) -> None:
+        main_sha = self.remote.refs["main"]
+        self.remote.auto_pull_request_runs = False
+        pull = self.remote.create_pull(
+            sync_main_to_develop.SYNC_TITLE,
+            f"Existing sync\n{sync_main_to_develop.SYNC_MARKER}",
+        )
+        pending_run = self.remote.add_workflow_run(
+            main_sha,
+            event="pull_request",
+            status="waiting",
+            pull_number=pull["number"],
+        )
+        delayed_metadata_run = self.remote.add_workflow_run(
+            main_sha,
+            event="pull_request",
+            status="completed",
+            pull_number=pull["number"],
+        )
+        delayed_metadata_run["conclusion"] = "skipped"
+        self.remote.add_check(main_sha, conclusion="success", event="push")
+
+        self.sync()
+
+        self.assertEqual(self.remote.approve_attempts, 1)
+        self.assertEqual(self.remote.approve_calls, 1)
+        self.assertEqual(self.remote.merge_calls, 0)
+        self.assertEqual(pull["state"], "open")
+        output = self.stdout.getvalue()
+        approval = f"Approving ci.yml pull_request run {pending_run['id']}"
+        self.assertIn(approval, output)
+        self.assertLess(
+            output.index(approval),
+            output.index("automatic merging is disabled"),
+        )
 
     def test_metadata_only_edit_does_not_hide_newer_active_pull_request_run(
         self,

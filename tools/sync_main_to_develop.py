@@ -149,8 +149,23 @@ def _latest_workflow_run(
 
 
 def _all_check_runs(repository: str, sha: str) -> list[dict[str, Any]]:
-    data = _api(repository, f"commits/{sha}/check-runs?per_page=100")
-    return list(data.get("check_runs", []))
+    page_size = 100
+    check_runs: list[dict[str, Any]] = []
+    page = 1
+    while True:
+        data = _api(
+            repository,
+            f"commits/{sha}/check-runs?per_page={page_size}&page={page}",
+        )
+        runs = list(data.get("check_runs", []))
+        check_runs.extend(runs)
+        total_count = data.get("total_count")
+        if len(runs) < page_size:
+            break
+        if isinstance(total_count, int) and len(check_runs) >= total_count:
+            break
+        page += 1
+    return check_runs
 
 
 def _eligible_check_runs(
@@ -166,6 +181,18 @@ def _eligible_check_runs(
         and (run.get("app") or {}).get("id") == ACTIONS_APP_ID
         and _check_run_suite_id(run) in suite_ids
     ]
+
+
+def _required_check_suite_ids(
+    check_runs_by_sha: dict[str, list[dict[str, Any]]],
+) -> set[Any]:
+    return {
+        _check_run_suite_id(check)
+        for checks in check_runs_by_sha.values()
+        for check in checks
+        if check.get("name") == REQUIRED_CHECK
+        and (check.get("app") or {}).get("id") == ACTIONS_APP_ID
+    }
 
 
 def _pull_request_revision_matches(
@@ -396,12 +423,23 @@ def _wait_for_windows_check(
             for check in checks
             if check.get("name") == METADATA_ONLY_CHECK
         }
+        required_check_suite_ids = _required_check_suite_ids(
+            check_runs_by_sha
+        )
+        # A newer completed PR run whose suite has neither the metadata-only
+        # marker nor a required check may be a metadata-only edit whose marker
+        # is delayed. Keep the earlier PR result or approval candidate instead
+        # of treating that unclassified suite as authoritative.
         tested_pull_request_runs = [
             run
             for run in pull_request_runs
             if run.get("check_suite_id") not in metadata_only_suite_ids
             and _pull_request_revision_matches(
                 run, number, base_sha, head_sha
+            )
+            and (
+                run.get("check_suite_id") in required_check_suite_ids
+                or _run_active(run)
             )
         ]
         latest_pull_request_run = _latest_workflow_run(
