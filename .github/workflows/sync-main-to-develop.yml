@@ -11,7 +11,13 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
+  # Pull_request workflows are not started for PRs created or updated with the
+  # repository GITHUB_TOKEN, so the sync workflow dispatches the required CI
+  # check explicitly when an in-progress CI run is not already reporting it.
+  actions: write
+  checks: read
   contents: write
+  pull-requests: write
 
 jobs:
   sync:
@@ -20,22 +26,10 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
-          ref: develop
-          fetch-depth: 0
+          persist-credentials: false
 
-      - name: Merge main into develop
-        shell: bash
-        run: |
-          set -euo pipefail
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git fetch origin main develop
-          git checkout -B develop origin/develop
-
-          if git merge-base --is-ancestor origin/main HEAD; then
-            echo "develop already contains main; nothing to sync."
-            exit 0
-          fi
-
-          git merge --no-ff --message "Merge main into develop" origin/main
-          git push origin HEAD:develop
+      - name: Sync main into develop through a pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_PROMPT_DISABLED: "1"
+        run: python3 tools/sync_main_to_develop.py
