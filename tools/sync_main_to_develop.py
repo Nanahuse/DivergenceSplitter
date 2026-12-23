@@ -1,4 +1,4 @@
-"""Sync the release branch into develop through a ruleset-compatible PR."""
+"""Prepare the release branch for syncing into develop through a PR."""
 
 from __future__ import annotations
 
@@ -13,10 +13,13 @@ from typing import Any, Callable, Sequence
 
 SYNC_TITLE = "Sync main into develop"
 SYNC_MARKER = "<!-- sync-main-to-develop -->"
-SYNC_BODY = """Automatically syncs `main` into `develop`.
+SYNC_BODY = """Prepares `main` for syncing into `develop`.
 
 This pull request is maintained by the **Sync main into develop** workflow.
 It uses a merge commit so `main` remains in `develop`'s history.
+GitHub's pull request merge API cannot require a destination base at write
+time, so a maintainer must verify the base and merge this pull request manually
+using a merge commit.
 
 <!-- sync-main-to-develop -->"""
 
@@ -155,10 +158,15 @@ def _required_check_state(
 ) -> tuple[str, Any]:
     head_sha = (pull.get("head") or {}).get("sha")
     merge_sha = pull.get("merge_commit_sha")
-    runs = _eligible_check_runs(repository, head_sha, push_suite_ids)
-    runs.extend(
-        _eligible_check_runs(repository, merge_sha, pull_request_suite_ids)
+    runs = _eligible_check_runs(
+        repository,
+        head_sha,
+        push_suite_ids | pull_request_suite_ids,
     )
+    if merge_sha != head_sha:
+        runs.extend(
+            _eligible_check_runs(repository, merge_sha, pull_request_suite_ids)
+        )
     if not runs:
         return "missing", None
 
@@ -350,36 +358,14 @@ def _wait_for_windows_check(
         sleep(poll_seconds)
 
 
-def _merge_pull_request(
-    repository: str, number: int, sha: str
-) -> tuple[bool, str | None]:
-    result = _gh(
-        "api",
-        "--method",
-        "PUT",
-        f"repos/{repository}/pulls/{number}/merge",
-        "-f",
-        "merge_method=merge",
-        "-f",
-        f"sha={sha}",
-        check=False,
-    )
-    if result.returncode == 0:
-        data = json.loads(result.stdout.strip() or "{}")
-        if data.get("merged"):
-            print(
-                f"Merged pull request #{number} with merge commit "
-                f"{data.get('sha')}."
-            )
-            return True, None
-        return False, str(data.get("message") or "merge was not confirmed")
-
-    error = (result.stderr or result.stdout).strip()
+def _handoff_to_maintainer(number: int, pull: dict[str, Any]) -> None:
+    url = pull.get("html_url")
     print(
-        f"Merge attempt for pull request #{number} failed: {error}",
-        file=sys.stderr,
+        f"Pull request #{number} is ready for {TARGET_BASE_REF}, but automatic "
+        "merging is disabled because GitHub's pull request merge API cannot "
+        "require a destination base at write time. A maintainer must verify "
+        f"the base and merge it manually using a merge commit: {url}"
     )
-    return False, error or f"gh exited with status {result.returncode}"
 
 
 def _sync_once(
@@ -412,7 +398,7 @@ def _sync_once(
         poll_seconds=poll_seconds,
     )
     if mergeable_pull is None:
-        return False, f"pull request #{number} changed state before merge"
+        return False, f"pull request #{number} changed state before handoff"
     if (mergeable_pull.get("base") or {}).get("ref") != TARGET_BASE_REF:
         return False, f"pull request #{number} no longer targets {TARGET_BASE_REF}"
 
@@ -432,30 +418,21 @@ def _sync_once(
         return False, reason
 
     if _get_ref(repository, "main") != main_sha:
-        return False, "main advanced before merge"
+        return False, "main advanced before handoff"
     current_pull = _get_pr(repository, number)
     if current_pull.get("state") != "open":
-        return False, f"pull request #{number} changed state before merge"
+        return False, f"pull request #{number} changed state before handoff"
     if (current_pull.get("head") or {}).get("sha") != main_sha:
-        return False, f"pull request #{number} head changed before merge"
+        return False, f"pull request #{number} head changed before handoff"
     if (current_pull.get("base") or {}).get("ref") != TARGET_BASE_REF:
         return (
             False,
-            f"pull request #{number} no longer targets {TARGET_BASE_REF} before merge",
+            f"pull request #{number} no longer targets {TARGET_BASE_REF} "
+            "before handoff",
         )
 
-    merged, failure = _merge_pull_request(repository, number, main_sha)
-    if not merged:
-        return False, failure or f"pull request #{number} merge failed"
-
-    status_after = _compare_status(repository)
-    if status_after in SYNCED_COMPARE_STATUSES:
-        print(f"develop now contains main (compare status: {status_after}).")
-        return True, None
-    return False, (
-        "develop still does not contain main after merge "
-        f"(compare status: {status_after})"
-    )
+    _handoff_to_maintainer(number, current_pull)
+    return True, None
 
 
 def sync(

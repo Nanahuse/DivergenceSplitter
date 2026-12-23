@@ -15,7 +15,9 @@ permissions:
   # workflow never dispatches CI that way. Pull_request workflows for PRs
   # created with the repository GITHUB_TOKEN can require approval; the sync
   # script attempts to approve those eligible runs and otherwise waits for a
-  # maintainer to approve them.
+  # maintainer to approve them. GitHub's pull request merge API cannot bind a
+  # destination base at write time, so the script leaves the verified PR ready
+  # for a maintainer to merge using a merge commit.
   actions: write
   checks: read
   contents: write
