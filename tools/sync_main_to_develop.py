@@ -514,6 +514,7 @@ def _api_call(
                 if f"HTTP {candidate}" in (result.stderr or ""):
                     status = candidate
                     break
+        _check_poll_deadline()
         _observe_api_headers(headers)
         failed = result.returncode != 0 or (
             status is not None and status >= 400
@@ -544,7 +545,9 @@ def _api(
     method: str | None = None,
 ) -> Any:
     _, body = _api_call(repository, endpoint, *fields, method=method)
-    return json.loads(body) if body else None
+    data = json.loads(body) if body else None
+    _check_poll_deadline()
+    return data
 
 
 def _get_ref(repository: str, branch: str) -> str:

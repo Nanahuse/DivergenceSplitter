@@ -1616,6 +1616,144 @@ class SyncMainToDevelopTests(unittest.TestCase):
         self.assertEqual(self.remote.api_request_timeouts[-1], 60.0)
         self.assertNotIn("Retrying sync", self.stdout.getvalue())
 
+    def test_late_ci_branch_ref_http_parsing_reports_deadline_before_retry(
+        self,
+    ) -> None:
+        self.remote.clock = self.clock
+        self.remote.slow_requests = [
+            ("git/ref/heads/main", 0.0),
+            ("git/ref/heads/main", 0.0),
+            ("git/ref/heads/main", 0.99),
+        ]
+        advanced_sha: list[str] = []
+        ref_reads = 0
+
+        def advance_main(remote: FakeGitHub) -> None:
+            nonlocal ref_reads
+            ref_reads += 1
+            if ref_reads == 3:
+                advanced_sha.append(
+                    remote.advance("main", "main advanced during CI poll")
+                )
+            else:
+                remote.on_get_ref_main = advance_main
+
+        self.remote.on_get_ref_main = advance_main
+        parse_api_output = sync_main_to_develop._parse_api_output
+
+        def slow_parse_api_output(output: str) -> Any:
+            parsed = parse_api_output(output)
+            if advanced_sha and advanced_sha[0] in output:
+                self.clock.now += 0.02
+            return parsed
+
+        with patch.object(
+            sync_main_to_develop,
+            "_parse_api_output",
+            side_effect=slow_parse_api_output,
+        ):
+            with self.assertRaisesRegex(
+                RuntimeError,
+                "Timed out waiting for the required Windows x64 check",
+            ):
+                self.sync(max_attempts=2, timeout_seconds=1, poll_seconds=1)
+
+        self.assertEqual(ref_reads, 3)
+        self.assertEqual(self.clock.now, 1.01)
+        self.assertEqual(self.remote.api_request_timeouts[-1], 1.0)
+        self.assertNotIn("Retrying sync", self.stdout.getvalue())
+
+    def test_late_ci_branch_ref_decoding_reports_deadline_before_retry(
+        self,
+    ) -> None:
+        self.remote.clock = self.clock
+        self.remote.slow_requests = [
+            ("git/ref/heads/main", 0.0),
+            ("git/ref/heads/main", 0.0),
+            ("git/ref/heads/main", 0.99),
+        ]
+        advanced_sha: list[str] = []
+        ref_reads = 0
+
+        def advance_main(remote: FakeGitHub) -> None:
+            nonlocal ref_reads
+            ref_reads += 1
+            if ref_reads == 3:
+                advanced_sha.append(
+                    remote.advance("main", "main advanced during CI poll")
+                )
+            else:
+                remote.on_get_ref_main = advance_main
+
+        self.remote.on_get_ref_main = advance_main
+        real_loads = json.loads
+
+        def slow_loads(body: str) -> Any:
+            decoded = real_loads(body)
+            if advanced_sha and advanced_sha[0] in body:
+                self.clock.now += 0.02
+            return decoded
+
+        with patch.object(
+            sync_main_to_develop.json, "loads", side_effect=slow_loads
+        ):
+            with self.assertRaisesRegex(
+                RuntimeError,
+                "Timed out waiting for the required Windows x64 check",
+            ):
+                self.sync(max_attempts=2, timeout_seconds=1, poll_seconds=1)
+
+        self.assertEqual(ref_reads, 3)
+        self.assertEqual(self.clock.now, 1.01)
+        self.assertEqual(self.remote.api_request_timeouts[-1], 1.0)
+        self.assertNotIn("Retrying sync", self.stdout.getvalue())
+
+    def test_late_ci_pull_decoding_reports_deadline_before_retry(
+        self,
+    ) -> None:
+        self.remote.clock = self.clock
+        self.remote.add_branch("release")
+        self.remote.slow_requests = [
+            ("git/ref/heads/main", 0.0),
+            ("git/ref/heads/main", 0.0),
+        ]
+        ref_reads = 0
+        decode_targets: list[str] = []
+
+        def retarget_during_ci(remote: FakeGitHub) -> None:
+            nonlocal ref_reads
+            ref_reads += 1
+            if ref_reads == 3:
+                remote.retarget_pull(1, "release")
+                remote.slow_requests.append(("pulls/1", 0.99))
+                decode_targets.append("https://example.test/pull/1")
+            else:
+                remote.on_get_ref_main = retarget_during_ci
+
+        self.remote.on_get_ref_main = retarget_during_ci
+        real_loads = json.loads
+
+        def slow_loads(body: str) -> Any:
+            decoded = real_loads(body)
+            if decode_targets and decode_targets[0] in body:
+                decode_targets.pop(0)
+                self.clock.now += 0.02
+            return decoded
+
+        with patch.object(
+            sync_main_to_develop.json, "loads", side_effect=slow_loads
+        ):
+            with self.assertRaisesRegex(
+                RuntimeError,
+                "Timed out waiting for the required Windows x64 check",
+            ):
+                self.sync(max_attempts=2, timeout_seconds=1, poll_seconds=1)
+
+        self.assertEqual(ref_reads, 3)
+        self.assertEqual(self.clock.now, 1.01)
+        self.assertEqual(self.remote.api_request_timeouts[-1], 1.0)
+        self.assertNotIn("Retrying sync", self.stdout.getvalue())
+
     def test_rate_limit_backoff_longer_than_deadline_is_not_shortened(
         self,
     ) -> None:
