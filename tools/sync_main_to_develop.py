@@ -1,4 +1,4 @@
-﻿"""Sync the release branch into develop through a ruleset-compatible PR."""
+"""Sync the release branch into develop through a ruleset-compatible PR."""
 
 from __future__ import annotations
 
