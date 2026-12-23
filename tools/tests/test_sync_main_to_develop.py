@@ -127,7 +127,6 @@ class FakeGitHub:
         status: str = "in_progress",
         pull_number: int | None = None,
         check_sha: str | None = None,
-        tested_sha: str | None = None,
         requires_approval: bool = False,
     ) -> dict[str, Any]:
         run_id = self.next_workflow_run
@@ -135,7 +134,20 @@ class FakeGitHub:
         suite_id = self.next_check_suite
         self.next_check_suite += 1
         target_check_sha = check_sha or sha
-        target_tested_sha = tested_sha or target_check_sha
+        pull_requests: list[dict[str, Any]] = []
+        if pull_number is not None:
+            entry: dict[str, Any] = {"number": pull_number}
+            pull = self.pulls.get(pull_number)
+            if pull is not None:
+                entry["head"] = {
+                    "ref": pull["head"]["ref"],
+                    "sha": pull["head"]["sha"],
+                }
+                entry["base"] = {
+                    "ref": pull["base"]["ref"],
+                    "sha": pull["base"]["sha"],
+                }
+            pull_requests.append(entry)
         run = {
             "id": run_id,
             "name": "CI",
@@ -146,9 +158,7 @@ class FakeGitHub:
             "conclusion": None,
             "html_url": f"https://example.test/actions/runs/{run_id}",
             "check_suite_id": suite_id,
-            "pull_requests": (
-                [{"number": pull_number}] if pull_number is not None else []
-            ),
+            "pull_requests": pull_requests,
             "_ticks": 0,
             "_check_sha": target_check_sha,
             "_pull_number": pull_number,
@@ -160,7 +170,10 @@ class FakeGitHub:
             "event": event,
             "pull_number": pull_number,
             "run_id": run_id,
-            "head_sha": target_tested_sha,
+            # GitHub attaches pull_request check suites to the PR head SHA,
+            # not to the synthetic test merge SHA.
+            "head_sha": sha,
+            "pull_requests": copy.deepcopy(pull_requests),
         }
         self.workflow_runs.setdefault(sha, []).append(run)
         return run
@@ -179,11 +192,15 @@ class FakeGitHub:
         check = {
             "id": check_id,
             "name": name,
+            "head_sha": sha,
             "status": status,
             "conclusion": conclusion,
             "app": {"id": sync_main_to_develop.ACTIONS_APP_ID},
             "html_url": f"https://example.test/actions/job/{check_id}",
             "check_suite": {"id": suite_id},
+            "pull_requests": copy.deepcopy(
+                (self.check_suites.get(suite_id) or {}).get("pull_requests", [])
+            ),
         }
         self.check_runs.setdefault(sha, []).append(check)
         return check
@@ -198,7 +215,6 @@ class FakeGitHub:
         event: str = "push",
         pull_number: int | None = None,
         check_sha: str | None = None,
-        tested_sha: str | None = None,
     ) -> None:
         target_sha = check_sha or sha
         run = self.add_workflow_run(
@@ -207,7 +223,6 @@ class FakeGitHub:
             status="in_progress",
             pull_number=pull_number,
             check_sha=target_sha,
-            tested_sha=tested_sha,
         )
         run["_frozen"] = True
         if status == "completed":
@@ -259,7 +274,6 @@ class FakeGitHub:
                 check_sha=(
                     head_sha if self.pull_request_checks_on_head else merge_sha
                 ),
-                tested_sha=merge_sha,
                 requires_approval=True,
             )
         return pull
@@ -354,6 +368,19 @@ class FakeGitHub:
                     if hook is not None:
                         hook(self, run)
 
+    def _suite_tests_pull_revision(
+        self, suite: dict[str, Any], pull: dict[str, Any], head_sha: str
+    ) -> bool:
+        for entry in suite.get("pull_requests", []):
+            if entry.get("number") != pull["number"]:
+                continue
+            entry_head = (entry.get("head") or {}).get("sha")
+            entry_base = (entry.get("base") or {}).get("sha")
+            if entry_head is None or entry_base is None:
+                continue
+            return entry_head == head_sha and entry_base == pull["base"]["sha"]
+        return False
+
     def _has_eligible_required_check(
         self, pull: dict[str, Any], head_sha: str
     ) -> bool:
@@ -383,7 +410,8 @@ class FakeGitHub:
             if event == "pull_request":
                 if (
                     suite.get("pull_number") != pull["number"]
-                    or suite.get("head_sha") != merge_sha
+                    or suite.get("head_sha") != head_sha
+                    or not self._suite_tests_pull_revision(suite, pull, head_sha)
                     or check_sha not in {head_sha, merge_sha}
                 ):
                     continue
@@ -596,9 +624,13 @@ class FakeGitHub:
             sha = parameters["head_sha"]
             runs = []
             for run in self.workflow_runs.get(sha, []):
-                public = {
-                    key: value for key, value in run.items() if not key.startswith("_")
-                }
+                public = copy.deepcopy(
+                    {
+                        key: value
+                        for key, value in run.items()
+                        if not key.startswith("_")
+                    }
+                )
                 runs.append(public)
             return self._json(
                 command, {"total_count": len(runs), "workflow_runs": runs}
@@ -613,6 +645,9 @@ class FakeGitHub:
                     "id": suite_id,
                     "head_sha": suite["head_sha"],
                     "event": suite["event"],
+                    "pull_requests": copy.deepcopy(
+                        suite.get("pull_requests", [])
+                    ),
                 },
             )
 
@@ -754,6 +789,183 @@ class SyncMainToDevelopTests(unittest.TestCase):
         self.assertEqual(self.remote.merge_calls, 0)
         self.assertEqual(pull["state"], "open")
         self.assertIn("automatic merging is disabled", self.stdout.getvalue())
+
+    def test_passing_push_check_waits_for_approval_gated_head_attached_pr_run(
+        self,
+    ) -> None:
+        main_sha = self.remote.refs["main"]
+        self.remote.add_check(main_sha, conclusion="success", event="push")
+        self.remote.run_ticks = 2
+
+        self.sync()
+
+        pull = self.remote.pulls[1]
+        pull_request_runs = [
+            run
+            for run in self.remote.workflow_runs.get(main_sha, [])
+            if run.get("event") == "pull_request"
+        ]
+        self.assertEqual(len(pull_request_runs), 1)
+        suite = self.remote.check_suites[pull_request_runs[0]["check_suite_id"]]
+        self.assertEqual(suite["head_sha"], main_sha)
+        self.assertNotEqual(suite["head_sha"], pull["merge_commit_sha"])
+        self.assertEqual(self.remote.approve_attempts, 1)
+        self.assertEqual(self.remote.approve_calls, 1)
+        self.assertEqual(self.remote.merge_calls, 0)
+        self.assertEqual(pull["state"], "open")
+        output = self.stdout.getvalue()
+        approval = (
+            f"Approving ci.yml pull_request run {pull_request_runs[0]['id']}"
+        )
+        self.assertIn(approval, output)
+        self.assertLess(
+            output.index(approval),
+            output.index("automatic merging is disabled"),
+        )
+
+    def test_metadata_only_pr_edit_preserves_passing_pull_request_check(
+        self,
+    ) -> None:
+        main_sha = self.remote.refs["main"]
+        self.remote.auto_pull_request_runs = False
+        pull = self.remote.create_pull(
+            sync_main_to_develop.SYNC_TITLE,
+            f"Existing sync\n{sync_main_to_develop.SYNC_MARKER}",
+        )
+        self.remote.add_check(
+            main_sha,
+            conclusion="success",
+            event="pull_request",
+            pull_number=pull["number"],
+        )
+        self.remote.add_check(
+            main_sha,
+            name=sync_main_to_develop.METADATA_ONLY_CHECK,
+            conclusion="skipped",
+            event="pull_request",
+            pull_number=pull["number"],
+        )
+
+        self.sync(max_attempts=1, timeout_seconds=30)
+
+        self.assertEqual(self.remote.approve_attempts, 0)
+        self.assertEqual(self.remote.merge_calls, 0)
+        self.assertEqual(pull["state"], "open")
+        self.assertIn("automatic merging is disabled", self.stdout.getvalue())
+
+    def test_metadata_only_pr_edit_does_not_mask_failing_pull_request_check(
+        self,
+    ) -> None:
+        main_sha = self.remote.refs["main"]
+        self.remote.auto_pull_request_runs = False
+        pull = self.remote.create_pull(
+            sync_main_to_develop.SYNC_TITLE,
+            f"Existing sync\n{sync_main_to_develop.SYNC_MARKER}",
+        )
+        self.remote.add_check(
+            main_sha,
+            conclusion="failure",
+            event="pull_request",
+            pull_number=pull["number"],
+        )
+        self.remote.add_check(
+            main_sha,
+            name=sync_main_to_develop.METADATA_ONLY_CHECK,
+            conclusion="skipped",
+            event="pull_request",
+            pull_number=pull["number"],
+        )
+        self.remote.add_check(main_sha, conclusion="success", event="push")
+
+        with self.assertRaisesRegex(RuntimeError, "Windows x64 check failed"):
+            self.sync(max_attempts=1, timeout_seconds=30)
+
+        self.assertEqual(self.remote.approve_attempts, 0)
+        self.assertEqual(self.remote.merge_calls, 0)
+        self.assertEqual(pull["state"], "open")
+        self.assertNotIn("automatic merging is disabled", self.stdout.getvalue())
+
+    def test_metadata_only_edit_does_not_hide_newer_active_pull_request_run(
+        self,
+    ) -> None:
+        main_sha = self.remote.refs["main"]
+        self.remote.auto_pull_request_runs = False
+        pull = self.remote.create_pull(
+            sync_main_to_develop.SYNC_TITLE,
+            f"Existing sync\n{sync_main_to_develop.SYNC_MARKER}",
+        )
+        self.remote.add_check(
+            main_sha,
+            conclusion="success",
+            event="pull_request",
+            pull_number=pull["number"],
+        )
+        self.remote.add_check(
+            main_sha,
+            name=sync_main_to_develop.METADATA_ONLY_CHECK,
+            conclusion="skipped",
+            event="pull_request",
+            pull_number=pull["number"],
+        )
+        newer_run = self.remote.add_workflow_run(
+            main_sha,
+            event="pull_request",
+            status="waiting",
+            pull_number=pull["number"],
+            requires_approval=True,
+        )
+
+        self.sync()
+
+        self.assertEqual(self.remote.approve_attempts, 1)
+        self.assertEqual(self.remote.approve_calls, 1)
+        self.assertEqual(self.remote.merge_calls, 0)
+        self.assertEqual(pull["state"], "open")
+        output = self.stdout.getvalue()
+        approval = f"Approving ci.yml pull_request run {newer_run['id']}"
+        self.assertIn(approval, output)
+        self.assertLess(
+            output.index(approval),
+            output.index("automatic merging is disabled"),
+        )
+
+    def test_metadata_only_pr_edit_does_not_hide_pending_approval_candidate(
+        self,
+    ) -> None:
+        main_sha = self.remote.refs["main"]
+        self.remote.auto_pull_request_runs = False
+        pull = self.remote.create_pull(
+            sync_main_to_develop.SYNC_TITLE,
+            f"Existing sync\n{sync_main_to_develop.SYNC_MARKER}",
+        )
+        pending_run = self.remote.add_workflow_run(
+            main_sha,
+            event="pull_request",
+            status="waiting",
+            pull_number=pull["number"],
+            requires_approval=True,
+        )
+        self.remote.add_check(
+            main_sha,
+            name=sync_main_to_develop.METADATA_ONLY_CHECK,
+            conclusion="skipped",
+            event="pull_request",
+            pull_number=pull["number"],
+        )
+
+        self.sync()
+
+        self.assertEqual(self.remote.approve_attempts, 1)
+        self.assertEqual(self.remote.approve_calls, 1)
+        self.assertEqual(self.remote.merge_calls, 0)
+        self.assertEqual(pull["state"], "open")
+        output = self.stdout.getvalue()
+        approval = f"Approving ci.yml pull_request run {pending_run['id']}"
+        self.assertIn(approval, output)
+        self.assertLess(
+            output.index(approval),
+            output.index("automatic merging is disabled"),
+        )
 
     def test_newer_approval_gated_suite_blocks_older_passing_merge_check(
         self,
@@ -1129,7 +1341,6 @@ class SyncMainToDevelopTests(unittest.TestCase):
                     status="waiting",
                     pull_number=pull["number"],
                     check_sha=main_sha,
-                    tested_sha=pull["merge_commit_sha"],
                     requires_approval=True,
                 )
             )

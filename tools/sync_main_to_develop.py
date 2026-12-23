@@ -24,6 +24,7 @@ using a merge commit.
 <!-- sync-main-to-develop -->"""
 
 REQUIRED_CHECK = "Windows x64"
+METADATA_ONLY_CHECK = "Metadata-only PR edit"
 ACTIONS_APP_ID = 15368
 CI_WORKFLOW = "ci.yml"
 TARGET_BASE_REF = "develop"
@@ -147,21 +148,44 @@ def _latest_workflow_run(
     )
 
 
+def _all_check_runs(repository: str, sha: str) -> list[dict[str, Any]]:
+    data = _api(repository, f"commits/{sha}/check-runs?per_page=100")
+    return list(data.get("check_runs", []))
+
+
 def _eligible_check_runs(
-    repository: str,
-    sha: str | None,
+    check_runs: list[dict[str, Any]],
     suite_ids: set[Any],
 ) -> list[dict[str, Any]]:
-    if not sha or not suite_ids:
+    if not suite_ids:
         return []
-    data = _api(repository, f"commits/{sha}/check-runs?per_page=100")
     return [
         run
-        for run in data.get("check_runs", [])
+        for run in check_runs
         if run.get("name") == REQUIRED_CHECK
         and (run.get("app") or {}).get("id") == ACTIONS_APP_ID
         and _check_run_suite_id(run) in suite_ids
     ]
+
+
+def _pull_request_revision_matches(
+    run: dict[str, Any],
+    number: int,
+    base_sha: str | None,
+    head_sha: str | None,
+) -> bool:
+    # Workflow runs and check suites are attached to the pull request head SHA.
+    # The pull request association embedded in the run identifies the base and
+    # head pair (and therefore the test merge revision) that the run actually
+    # tested.
+    for pull in run.get("pull_requests") or []:
+        if pull.get("number") != number:
+            continue
+        entry_base = (pull.get("base") or {}).get("sha")
+        entry_head = (pull.get("head") or {}).get("sha")
+        if entry_base and entry_head:
+            return entry_base == base_sha and entry_head == head_sha
+    return False
 
 
 def _ci_identity(pull: dict[str, Any]) -> tuple[Any, Any]:
@@ -172,24 +196,24 @@ def _ci_identity(pull: dict[str, Any]) -> tuple[Any, Any]:
 
 
 def _required_check_state(
-    repository: str,
-    pull: dict[str, Any],
+    check_runs_by_sha: dict[str, list[dict[str, Any]]],
+    head_sha: str | None,
+    merge_sha: str | None,
     push_suite_ids: set[Any],
     pull_request_suite_ids: set[Any],
     *,
     defer_head_fallback: bool = False,
 ) -> tuple[str, Any]:
-    head_sha = (pull.get("head") or {}).get("sha")
-    merge_sha = pull.get("merge_commit_sha")
+    head_checks = check_runs_by_sha.get(head_sha, []) if head_sha else []
     head_pull_request_runs = _eligible_check_runs(
-        repository,
-        head_sha,
+        head_checks,
         pull_request_suite_ids,
     )
-    merge_runs = []
+    merge_runs: list[dict[str, Any]] = []
     if merge_sha and merge_sha != head_sha:
         merge_runs = _eligible_check_runs(
-            repository, merge_sha, pull_request_suite_ids
+            check_runs_by_sha.get(merge_sha, []),
+            pull_request_suite_ids,
         )
     pull_request_runs = merge_runs or head_pull_request_runs
     if pull_request_runs:
@@ -199,7 +223,7 @@ def _required_check_state(
         # authoritative required check, so head fallback must not conclude.
         return "pending", None
     else:
-        runs = _eligible_check_runs(repository, head_sha, push_suite_ids)
+        runs = _eligible_check_runs(head_checks, push_suite_ids)
     if not runs:
         return "missing", None
 
@@ -266,15 +290,6 @@ def _ci_runs(repository: str, sha: str) -> list[dict[str, Any]]:
     ]
 
 
-def _check_suite_head_sha(repository: str, run: dict[str, Any]) -> str | None:
-    suite_id = run.get("check_suite_id")
-    if suite_id is None:
-        return None
-    data = _api(repository, f"check-suites/{suite_id}")
-    sha = data.get("head_sha")
-    return str(sha) if sha else None
-
-
 def _wait_for_mergeable_pr(
     repository: str,
     number: int,
@@ -322,7 +337,6 @@ def _wait_for_windows_check(
     deadline = clock() + timeout_seconds
     approval_attempted: set[Any] = set()
     announced_wait = False
-    suite_head_shas: dict[Any, str | None] = {}
 
     while True:
         if _get_ref(repository, "main") != main_sha:
@@ -366,18 +380,30 @@ def _wait_for_windows_check(
             and latest_push_run.get("check_suite_id") is not None
             else set()
         )
+        head_sha = (pull.get("head") or {}).get("sha")
+        base_sha = (pull.get("base") or {}).get("sha")
         merge_sha = pull.get("merge_commit_sha")
-        tested_pull_request_runs = []
-        for run in pull_request_runs:
-            suite_id = run.get("check_suite_id")
-            if suite_id is None:
-                continue
-            if suite_id not in suite_head_shas:
-                suite_head_shas[suite_id] = _check_suite_head_sha(
-                    repository, run
-                )
-            if merge_sha and suite_head_shas[suite_id] == merge_sha:
-                tested_pull_request_runs.append(run)
+        check_shas: list[str] = []
+        for sha in (head_sha, merge_sha):
+            if sha and sha not in check_shas:
+                check_shas.append(sha)
+        check_runs_by_sha = {
+            sha: _all_check_runs(repository, sha) for sha in check_shas
+        }
+        metadata_only_suite_ids = {
+            _check_run_suite_id(check)
+            for checks in check_runs_by_sha.values()
+            for check in checks
+            if check.get("name") == METADATA_ONLY_CHECK
+        }
+        tested_pull_request_runs = [
+            run
+            for run in pull_request_runs
+            if run.get("check_suite_id") not in metadata_only_suite_ids
+            and _pull_request_revision_matches(
+                run, number, base_sha, head_sha
+            )
+        ]
         latest_pull_request_run = _latest_workflow_run(
             tested_pull_request_runs
         )
@@ -393,8 +419,9 @@ def _wait_for_windows_check(
         )
 
         state, detail = _required_check_state(
-            repository,
-            pull,
+            check_runs_by_sha,
+            head_sha,
+            merge_sha,
             push_suite_ids,
             pull_request_suite_ids,
             defer_head_fallback=defer_head_fallback,
