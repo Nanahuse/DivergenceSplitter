@@ -8,6 +8,7 @@ import os
 import subprocess
 import sys
 import time
+from contextvars import ContextVar
 from typing import Any, Callable, Sequence
 
 
@@ -48,6 +49,86 @@ DEFAULT_WAIT_TIMEOUT_SECONDS = 3600.0
 DEFAULT_POLL_SECONDS = 10.0
 DEFAULT_RETRY_SECONDS = 5.0
 
+GITHUB_TOKEN_HOURLY_REQUEST_LIMIT = 1000
+GITHUB_TOKEN_RATE_WINDOW_SECONDS = 3600.0
+GITHUB_TOKEN_REQUEST_RESERVE = 50.0
+REQUEST_BURST_CAPACITY = 50.0
+
+
+class _RequestPacer:
+    """Slow GitHub API requests to stay within the GITHUB_TOKEN hourly budget."""
+
+    def __init__(
+        self,
+        *,
+        clock: Callable[[], float],
+        sleep: Callable[[float], None],
+        request_limit: float = GITHUB_TOKEN_HOURLY_REQUEST_LIMIT,
+        window_seconds: float = GITHUB_TOKEN_RATE_WINDOW_SECONDS,
+        reserve: float = GITHUB_TOKEN_REQUEST_RESERVE,
+        burst_capacity: float = REQUEST_BURST_CAPACITY,
+    ) -> None:
+        self._clock = clock
+        self._sleep = sleep
+        self._capacity = float(burst_capacity)
+        self._tokens = float(burst_capacity)
+        self._rate = (
+            float(request_limit) - float(reserve) - float(burst_capacity)
+        ) / float(window_seconds)
+        if self._rate <= 0:
+            raise ValueError(
+                "request limit must exceed the reserve and burst capacity"
+            )
+        self._last_refill = clock()
+        self.waited_seconds = 0.0
+
+    def _refill(self) -> None:
+        now = self._clock()
+        elapsed = now - self._last_refill
+        if elapsed > 0:
+            self._tokens = min(
+                self._capacity, self._tokens + elapsed * self._rate
+            )
+            self._last_refill = now
+
+    def acquire(self) -> None:
+        self._refill()
+        while self._tokens < 1.0:
+            wait = (1.0 - self._tokens) / self._rate
+            if wait <= 1e-9:
+                break
+            self._sleep(wait)
+            self.waited_seconds += wait
+            self._refill()
+        self._tokens = max(0.0, self._tokens - 1.0)
+
+
+_active_request_pacer: ContextVar[_RequestPacer | None] = ContextVar(
+    "active_request_pacer", default=None
+)
+
+
+def _pace_api_request() -> None:
+    pacer = _active_request_pacer.get()
+    if pacer is not None:
+        pacer.acquire()
+
+
+def _pacer_waited_seconds() -> float:
+    pacer = _active_request_pacer.get()
+    return pacer.waited_seconds if pacer is not None else 0.0
+
+
+def _sleep_until_next_poll(
+    sleep: Callable[[float], None],
+    poll_seconds: float,
+    pacer_waited_before: float,
+) -> None:
+    pacing_wait = max(0.0, _pacer_waited_seconds() - pacer_waited_before)
+    delay = max(0.0, poll_seconds - pacing_wait)
+    if delay > 0:
+        sleep(delay)
+
 
 def _gh(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
@@ -66,6 +147,7 @@ def _gh_json(*args: str) -> Any:
 
 
 def _api(repository: str, endpoint: str, *fields: str, method: str | None = None) -> Any:
+    _pace_api_request()
     arguments = ["api"]
     if method:
         arguments.extend(["--method", method])
@@ -285,6 +367,7 @@ def _approve_workflow_run(repository: str, run: dict[str, Any]) -> None:
         f"Approving {CI_WORKFLOW} pull_request run {run_id} for the sync "
         "pull request."
     )
+    _pace_api_request()
     result = _gh(
         "api",
         "--method",
@@ -341,6 +424,7 @@ def _wait_for_mergeable_pr(
 ) -> dict[str, Any] | None:
     deadline = clock() + timeout_seconds
     while True:
+        pacer_waited_before = _pacer_waited_seconds()
         pull = _get_pr(repository, number)
         state = pull.get("state")
         if state != "open":
@@ -359,7 +443,7 @@ def _wait_for_mergeable_pr(
                     f"Timed out waiting for pull request #{number} mergeability: "
                     f"{pull.get('html_url')}"
                 )
-            sleep(poll_seconds)
+            _sleep_until_next_poll(sleep, poll_seconds, pacer_waited_before)
             continue
         return pull
 
@@ -379,6 +463,7 @@ def _wait_for_windows_check(
     announced_wait = False
 
     while True:
+        pacer_waited_before = _pacer_waited_seconds()
         if _get_ref(repository, "main") != main_sha:
             return False, "main advanced while waiting for CI", None
 
@@ -516,7 +601,7 @@ def _wait_for_windows_check(
                 f"Timed out waiting for the required {REQUIRED_CHECK} check on "
                 f"{main_sha} from a ruleset-eligible push or pull_request CI run."
             )
-        sleep(poll_seconds)
+        _sleep_until_next_poll(sleep, poll_seconds, pacer_waited_before)
 
 
 def _handoff_to_maintainer(number: int, pull: dict[str, Any]) -> None:
@@ -624,26 +709,32 @@ def sync(
     if max_attempts < 1:
         raise RuntimeError("max_attempts must be at least 1")
 
-    last_reason: str | None = None
-    for attempt in range(1, max_attempts + 1):
-        if attempt > 1:
-            print(f"Retrying sync ({attempt}/{max_attempts})...")
-        done, last_reason = _sync_once(
-            repository,
-            clock=clock,
-            sleep=sleep,
-            timeout_seconds=timeout_seconds,
-            poll_seconds=poll_seconds,
-        )
-        if done:
-            return
-        if attempt < max_attempts:
-            sleep(retry_seconds)
-
-    raise RuntimeError(
-        f"Could not sync main into develop after {max_attempts} attempts: "
-        f"{last_reason or 'unknown failure'}"
+    pacer_token = _active_request_pacer.set(
+        _RequestPacer(clock=clock, sleep=sleep)
     )
+    try:
+        last_reason: str | None = None
+        for attempt in range(1, max_attempts + 1):
+            if attempt > 1:
+                print(f"Retrying sync ({attempt}/{max_attempts})...")
+            done, last_reason = _sync_once(
+                repository,
+                clock=clock,
+                sleep=sleep,
+                timeout_seconds=timeout_seconds,
+                poll_seconds=poll_seconds,
+            )
+            if done:
+                return
+            if attempt < max_attempts:
+                sleep(retry_seconds)
+
+        raise RuntimeError(
+            f"Could not sync main into develop after {max_attempts} attempts: "
+            f"{last_reason or 'unknown failure'}"
+        )
+    finally:
+        _active_request_pacer.reset(pacer_token)
 
 
 def main(argv: Sequence[str] | None = None) -> None:

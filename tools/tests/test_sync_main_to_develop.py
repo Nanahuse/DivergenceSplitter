@@ -66,6 +66,12 @@ class FakeGitHub:
         self.on_get_ref_main = None
         self.on_get_pull = None
         self.pull_request_checks_on_head = True
+        self.clock: FakeClock | None = None
+        self.request_limit: int | None = None
+        self.request_window_seconds = 3600.0
+        self.request_times: list[float] = []
+        self.rate_limit_errors = 0
+        self.manual_approval_after_seconds: float | None = None
 
     def add_commit(self, label: str, parents: tuple[str, ...] = ()) -> str:
         self._commit_counter += 1
@@ -331,6 +337,19 @@ class FakeGitHub:
                     return run
         return None
 
+    def _manual_approval_due(self, run: dict[str, Any]) -> bool:
+        if (
+            self.manual_approval_after_seconds is not None
+            and self.clock is not None
+            and self.clock.time() >= self.manual_approval_after_seconds
+        ):
+            return True
+        if self.manual_approval_ticks:
+            polls = run.get("_manual_approval_polls", 0) + 1
+            run["_manual_approval_polls"] = polls
+            return polls >= self.manual_approval_ticks
+        return False
+
     def _tick_workflow_runs(self) -> None:
         for runs in self.workflow_runs.values():
             for run in runs:
@@ -338,21 +357,13 @@ class FakeGitHub:
                     continue
                 if run["status"] == "completed":
                     if run.get("conclusion") == "action_required":
-                        polls = run.get("_manual_approval_polls", 0) + 1
-                        run["_manual_approval_polls"] = polls
-                        if (
-                            self.manual_approval_ticks
-                            and polls >= self.manual_approval_ticks
-                        ):
+                        if self._manual_approval_due(run):
                             run["status"] = "queued"
                             run["conclusion"] = None
                     continue
                 if run["status"] in ("waiting", "action_required"):
-                    if self.manual_approval_ticks:
-                        polls = run.get("_manual_approval_polls", 0) + 1
-                        run["_manual_approval_polls"] = polls
-                        if polls >= self.manual_approval_ticks:
-                            run["status"] = "queued"
+                    if self._manual_approval_due(run):
+                        run["status"] = "queued"
                     continue
                 run["_ticks"] = run.get("_ticks", 0) + 1
                 if run["_ticks"] >= self.run_ticks:
@@ -472,6 +483,28 @@ class FakeGitHub:
             },
         )
 
+    def _record_api_request(
+        self, command: list[str], check: bool
+    ) -> subprocess.CompletedProcess[str] | None:
+        if self.request_limit is None:
+            return None
+        now = self.clock.time() if self.clock is not None else 0.0
+        self.request_times = [
+            timestamp
+            for timestamp in self.request_times
+            if now - timestamp < self.request_window_seconds
+        ]
+        if len(self.request_times) >= self.request_limit:
+            self.rate_limit_errors += 1
+            return self._api_error(
+                command,
+                check,
+                403,
+                "API rate limit exceeded for installation.",
+            )
+        self.request_times.append(now)
+        return None
+
     def _api_command(
         self, command: list[str], argv: list[str], check: bool
     ) -> subprocess.CompletedProcess[str]:
@@ -501,6 +534,10 @@ class FakeGitHub:
         assert endpoint.startswith(prefix), endpoint
         path = endpoint[len(prefix) :]
         route, _, query = path.partition("?")
+
+        rate_limited = self._record_api_request(command, check)
+        if rate_limited is not None:
+            return rate_limited
 
         if method == "GET" and route.startswith("git/ref/heads/"):
             branch = route.rsplit("/", 1)[1]
@@ -972,6 +1009,77 @@ class SyncMainToDevelopTests(unittest.TestCase):
         self.assertEqual(self.remote.merge_calls, 0)
         self.assertEqual(pull["state"], "open")
         self.assertIn("automatic merging is disabled", self.stdout.getvalue())
+
+    def test_paces_polling_within_hourly_budget_for_delayed_approval(
+        self,
+    ) -> None:
+        main_sha = self.remote.refs["main"]
+        self.remote.clock = self.clock
+        self.remote.request_limit = (
+            sync_main_to_develop.GITHUB_TOKEN_HOURLY_REQUEST_LIMIT
+        )
+        self.remote.request_window_seconds = (
+            sync_main_to_develop.GITHUB_TOKEN_RATE_WINDOW_SECONDS
+        )
+        self.remote.approve_allowed = False
+        self.remote.manual_approval_after_seconds = 40 * 60
+        self.remote.auto_pull_request_runs = False
+        pull = self.remote.create_pull(
+            sync_main_to_develop.SYNC_TITLE,
+            f"Existing sync\n{sync_main_to_develop.SYNC_MARKER}",
+        )
+        self.remote.add_check(
+            main_sha,
+            conclusion="success",
+            event="pull_request",
+            pull_number=pull["number"],
+        )
+        for _ in range(100):
+            metadata_run = self.remote.add_workflow_run(
+                main_sha,
+                event="pull_request",
+                status="completed",
+                pull_number=pull["number"],
+            )
+            metadata_run["conclusion"] = "skipped"
+            self.remote._append_check(
+                main_sha,
+                metadata_run["check_suite_id"],
+                name=sync_main_to_develop.METADATA_ONLY_CHECK,
+                conclusion="skipped",
+            )
+        pending_run = self.remote.add_workflow_run(
+            main_sha,
+            event="pull_request",
+            status="waiting",
+            pull_number=pull["number"],
+            requires_approval=True,
+        )
+
+        self.sync(
+            max_attempts=1,
+            timeout_seconds=sync_main_to_develop.DEFAULT_WAIT_TIMEOUT_SECONDS,
+            poll_seconds=sync_main_to_develop.DEFAULT_POLL_SECONDS,
+        )
+
+        self.assertEqual(self.remote.rate_limit_errors, 0)
+        self.assertLessEqual(
+            len(self.remote.request_times),
+            sync_main_to_develop.GITHUB_TOKEN_HOURLY_REQUEST_LIMIT,
+        )
+        self.assertEqual(self.remote.approve_attempts, 1)
+        self.assertEqual(self.remote.approve_calls, 0)
+        self.assertEqual(self.remote.merge_calls, 0)
+        self.assertEqual(pull["state"], "open")
+        self.assertGreaterEqual(self.clock.now, 40 * 60)
+        output = self.stdout.getvalue()
+        approval = f"Approving ci.yml pull_request run {pending_run['id']}"
+        self.assertIn(approval, output)
+        self.assertIn("waiting for maintainer approval", self.stderr.getvalue())
+        self.assertLess(
+            output.index(approval),
+            output.index("automatic merging is disabled"),
+        )
 
     def test_delayed_metadata_only_marker_does_not_mask_failing_pull_request_check(
         self,
