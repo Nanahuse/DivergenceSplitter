@@ -11,9 +11,11 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
-  # Pull_request workflows are not started for PRs created or updated with the
-  # repository GITHUB_TOKEN, so the sync workflow dispatches the required CI
-  # check explicitly when an in-progress CI run is not already reporting it.
+  # Repository rulesets ignore checks from workflow_dispatch runs, so the sync
+  # workflow never dispatches CI that way. Pull_request workflows for PRs
+  # created with the repository GITHUB_TOKEN can require approval; the sync
+  # script attempts to approve those eligible runs and otherwise waits for a
+  # maintainer to approve them.
   actions: write
   checks: read
   contents: write

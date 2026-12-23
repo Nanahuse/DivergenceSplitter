@@ -23,8 +23,21 @@ It uses a merge commit so `main` remains in `develop`'s history.
 REQUIRED_CHECK = "Windows x64"
 ACTIONS_APP_ID = 15368
 CI_WORKFLOW = "ci.yml"
+TARGET_BASE_REF = "develop"
 SYNCED_COMPARE_STATUSES = {"behind", "identical"}
-ACTIVE_RUN_STATUSES = {"queued", "in_progress", "waiting", "pending", "requested"}
+# Repository rulesets only evaluate workflow job checks produced by these
+# events. In particular, workflow_dispatch and repository_dispatch checks are
+# never evaluated for required status checks.
+ELIGIBLE_CHECK_EVENTS = {"push", "pull_request", "merge_group"}
+ACTIVE_RUN_STATUSES = {
+    "queued",
+    "in_progress",
+    "waiting",
+    "pending",
+    "requested",
+    "action_required",
+}
+APPROVAL_REQUIRED_STATUSES = {"waiting", "action_required"}
 
 DEFAULT_MAX_ATTEMPTS = 5
 DEFAULT_WAIT_TIMEOUT_SECONDS = 3600.0
@@ -64,7 +77,7 @@ def _get_ref(repository: str, branch: str) -> str:
 
 
 def _compare_status(repository: str) -> str:
-    data = _api(repository, "compare/develop...main")
+    data = _api(repository, f"compare/{TARGET_BASE_REF}...main")
     return str(data["status"])
 
 
@@ -72,7 +85,7 @@ def _find_sync_pr(repository: str) -> dict[str, Any] | None:
     owner = repository.split("/", 1)[0]
     pulls = _api(
         repository,
-        f"pulls?state=open&head={owner}:main&base=develop&per_page=100",
+        f"pulls?state=open&head={owner}:main&base={TARGET_BASE_REF}&per_page=100",
     )
     for pull in pulls:
         if SYNC_MARKER in (pull.get("body") or ""):
@@ -91,7 +104,7 @@ def _ensure_sync_pr(repository: str) -> dict[str, Any]:
         "pulls",
         f"title={SYNC_TITLE}",
         "head=main",
-        "base=develop",
+        f"base={TARGET_BASE_REF}",
         f"body={SYNC_BODY}",
         method="POST",
     )
@@ -103,14 +116,49 @@ def _get_pr(repository: str, number: int) -> dict[str, Any]:
     return _api(repository, f"pulls/{number}")
 
 
-def _windows_check_state(repository: str, sha: str) -> tuple[str, Any]:
+def _run_for_pull_request(run: dict[str, Any], number: int) -> bool:
+    return any(
+        pull.get("number") == number
+        for pull in (run.get("pull_requests") or [])
+    )
+
+
+def _check_run_suite_id(run: dict[str, Any]) -> Any:
+    suite = run.get("check_suite")
+    if isinstance(suite, dict):
+        return suite.get("id")
+    return None
+
+
+def _eligible_check_runs(
+    repository: str,
+    sha: str | None,
+    suite_ids: set[Any],
+) -> list[dict[str, Any]]:
+    if not sha or not suite_ids:
+        return []
     data = _api(repository, f"commits/{sha}/check-runs?per_page=100")
-    runs = [
+    return [
         run
         for run in data.get("check_runs", [])
         if run.get("name") == REQUIRED_CHECK
         and (run.get("app") or {}).get("id") == ACTIONS_APP_ID
+        and _check_run_suite_id(run) in suite_ids
     ]
+
+
+def _required_check_state(
+    repository: str,
+    pull: dict[str, Any],
+    push_suite_ids: set[Any],
+    pull_request_suite_ids: set[Any],
+) -> tuple[str, Any]:
+    head_sha = (pull.get("head") or {}).get("sha")
+    merge_sha = pull.get("merge_commit_sha")
+    runs = _eligible_check_runs(repository, head_sha, push_suite_ids)
+    runs.extend(
+        _eligible_check_runs(repository, merge_sha, pull_request_suite_ids)
+    )
     if not runs:
         return "missing", None
 
@@ -123,6 +171,46 @@ def _windows_check_state(repository: str, sha: str) -> tuple[str, Any]:
     if latest.get("conclusion") == "success":
         return "success", latest.get("html_url")
     return "failure", (latest.get("html_url"), latest.get("conclusion"))
+
+
+def _run_awaiting_approval(run: dict[str, Any]) -> bool:
+    return (
+        run.get("status") in APPROVAL_REQUIRED_STATUSES
+        or run.get("conclusion") == "action_required"
+    )
+
+
+def _run_active(run: dict[str, Any]) -> bool:
+    return (
+        run.get("status") in ACTIVE_RUN_STATUSES
+        or _run_awaiting_approval(run)
+    )
+
+
+def _approve_workflow_run(repository: str, run: dict[str, Any]) -> None:
+    run_id = run.get("id")
+    print(
+        f"Approving {CI_WORKFLOW} pull_request run {run_id} for the sync "
+        "pull request."
+    )
+    result = _gh(
+        "api",
+        "--method",
+        "POST",
+        f"repos/{repository}/actions/runs/{run_id}/approve",
+        check=False,
+    )
+    if result.returncode != 0:
+        detail = (
+            result.stderr
+            or result.stdout
+            or f"gh exited with status {result.returncode}"
+        ).strip()
+        print(
+            f"Could not approve {CI_WORKFLOW} run {run_id} automatically; "
+            f"waiting for maintainer approval: {detail}",
+            file=sys.stderr,
+        )
 
 
 def _ci_runs(repository: str, sha: str) -> list[dict[str, Any]]:
@@ -173,6 +261,7 @@ def _wait_for_mergeable_pr(
 
 def _wait_for_windows_check(
     repository: str,
+    number: int,
     main_sha: str,
     *,
     clock: Callable[[], float],
@@ -181,14 +270,46 @@ def _wait_for_windows_check(
     poll_seconds: float,
 ) -> tuple[bool, str | None]:
     deadline = clock() + timeout_seconds
-    dispatch_attempted = False
-    known_run_ids: set[Any] = set()
+    approval_attempted: set[Any] = set()
+    announced_wait = False
 
     while True:
         if _get_ref(repository, "main") != main_sha:
             return False, "main advanced while waiting for CI"
 
-        state, detail = _windows_check_state(repository, main_sha)
+        pull = _get_pr(repository, number)
+        if pull.get("state") != "open":
+            return False, f"pull request #{number} changed state while waiting for CI"
+        if (pull.get("head") or {}).get("sha") != main_sha:
+            return False, f"pull request #{number} head changed while waiting for CI"
+        if (pull.get("base") or {}).get("ref") != TARGET_BASE_REF:
+            return False, f"pull request #{number} no longer targets {TARGET_BASE_REF}"
+
+        runs = _ci_runs(repository, main_sha)
+        eligible_runs = [
+            run for run in runs if run.get("event") in ELIGIBLE_CHECK_EVENTS
+        ]
+        push_runs = [run for run in eligible_runs if run.get("event") == "push"]
+        pull_request_runs = [
+            run
+            for run in eligible_runs
+            if run.get("event") == "pull_request"
+            and _run_for_pull_request(run, number)
+        ]
+        push_suite_ids = {
+            run.get("check_suite_id")
+            for run in push_runs
+            if run.get("check_suite_id") is not None
+        }
+        pull_request_suite_ids = {
+            run.get("check_suite_id")
+            for run in pull_request_runs
+            if run.get("check_suite_id") is not None
+        }
+
+        state, detail = _required_check_state(
+            repository, pull, push_suite_ids, pull_request_suite_ids
+        )
         if state == "success":
             print(f"Required {REQUIRED_CHECK} check passed for {main_sha}.")
             return True, None
@@ -199,43 +320,32 @@ def _wait_for_windows_check(
                 f"({conclusion}): {url}"
             )
 
-        runs = _ci_runs(repository, main_sha)
-        active = [run for run in runs if run.get("status") in ACTIVE_RUN_STATUSES]
-        if state == "pending" or active:
-            pass
-        elif not dispatch_attempted:
-            known_run_ids = {run.get("id") for run in runs}
+        push_active = any(_run_active(run) for run in push_runs)
+        if not push_active:
+            for run in pull_request_runs:
+                run_id = run.get("id")
+                if (
+                    _run_awaiting_approval(run)
+                    and run_id not in approval_attempted
+                ):
+                    approval_attempted.add(run_id)
+                    _approve_workflow_run(repository, run)
+
+        eligible_active = any(
+            _run_active(run) for run in [*push_runs, *pull_request_runs]
+        )
+        if not eligible_active and not announced_wait:
             print(
-                f"Dispatching {CI_WORKFLOW} on main at {main_sha} because no "
-                f"in-progress CI run will report {REQUIRED_CHECK}."
+                f"Waiting for a ruleset-eligible push or pull_request "
+                f"{CI_WORKFLOW} run for {main_sha}; workflow_dispatch checks "
+                "are not evaluated."
             )
-            _gh(
-                "workflow",
-                "run",
-                CI_WORKFLOW,
-                "--repo",
-                repository,
-                "--ref",
-                "main",
-            )
-            dispatch_attempted = True
-        else:
-            new_runs = [run for run in runs if run.get("id") not in known_run_ids]
-            completed = [
-                run for run in new_runs if run.get("status") == "completed"
-            ]
-            if completed:
-                latest = max(completed, key=lambda run: run.get("id", 0))
-                if latest.get("conclusion") != "success":
-                    raise RuntimeError(
-                        f"Dispatched {CI_WORKFLOW} run failed for {main_sha}: "
-                        f"{latest.get('html_url')} ({latest.get('conclusion')})"
-                    )
+            announced_wait = True
 
         if clock() >= deadline:
             raise RuntimeError(
                 f"Timed out waiting for the required {REQUIRED_CHECK} check on "
-                f"{main_sha}."
+                f"{main_sha} from a ruleset-eligible push or pull_request CI run."
             )
         sleep(poll_seconds)
 
@@ -303,12 +413,15 @@ def _sync_once(
     )
     if mergeable_pull is None:
         return False, f"pull request #{number} changed state before merge"
+    if (mergeable_pull.get("base") or {}).get("ref") != TARGET_BASE_REF:
+        return False, f"pull request #{number} no longer targets {TARGET_BASE_REF}"
 
     if _get_ref(repository, "main") != main_sha:
         return False, "main advanced before required CI finished"
 
     ready, reason = _wait_for_windows_check(
         repository,
+        number,
         main_sha,
         clock=clock,
         sleep=sleep,
@@ -321,11 +434,15 @@ def _sync_once(
     if _get_ref(repository, "main") != main_sha:
         return False, "main advanced before merge"
     current_pull = _get_pr(repository, number)
-    if (
-        current_pull.get("state") != "open"
-        or (current_pull.get("head") or {}).get("sha") != main_sha
-    ):
+    if current_pull.get("state") != "open":
+        return False, f"pull request #{number} changed state before merge"
+    if (current_pull.get("head") or {}).get("sha") != main_sha:
         return False, f"pull request #{number} head changed before merge"
+    if (current_pull.get("base") or {}).get("ref") != TARGET_BASE_REF:
+        return (
+            False,
+            f"pull request #{number} no longer targets {TARGET_BASE_REF} before merge",
+        )
 
     merged, failure = _merge_pull_request(repository, number, main_sha)
     if not merged:

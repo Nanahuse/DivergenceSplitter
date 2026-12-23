@@ -42,21 +42,30 @@ class FakeGitHub:
         self.refs: dict[str, str] = {}
         self.pulls: dict[int, dict[str, Any]] = {}
         self.check_runs: dict[str, list[dict[str, Any]]] = {}
+        self.check_suites: dict[int, dict[str, Any]] = {}
         self.workflow_runs: dict[str, list[dict[str, Any]]] = {}
         self.next_pull = 1
         self.next_check_run = 1000
+        self.next_check_suite = 500
         self.next_workflow_run = 100
         self._commit_counter = 0
 
-        self.dispatch_calls = 0
         self.merge_calls = 0
         self.merge_methods: list[str] = []
+        self.approve_calls = 0
+        self.approve_attempts = 0
+        self.approve_allowed = True
+        self.use_action_required_conclusion = False
+        self.auto_pull_request_runs = True
         self.ci_conclusion = "success"
         self.run_ticks = 1
+        self.manual_approval_ticks = 0
         self.mergeability_ticks = 0
         self.advance_develop_before_merge = None
         self.fail_first_merge_after_advance = False
         self._merge_after_advance_failed = False
+        self.on_workflow_run_completed = None
+        self.on_get_ref_main = None
 
     def add_commit(self, label: str, parents: tuple[str, ...] = ()) -> str:
         self._commit_counter += 1
@@ -69,10 +78,19 @@ class FakeGitHub:
         self.refs["develop"] = self.add_commit("develop base", (base,))
         self.refs["main"] = self.add_commit("main release", (base,))
 
+    def add_branch(self, name: str, parent: str = "develop") -> str:
+        sha = self.add_commit(f"{name} branch", (self.refs[parent],))
+        self.refs[name] = sha
+        return sha
+
     def advance(self, branch: str, label: str) -> str:
         sha = self.add_commit(label, (self.refs[branch],))
         self.refs[branch] = sha
         return sha
+
+    def retarget_pull(self, number: int, base: str) -> None:
+        pull = self.pulls[number]
+        pull["base"] = {"ref": base, "sha": self.refs[base]}
 
     def is_ancestor(self, ancestor: str, descendant: str) -> bool:
         stack = [descendant]
@@ -98,6 +116,71 @@ class FakeGitHub:
             return "ahead"
         return "diverged"
 
+    def add_workflow_run(
+        self,
+        sha: str,
+        *,
+        event: str = "push",
+        status: str = "in_progress",
+        pull_number: int | None = None,
+        check_sha: str | None = None,
+        requires_approval: bool = False,
+    ) -> dict[str, Any]:
+        run_id = self.next_workflow_run
+        self.next_workflow_run += 1
+        suite_id = self.next_check_suite
+        self.next_check_suite += 1
+        run = {
+            "id": run_id,
+            "name": "CI",
+            "head_sha": sha,
+            "head_branch": "main",
+            "event": event,
+            "status": "waiting" if requires_approval else status,
+            "conclusion": None,
+            "html_url": f"https://example.test/actions/runs/{run_id}",
+            "check_suite_id": suite_id,
+            "pull_requests": (
+                [{"number": pull_number}] if pull_number is not None else []
+            ),
+            "_ticks": 0,
+            "_check_sha": check_sha or sha,
+            "_pull_number": pull_number,
+        }
+        if requires_approval and self.use_action_required_conclusion:
+            run["status"] = "completed"
+            run["conclusion"] = "action_required"
+        self.check_suites[suite_id] = {
+            "event": event,
+            "pull_number": pull_number,
+            "run_id": run_id,
+        }
+        self.workflow_runs.setdefault(sha, []).append(run)
+        return run
+
+    def _append_check(
+        self,
+        sha: str,
+        suite_id: int,
+        *,
+        name: str = sync_main_to_develop.REQUIRED_CHECK,
+        status: str = "completed",
+        conclusion: str | None = "success",
+    ) -> dict[str, Any]:
+        check_id = self.next_check_run
+        self.next_check_run += 1
+        check = {
+            "id": check_id,
+            "name": name,
+            "status": status,
+            "conclusion": conclusion,
+            "app": {"id": sync_main_to_develop.ACTIONS_APP_ID},
+            "html_url": f"https://example.test/actions/job/{check_id}",
+            "check_suite": {"id": suite_id},
+        }
+        self.check_runs.setdefault(sha, []).append(check)
+        return check
+
     def add_check(
         self,
         sha: str,
@@ -105,37 +188,27 @@ class FakeGitHub:
         status: str = "completed",
         conclusion: str | None = "success",
         name: str = sync_main_to_develop.REQUIRED_CHECK,
+        event: str = "push",
+        pull_number: int | None = None,
     ) -> None:
-        check_id = self.next_check_run
-        self.next_check_run += 1
-        self.check_runs.setdefault(sha, []).append(
-            {
-                "id": check_id,
-                "name": name,
-                "status": status,
-                "conclusion": conclusion,
-                "app": {"id": sync_main_to_develop.ACTIONS_APP_ID},
-                "html_url": f"https://example.test/actions/job/{check_id}",
-            }
+        run = self.add_workflow_run(
+            sha,
+            event=event,
+            status="in_progress",
+            pull_number=pull_number,
+            check_sha=sha,
         )
-
-    def add_workflow_run(
-        self, sha: str, *, event: str = "push", status: str = "in_progress"
-    ) -> dict[str, Any]:
-        run_id = self.next_workflow_run
-        self.next_workflow_run += 1
-        run = {
-            "id": run_id,
-            "name": "CI",
-            "head_sha": sha,
-            "event": event,
-            "status": status,
-            "conclusion": None,
-            "html_url": f"https://example.test/actions/runs/{run_id}",
-            "_ticks": 0,
-        }
-        self.workflow_runs.setdefault(sha, []).append(run)
-        return run
+        run["_frozen"] = True
+        if status == "completed":
+            run["status"] = "completed"
+            run["conclusion"] = conclusion
+        self._append_check(
+            sha,
+            run["check_suite_id"],
+            name=name,
+            status=status,
+            conclusion=conclusion,
+        )
 
     def create_pull(
         self,
@@ -146,6 +219,11 @@ class FakeGitHub:
     ) -> dict[str, Any]:
         number = self.next_pull
         self.next_pull += 1
+        head_sha = self.refs[head]
+        base_sha = self.refs[base]
+        merge_sha = self.add_commit(
+            f"test merge for pull request {number}", (base_sha, head_sha)
+        )
         pull = {
             "number": number,
             "title": title,
@@ -153,13 +231,23 @@ class FakeGitHub:
             "state": "open",
             "merged": False,
             "html_url": f"https://example.test/pull/{number}",
-            "head": {"ref": head, "sha": self.refs[head]},
-            "base": {"ref": base, "sha": self.refs[base]},
+            "head": {"ref": head, "sha": head_sha},
+            "base": {"ref": base, "sha": base_sha},
+            "merge_commit_sha": merge_sha,
             "mergeable": True,
             "mergeable_state": "clean",
             "_mergeable_polls": 0,
         }
         self.pulls[number] = pull
+        if self.auto_pull_request_runs:
+            self.add_workflow_run(
+                head_sha,
+                event="pull_request",
+                status="waiting",
+                pull_number=number,
+                check_sha=merge_sha,
+                requires_approval=True,
+            )
         return pull
 
     def _public_pull(self, pull: dict[str, Any]) -> dict[str, Any]:
@@ -193,32 +281,89 @@ class FakeGitHub:
             check=check,
         )
 
-    def _tick_workflow_runs(self) -> None:
-        for sha, runs in self.workflow_runs.items():
+    def _find_workflow_run(self, run_id: int) -> dict[str, Any] | None:
+        for runs in self.workflow_runs.values():
             for run in runs:
+                if run.get("id") == run_id:
+                    return run
+        return None
+
+    def _tick_workflow_runs(self) -> None:
+        for runs in self.workflow_runs.values():
+            for run in runs:
+                if run.get("_frozen"):
+                    continue
                 if run["status"] == "completed":
+                    if run.get("conclusion") == "action_required":
+                        polls = run.get("_manual_approval_polls", 0) + 1
+                        run["_manual_approval_polls"] = polls
+                        if (
+                            self.manual_approval_ticks
+                            and polls >= self.manual_approval_ticks
+                        ):
+                            run["status"] = "queued"
+                            run["conclusion"] = None
+                    continue
+                if run["status"] in ("waiting", "action_required"):
+                    if self.manual_approval_ticks:
+                        polls = run.get("_manual_approval_polls", 0) + 1
+                        run["_manual_approval_polls"] = polls
+                        if polls >= self.manual_approval_ticks:
+                            run["status"] = "queued"
                     continue
                 run["_ticks"] = run.get("_ticks", 0) + 1
                 if run["_ticks"] >= self.run_ticks:
                     run["status"] = "completed"
                     run["conclusion"] = self.ci_conclusion
-                    self.add_check(sha, conclusion=self.ci_conclusion)
+                    self._append_check(
+                        run["_check_sha"],
+                        run["check_suite_id"],
+                        status="completed",
+                        conclusion=self.ci_conclusion,
+                    )
+                    hook = self.on_workflow_run_completed
+                    if hook is not None:
+                        hook(self, run)
 
-    def _workflow_command(
-        self, command: list[str], argv: list[str], check: bool
-    ) -> subprocess.CompletedProcess[str]:
-        assert argv[:3] == [
-            "workflow",
-            "run",
-            sync_main_to_develop.CI_WORKFLOW,
-        ], argv
-        assert "--repo" in argv and argv[argv.index("--repo") + 1] == REPOSITORY
-        assert "--ref" in argv and argv[argv.index("--ref") + 1] == "main"
-        self.dispatch_calls += 1
-        self.add_workflow_run(
-            self.refs["main"], event="workflow_dispatch", status="queued"
-        )
-        return self._completed(command, 0, check=check)
+    def _has_eligible_required_check(
+        self, pull: dict[str, Any], head_sha: str
+    ) -> bool:
+        merge_sha = pull.get("merge_commit_sha")
+        candidates: list[tuple[str, dict[str, Any]]] = [
+            (head_sha, check) for check in self.check_runs.get(head_sha, [])
+        ]
+        if merge_sha:
+            candidates.extend(
+                (merge_sha, check) for check in self.check_runs.get(merge_sha, [])
+            )
+        for check_sha, check in candidates:
+            if check.get("name") != sync_main_to_develop.REQUIRED_CHECK:
+                continue
+            if (
+                check.get("status", "completed") != "completed"
+                or check.get("conclusion") != "success"
+            ):
+                continue
+            suite_id = (check.get("check_suite") or {}).get("id")
+            suite = self.check_suites.get(suite_id)
+            if not suite:
+                continue
+            event = suite["event"]
+            if event not in sync_main_to_develop.ELIGIBLE_CHECK_EVENTS:
+                continue
+            if event == "pull_request":
+                if (
+                    suite.get("pull_number") != pull["number"]
+                    or check_sha != merge_sha
+                ):
+                    continue
+            elif event == "push":
+                if check_sha != head_sha:
+                    continue
+            else:
+                continue
+            return True
+        return False
 
     def _merge_pr(
         self, command: list[str], number: int, fields: dict[str, str], check: bool
@@ -256,12 +401,7 @@ class FakeGitHub:
                 "Head branch was modified. Review and try the merge again.",
             )
 
-        has_success = any(
-            run.get("name") == sync_main_to_develop.REQUIRED_CHECK
-            and run.get("conclusion") == "success"
-            for run in self.check_runs.get(head_sha, [])
-        )
-        if not has_success:
+        if not self._has_eligible_required_check(pull, head_sha):
             return self._api_error(
                 command,
                 check,
@@ -269,15 +409,18 @@ class FakeGitHub:
                 'Required status check "Windows x64" is expected.',
             )
 
+        base_ref = pull["base"]["ref"]
+        base_sha = self.refs[base_ref]
         if merge_method == "merge":
-            parents = (self.refs["develop"], head_sha)
+            parents = (base_sha, head_sha)
         else:
-            parents = (self.refs["develop"],)
+            parents = (base_sha,)
         merge_sha = self.add_commit("merge pull request", parents)
-        self.refs["develop"] = merge_sha
+        self.refs[base_ref] = merge_sha
         pull["state"] = "closed"
         pull["merged"] = True
         pull["merge_commit_sha"] = merge_sha
+        pull["base"]["sha"] = merge_sha
         return self._json(
             command,
             {
@@ -319,16 +462,35 @@ class FakeGitHub:
 
         if method == "GET" and route.startswith("git/ref/heads/"):
             branch = route.rsplit("/", 1)[1]
+            if branch == "main" and self.on_get_ref_main is not None:
+                hook = self.on_get_ref_main
+                self.on_get_ref_main = None
+                hook(self)
             return self._json(command, {"object": {"sha": self.refs[branch]}})
 
         if method == "GET" and route == "compare/develop...main":
             return self._json(command, {"status": self.compare_status()})
 
         if method == "GET" and route == "pulls":
+            parameters = dict(
+                item.split("=", 1) for item in query.split("&") if "=" in item
+            )
+            state = parameters.get("state")
+            head_filter = parameters.get("head")
+            base_filter = parameters.get("base")
             pulls = []
             for pull in sorted(self.pulls.values(), key=lambda item: item["number"]):
-                if pull["state"] != "open":
+                if state and pull["state"] != state:
                     continue
+                if base_filter and pull["base"]["ref"] != base_filter:
+                    continue
+                if head_filter:
+                    _, _, filter_ref = head_filter.partition(":")
+                    if filter_ref:
+                        if filter_ref != pull["head"]["ref"]:
+                            continue
+                    elif head_filter != pull["head"]["ref"]:
+                        continue
                 pull["head"]["sha"] = self.refs[pull["head"]["ref"]]
                 pull["base"]["sha"] = self.refs[pull["base"]["ref"]]
                 pulls.append(self._public_pull(pull))
@@ -359,6 +521,37 @@ class FakeGitHub:
             return self._merge_pr(command, number, fields, check)
 
         if (
+            method == "POST"
+            and route.startswith("actions/runs/")
+            and route.endswith("/approve")
+        ):
+            run_id = int(route.split("/")[2])
+            self.approve_attempts += 1
+            run = self._find_workflow_run(run_id)
+            if run is None:
+                return self._api_error(command, check, 404, "Not Found")
+            if not self.approve_allowed:
+                return self._api_error(
+                    command,
+                    check,
+                    403,
+                    "Must have admin rights to approve this workflow run",
+                )
+            if (
+                run["status"] not in ("waiting", "action_required")
+                and run.get("conclusion") != "action_required"
+            ):
+                return self._api_error(
+                    command, check, 409, "Workflow run is not awaiting approval"
+                )
+            run["status"] = "queued"
+            run["conclusion"] = None
+            self.approve_calls += 1
+            return self._completed(
+                command, 0, stdout=json.dumps({"message": "Accepted"}), check=check
+            )
+
+        if (
             method == "GET"
             and route.startswith("commits/")
             and route.endswith("/check-runs")
@@ -383,8 +576,9 @@ class FakeGitHub:
             sha = parameters["head_sha"]
             runs = []
             for run in self.workflow_runs.get(sha, []):
-                public = dict(run)
-                public.pop("_ticks", None)
+                public = {
+                    key: value for key, value in run.items() if not key.startswith("_")
+                }
                 runs.append(public)
             return self._json(
                 command, {"total_count": len(runs), "workflow_runs": runs}
@@ -398,11 +592,10 @@ class FakeGitHub:
         assert command[0] == "gh", command
         assert options.get("capture_output") is True, options
         argv = command[1:]
-        if argv[0] == "workflow":
-            return self._workflow_command(command, argv, check)
         if argv[0] == "api":
             return self._api_command(command, argv, check)
         raise AssertionError(f"Unexpected command: {command}")
+
 
 class SyncMainToDevelopTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -433,13 +626,15 @@ class SyncMainToDevelopTests(unittest.TestCase):
         options.update(overrides)
         sync_main_to_develop.sync(REPOSITORY, **options)
 
-    def test_creates_pr_dispatches_ci_and_merges_with_merge_commit(self) -> None:
+    def test_creates_pr_approves_pending_pull_request_ci_and_merges_with_merge_commit(
+        self,
+    ) -> None:
         main_sha = self.remote.refs["main"]
         base_develop = self.remote.refs["develop"]
 
         self.sync()
 
-        self.assertEqual(self.remote.dispatch_calls, 1)
+        self.assertEqual(self.remote.approve_calls, 1)
         self.assertEqual(self.remote.merge_calls, 1)
         self.assertEqual(self.remote.merge_methods, ["merge"])
         self.assertEqual(len(self.remote.pulls), 1)
@@ -453,6 +648,7 @@ class SyncMainToDevelopTests(unittest.TestCase):
         merge_sha = self.remote.refs["develop"]
         self.assertEqual(self.remote.parents[merge_sha], (base_develop, main_sha))
         self.assertIn("Opened pull request #1", self.stdout.getvalue())
+        self.assertIn("Approving ci.yml pull_request run", self.stdout.getvalue())
 
     def test_noop_when_develop_already_contains_main(self) -> None:
         main_sha = self.remote.refs["main"]
@@ -463,28 +659,29 @@ class SyncMainToDevelopTests(unittest.TestCase):
 
         self.sync()
 
-        self.assertEqual(self.remote.dispatch_calls, 0)
         self.assertEqual(self.remote.merge_calls, 0)
         self.assertEqual(len(self.remote.pulls), 0)
         self.assertIn("nothing to sync", self.stdout.getvalue())
 
-    def test_reuses_open_pr_and_passing_windows_check(self) -> None:
+    def test_reuses_open_pr_and_passing_push_check_without_approving_pr_run(
+        self,
+    ) -> None:
         main_sha = self.remote.refs["main"]
         self.remote.create_pull(
             sync_main_to_develop.SYNC_TITLE,
             f"Previously opened\n{sync_main_to_develop.SYNC_MARKER}",
         )
-        self.remote.add_check(main_sha, conclusion="success")
+        self.remote.add_check(main_sha, conclusion="success", event="push")
 
         self.sync()
 
         self.assertEqual(len(self.remote.pulls), 1)
-        self.assertEqual(self.remote.dispatch_calls, 0)
+        self.assertEqual(self.remote.approve_calls, 0)
         self.assertEqual(self.remote.merge_calls, 1)
         self.assertTrue(self.remote.is_ancestor(main_sha, self.remote.refs["develop"]))
         self.assertIn("Reusing pull request #1", self.stdout.getvalue())
 
-    def test_waits_for_existing_active_ci_run_instead_of_dispatching_duplicate(
+    def test_waits_for_existing_active_push_run_without_approving_pr_run(
         self,
     ) -> None:
         main_sha = self.remote.refs["main"]
@@ -493,14 +690,14 @@ class SyncMainToDevelopTests(unittest.TestCase):
 
         self.sync()
 
-        self.assertEqual(self.remote.dispatch_calls, 0)
+        self.assertEqual(self.remote.approve_calls, 0)
         self.assertEqual(self.remote.merge_calls, 1)
         self.assertTrue(self.remote.is_ancestor(main_sha, self.remote.refs["develop"]))
         self.assertIn(1, self.clock.sleeps)
 
     def test_failed_windows_check_blocks_merge(self) -> None:
         main_sha = self.remote.refs["main"]
-        self.remote.add_check(main_sha, conclusion="failure")
+        self.remote.add_check(main_sha, conclusion="failure", event="push")
 
         with self.assertRaisesRegex(RuntimeError, "Windows x64 check failed"):
             self.sync()
@@ -509,6 +706,91 @@ class SyncMainToDevelopTests(unittest.TestCase):
         self.assertFalse(
             self.remote.is_ancestor(main_sha, self.remote.refs["develop"])
         )
+
+    def test_ignores_workflow_dispatch_success_and_uses_eligible_pull_request_run(
+        self,
+    ) -> None:
+        main_sha = self.remote.refs["main"]
+        self.remote.add_check(
+            main_sha, conclusion="success", event="workflow_dispatch"
+        )
+
+        self.sync()
+
+        self.assertEqual(self.remote.approve_calls, 1)
+        self.assertEqual(self.remote.merge_calls, 1)
+        self.assertTrue(self.remote.is_ancestor(main_sha, self.remote.refs["develop"]))
+
+    def test_workflow_dispatch_only_success_does_not_satisfy_required_check(
+        self,
+    ) -> None:
+        main_sha = self.remote.refs["main"]
+        develop_before = self.remote.refs["develop"]
+        self.remote.auto_pull_request_runs = False
+        self.remote.add_check(
+            main_sha, conclusion="success", event="workflow_dispatch"
+        )
+
+        with self.assertRaisesRegex(RuntimeError, "ruleset-eligible"):
+            self.sync(max_attempts=1, timeout_seconds=3)
+
+        self.assertEqual(self.remote.merge_calls, 0)
+        self.assertEqual(self.remote.approve_attempts, 0)
+        self.assertEqual(self.remote.refs["develop"], develop_before)
+        self.assertIn(
+            "workflow_dispatch checks are not evaluated", self.stdout.getvalue()
+        )
+
+        result = self.remote.run(
+            [
+                "gh",
+                "api",
+                "--method",
+                "PUT",
+                f"repos/{REPOSITORY}/pulls/1/merge",
+                "-f",
+                "merge_method=merge",
+                "-f",
+                f"sha={main_sha}",
+            ],
+            check=False,
+            capture_output=True,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.remote.refs["develop"], develop_before)
+
+    def test_waits_for_maintainer_approval_of_pending_pull_request_run(self) -> None:
+        main_sha = self.remote.refs["main"]
+        self.remote.approve_allowed = False
+        self.remote.manual_approval_ticks = 2
+
+        self.sync(timeout_seconds=30)
+
+        self.assertEqual(self.remote.approve_attempts, 1)
+        self.assertEqual(self.remote.approve_calls, 0)
+        self.assertEqual(self.remote.merge_calls, 1)
+        self.assertTrue(self.remote.is_ancestor(main_sha, self.remote.refs["develop"]))
+        self.assertIn("waiting for maintainer approval", self.stderr.getvalue())
+
+    def test_approves_pull_request_run_with_action_required_conclusion(self) -> None:
+        main_sha = self.remote.refs["main"]
+        self.remote.use_action_required_conclusion = True
+
+        self.sync()
+
+        self.assertEqual(self.remote.approve_calls, 1)
+        self.assertEqual(self.remote.merge_calls, 1)
+        self.assertTrue(self.remote.is_ancestor(main_sha, self.remote.refs["develop"]))
+
+    def test_times_out_when_pending_pull_request_run_is_not_approved(self) -> None:
+        self.remote.approve_allowed = False
+
+        with self.assertRaisesRegex(RuntimeError, "ruleset-eligible"):
+            self.sync(max_attempts=1, timeout_seconds=3)
+
+        self.assertEqual(self.remote.approve_attempts, 1)
+        self.assertEqual(self.remote.approve_calls, 0)
+        self.assertEqual(self.remote.merge_calls, 0)
 
     def test_develop_advance_before_merge_is_preserved_in_merge_commit(self) -> None:
         main_sha = self.remote.refs["main"]
@@ -566,6 +848,51 @@ class SyncMainToDevelopTests(unittest.TestCase):
 
         self.assertEqual(self.remote.merge_calls, 1)
         self.assertGreaterEqual(self.clock.sleeps.count(1), 2)
+
+    def test_retarget_before_merge_blocks_merge_into_new_destination(self) -> None:
+        main_sha = self.remote.refs["main"]
+        develop_before = self.remote.refs["develop"]
+        release_sha = self.remote.add_branch("release")
+
+        def retarget_after_ci(remote: FakeGitHub, run: dict[str, Any]) -> None:
+            if run.get("event") == "pull_request":
+                remote.on_get_ref_main = lambda state: state.retarget_pull(1, "release")
+
+        self.remote.on_workflow_run_completed = retarget_after_ci
+
+        with self.assertRaisesRegex(RuntimeError, "no longer targets develop"):
+            self.sync(max_attempts=1, timeout_seconds=30)
+
+        self.assertEqual(self.remote.merge_calls, 0)
+        self.assertEqual(self.remote.refs["develop"], develop_before)
+        self.assertEqual(self.remote.refs["release"], release_sha)
+        self.assertEqual(self.remote.pulls[1]["base"]["ref"], "release")
+        self.assertFalse(self.remote.is_ancestor(main_sha, self.remote.refs["release"]))
+        self.assertFalse(self.remote.is_ancestor(main_sha, self.remote.refs["develop"]))
+
+    def test_retarget_while_waiting_for_ci_retries_with_new_develop_pr(self) -> None:
+        main_sha = self.remote.refs["main"]
+        release_sha = self.remote.add_branch("release")
+
+        def retarget_during_ci(remote: FakeGitHub, run: dict[str, Any]) -> None:
+            if (
+                run.get("event") == "pull_request"
+                and remote.pulls[1]["base"]["ref"] == "develop"
+            ):
+                remote.retarget_pull(1, "release")
+
+        self.remote.on_workflow_run_completed = retarget_during_ci
+
+        self.sync(max_attempts=2)
+
+        self.assertEqual(self.remote.refs["release"], release_sha)
+        self.assertEqual(self.remote.pulls[1]["state"], "open")
+        self.assertEqual(self.remote.pulls[1]["base"]["ref"], "release")
+        self.assertEqual(self.remote.pulls[2]["state"], "closed")
+        self.assertEqual(self.remote.pulls[2]["base"]["ref"], "develop")
+        self.assertEqual(self.remote.merge_calls, 1)
+        self.assertTrue(self.remote.is_ancestor(main_sha, self.remote.refs["develop"]))
+        self.assertFalse(self.remote.is_ancestor(main_sha, self.remote.refs["release"]))
 
 
 class SyncWorkflowTests(unittest.TestCase):
