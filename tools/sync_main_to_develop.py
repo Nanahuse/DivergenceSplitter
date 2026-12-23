@@ -9,7 +9,8 @@ import subprocess
 import sys
 import time
 from contextvars import ContextVar
-from typing import Any, Callable, Sequence
+from email.utils import parsedate_to_datetime
+from typing import Any, Callable, Mapping, Sequence
 
 
 SYNC_TITLE = "Sync main into develop"
@@ -53,6 +54,20 @@ GITHUB_TOKEN_HOURLY_REQUEST_LIMIT = 1000
 GITHUB_TOKEN_RATE_WINDOW_SECONDS = 3600.0
 GITHUB_TOKEN_REQUEST_RESERVE = 50.0
 REQUEST_BURST_CAPACITY = 50.0
+RATE_LIMIT_HTTP_STATUSES = {403, 429}
+RATE_LIMIT_MAX_RETRIES = 5
+RATE_LIMIT_RESET_PADDING_SECONDS = 1.0
+DEFAULT_RATE_LIMIT_BACKOFF_SECONDS = 60.0
+
+
+def _response_epoch(headers: Mapping[str, str]) -> float:
+    date_value = headers.get("date")
+    if date_value:
+        try:
+            return parsedate_to_datetime(date_value).timestamp()
+        except (TypeError, ValueError, OverflowError):
+            pass
+    return time.time()
 
 
 class _RequestPacer:
@@ -70,16 +85,20 @@ class _RequestPacer:
     ) -> None:
         self._clock = clock
         self._sleep = sleep
+        self._reserve = float(reserve)
         self._capacity = float(burst_capacity)
         self._tokens = float(burst_capacity)
-        self._rate = (
+        self._base_rate = (
             float(request_limit) - float(reserve) - float(burst_capacity)
         ) / float(window_seconds)
-        if self._rate <= 0:
+        if self._base_rate <= 0:
             raise ValueError(
                 "request limit must exceed the reserve and burst capacity"
             )
+        self._effective_rate = self._base_rate
         self._last_refill = clock()
+        self._reported_remaining: float | None = None
+        self._reported_reset_at: float | None = None
         self.waited_seconds = 0.0
 
     def _refill(self) -> None:
@@ -87,20 +106,98 @@ class _RequestPacer:
         elapsed = now - self._last_refill
         if elapsed > 0:
             self._tokens = min(
-                self._capacity, self._tokens + elapsed * self._rate
+                self._capacity, self._tokens + elapsed * self._effective_rate
             )
+            self._last_refill = now
+
+    def _wait(self, seconds: float) -> None:
+        if seconds <= 0:
+            return
+        self._sleep(seconds)
+        self.waited_seconds += seconds
+
+    def sleep(self, seconds: float) -> None:
+        self._wait(seconds)
+
+    def observe(self, headers: Mapping[str, str]) -> None:
+        """Apply GitHub's reported remaining quota and reset time."""
+        remaining_text = headers.get("x-ratelimit-remaining")
+        reset_text = headers.get("x-ratelimit-reset")
+        if remaining_text is None or reset_text is None:
+            return
+        try:
+            remaining = float(remaining_text)
+            reset_epoch = float(reset_text)
+        except ValueError:
+            return
+        delay = reset_epoch - _response_epoch(headers)
+        if delay <= 0:
+            self._reported_remaining = None
+            self._reported_reset_at = None
+            self._effective_rate = self._base_rate
+            return
+        now = self._clock()
+        self._refill()
+        self._reported_remaining = max(0.0, remaining)
+        self._reported_reset_at = now + delay
+        spendable = self._reported_remaining - self._reserve
+        refillable = spendable - self._tokens
+        if refillable <= 0:
+            self._effective_rate = 0.0
+        else:
+            self._effective_rate = min(
+                self._base_rate, refillable / delay
+            )
+
+    def _refresh_reported_budget(self, now: float) -> None:
+        if (
+            self._reported_reset_at is not None
+            and now >= self._reported_reset_at
+        ):
+            self._reported_remaining = None
+            self._reported_reset_at = None
+            self._effective_rate = self._base_rate
+            self._tokens = self._capacity
             self._last_refill = now
 
     def acquire(self) -> None:
         self._refill()
-        while self._tokens < 1.0:
-            wait = (1.0 - self._tokens) / self._rate
+        while True:
+            now = self._clock()
+            self._refresh_reported_budget(now)
+            if (
+                self._reported_remaining is not None
+                and self._reported_reset_at is not None
+                and self._reported_remaining <= self._reserve
+            ):
+                wait = self._reported_reset_at - now
+                if wait > 0:
+                    self._wait(wait + RATE_LIMIT_RESET_PADDING_SECONDS)
+                    self._refill()
+                    continue
+            if self._tokens >= 1.0:
+                break
+            rate = self._effective_rate
+            if rate <= 0.0:
+                if self._reported_reset_at is not None:
+                    wait = self._reported_reset_at - now
+                    if wait > 0:
+                        self._wait(wait + RATE_LIMIT_RESET_PADDING_SECONDS)
+                        self._refill()
+                        continue
+                    self._refresh_reported_budget(self._clock())
+                    continue
+                rate = self._base_rate
+            wait = (1.0 - self._tokens) / rate
             if wait <= 1e-9:
                 break
-            self._sleep(wait)
-            self.waited_seconds += wait
+            self._wait(wait)
             self._refill()
         self._tokens = max(0.0, self._tokens - 1.0)
+        if self._reported_remaining is not None:
+            self._reported_remaining = max(
+                0.0, self._reported_remaining - 1.0
+            )
 
 
 _active_request_pacer: ContextVar[_RequestPacer | None] = ContextVar(
@@ -112,6 +209,25 @@ def _pace_api_request() -> None:
     pacer = _active_request_pacer.get()
     if pacer is not None:
         pacer.acquire()
+
+
+def _observe_api_headers(headers: Mapping[str, str]) -> None:
+    pacer = _active_request_pacer.get()
+    if pacer is not None:
+        pacer.observe(headers)
+
+
+def _sleep_api_wait(seconds: float) -> None:
+    if seconds <= 0:
+        return
+    print(
+        f"GitHub API rate limit reached; waiting {seconds:.0f}s before retrying."
+    )
+    pacer = _active_request_pacer.get()
+    if pacer is not None:
+        pacer.sleep(seconds)
+    else:
+        time.sleep(seconds)
 
 
 def _pacer_waited_seconds() -> float:
@@ -140,21 +256,136 @@ def _gh(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
     )
 
 
-def _gh_json(*args: str) -> Any:
-    result = _gh(*args)
-    output = result.stdout.strip()
-    return json.loads(output) if output else None
+def _parse_api_output(
+    output: str,
+) -> tuple[int | None, dict[str, str], str]:
+    """Split `gh api --include` output into status, headers, and body."""
+    status: int | None = None
+    headers: dict[str, str] = {}
+    lines = output.splitlines()
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        if not line.startswith("HTTP/"):
+            break
+        parts = line.split()
+        if len(parts) >= 2 and parts[1].isdigit():
+            status = int(parts[1])
+        headers = {}
+        index += 1
+        while index < len(lines) and lines[index].strip():
+            key, separator, value = lines[index].partition(":")
+            if separator:
+                headers[key.strip().lower()] = value.strip()
+            index += 1
+        while index < len(lines) and not lines[index].strip():
+            index += 1
+    body = "\n".join(lines[index:]).strip()
+    return status, headers, body
 
 
-def _api(repository: str, endpoint: str, *fields: str, method: str | None = None) -> Any:
-    _pace_api_request()
-    arguments = ["api"]
+def _is_rate_limit_error(
+    status: int | None,
+    headers: Mapping[str, str],
+    detail: str,
+) -> bool:
+    if status not in RATE_LIMIT_HTTP_STATUSES:
+        return False
+    if headers.get("retry-after"):
+        return True
+    remaining = headers.get("x-ratelimit-remaining")
+    if remaining is not None:
+        try:
+            if float(remaining) <= 0:
+                return True
+        except ValueError:
+            pass
+    return "rate limit" in detail.lower()
+
+
+def _rate_limit_retry_delay(headers: Mapping[str, str]) -> float:
+    retry_after = headers.get("retry-after")
+    if retry_after is not None:
+        try:
+            return max(0.0, float(retry_after))
+        except ValueError:
+            pass
+    remaining = headers.get("x-ratelimit-remaining")
+    reset = headers.get("x-ratelimit-reset")
+    if remaining is not None and reset is not None:
+        try:
+            if float(remaining) <= 0:
+                delay = float(reset) - _response_epoch(headers)
+                return max(0.0, delay) + RATE_LIMIT_RESET_PADDING_SECONDS
+        except ValueError:
+            pass
+    return DEFAULT_RATE_LIMIT_BACKOFF_SECONDS
+
+
+def _api_call(
+    repository: str,
+    endpoint: str,
+    *fields: str,
+    method: str | None = None,
+    check: bool = True,
+) -> tuple[subprocess.CompletedProcess[str], str]:
+    """Call the REST API, honoring GitHub's quota headers and rate limits."""
+    arguments = ["api", "--include"]
     if method:
         arguments.extend(["--method", method])
     arguments.append(f"repos/{repository}/{endpoint}")
     for field in fields:
         arguments.extend(["-f", field])
-    return _gh_json(*arguments)
+
+    for attempt in range(RATE_LIMIT_MAX_RETRIES + 1):
+        _pace_api_request()
+        result = _gh(*arguments, check=False)
+        status, headers, body = _parse_api_output(result.stdout)
+        if status is None and result.returncode == 0:
+            status = 200
+        if status is None and result.stderr:
+            stderr_status, stderr_headers, _ = _parse_api_output(
+                result.stderr
+            )
+            status = stderr_status
+            if not headers:
+                headers = stderr_headers
+        if status is None and result.returncode != 0:
+            for candidate in sorted(RATE_LIMIT_HTTP_STATUSES):
+                if f"HTTP {candidate}" in (result.stderr or ""):
+                    status = candidate
+                    break
+        _observe_api_headers(headers)
+        failed = result.returncode != 0 or (
+            status is not None and status >= 400
+        )
+        if failed:
+            detail = (result.stderr or body or result.stdout).strip()
+            if (
+                _is_rate_limit_error(status, headers, detail)
+                and attempt < RATE_LIMIT_MAX_RETRIES
+            ):
+                _sleep_api_wait(_rate_limit_retry_delay(headers))
+                continue
+            if check:
+                raise subprocess.CalledProcessError(
+                    result.returncode or status or 1,
+                    result.args,
+                    output=result.stdout,
+                    stderr=detail,
+                )
+        return result, body
+    raise AssertionError("rate limit retry loop exited unexpectedly")
+
+
+def _api(
+    repository: str,
+    endpoint: str,
+    *fields: str,
+    method: str | None = None,
+) -> Any:
+    _, body = _api_call(repository, endpoint, *fields, method=method)
+    return json.loads(body) if body else None
 
 
 def _get_ref(repository: str, branch: str) -> str:
@@ -367,17 +598,16 @@ def _approve_workflow_run(repository: str, run: dict[str, Any]) -> None:
         f"Approving {CI_WORKFLOW} pull_request run {run_id} for the sync "
         "pull request."
     )
-    _pace_api_request()
-    result = _gh(
-        "api",
-        "--method",
-        "POST",
-        f"repos/{repository}/actions/runs/{run_id}/approve",
+    result, body = _api_call(
+        repository,
+        f"actions/runs/{run_id}/approve",
+        method="POST",
         check=False,
     )
     if result.returncode != 0:
         detail = (
             result.stderr
+            or body
             or result.stdout
             or f"gh exited with status {result.returncode}"
         ).strip()

@@ -5,10 +5,12 @@ from __future__ import annotations
 import copy
 import io
 import json
+import math
 import subprocess
 import sys
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from email.utils import formatdate
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -71,6 +73,10 @@ class FakeGitHub:
         self.request_window_seconds = 3600.0
         self.request_times: list[float] = []
         self.rate_limit_errors = 0
+        self.report_rate_limit_headers = True
+        self.rate_limit_status = 403
+        self.rate_limit_retry_after: float | None = None
+        self.request_epoch_base = 1_700_000_000.0
         self.manual_approval_after_seconds: float | None = None
 
     def add_commit(self, label: str, parents: tuple[str, ...] = ()) -> str:
@@ -318,17 +324,21 @@ class FakeGitHub:
     def _json(
         self, command: list[str], value: Any
     ) -> subprocess.CompletedProcess[str]:
-        return self._completed(command, 0, stdout=json.dumps(value))
+        result = self._completed(command, 0, stdout=json.dumps(value))
+        result._status = 200
+        return result
 
     def _api_error(
         self, command: list[str], check: bool, code: int, message: str
     ) -> subprocess.CompletedProcess[str]:
-        return self._completed(
+        result = self._completed(
             command,
             code,
             stderr=json.dumps({"message": message}),
             check=check,
         )
+        result._status = code
+        return result
 
     def _find_workflow_run(self, run_id: int) -> dict[str, Any] | None:
         for runs in self.workflow_runs.values():
@@ -483,12 +493,43 @@ class FakeGitHub:
             },
         )
 
+    def clock_time(self) -> float:
+        return self.clock.time() if self.clock is not None else 0.0
+
+    def seed_api_requests(self, count: int, *, age_seconds: float = 0.0) -> None:
+        now = self.clock_time()
+        self.request_times.extend([now - age_seconds] * count)
+
+    def _quota_headers(self, now: float) -> dict[str, str]:
+        if self.request_limit is None:
+            return {}
+        self.request_times = [
+            timestamp
+            for timestamp in self.request_times
+            if now - timestamp < self.request_window_seconds
+        ]
+        remaining = max(0, self.request_limit - len(self.request_times))
+        if self.request_times:
+            reset_at = min(self.request_times) + self.request_window_seconds
+        else:
+            reset_at = now + self.request_window_seconds
+        epoch_now = self.request_epoch_base + math.floor(now)
+        epoch_reset = self.request_epoch_base + math.ceil(reset_at)
+        return {
+            "x-ratelimit-limit": str(self.request_limit),
+            "x-ratelimit-remaining": str(remaining),
+            "x-ratelimit-used": str(len(self.request_times)),
+            "x-ratelimit-reset": str(int(epoch_reset)),
+            "x-ratelimit-resource": "core",
+            "date": formatdate(int(epoch_now), usegmt=True),
+        }
+
     def _record_api_request(
         self, command: list[str], check: bool
     ) -> subprocess.CompletedProcess[str] | None:
         if self.request_limit is None:
             return None
-        now = self.clock.time() if self.clock is not None else 0.0
+        now = self.clock_time()
         self.request_times = [
             timestamp
             for timestamp in self.request_times
@@ -496,14 +537,41 @@ class FakeGitHub:
         ]
         if len(self.request_times) >= self.request_limit:
             self.rate_limit_errors += 1
-            return self._api_error(
+            result = self._api_error(
                 command,
                 check,
-                403,
+                self.rate_limit_status,
                 "API rate limit exceeded for installation.",
             )
+            if self.rate_limit_retry_after is not None:
+                result._extra_headers = {
+                    "retry-after": str(self.rate_limit_retry_after)
+                }
+            return result
         self.request_times.append(now)
         return None
+
+    def _with_api_headers(
+        self,
+        command: list[str],
+        result: subprocess.CompletedProcess[str],
+    ) -> subprocess.CompletedProcess[str]:
+        status = getattr(result, "_status", 200 if result.returncode == 0 else 500)
+        headers: dict[str, str] = {}
+        if self.report_rate_limit_headers or status >= 400:
+            headers = self._quota_headers(self.clock_time())
+        headers.update(getattr(result, "_extra_headers", {}))
+        lines = [f"HTTP/2.0 {status}"]
+        lines.extend(f"{key.title()}: {value}" for key, value in headers.items())
+        lines.append("")
+        stdout = "\r\n".join(lines) + "\r\n" + result.stdout
+        return self._completed(
+            command,
+            result.returncode,
+            stdout=stdout,
+            stderr=result.stderr,
+            check=False,
+        )
 
     def _api_command(
         self, command: list[str], argv: list[str], check: bool
@@ -518,6 +586,8 @@ class FakeGitHub:
             if token in ("--method", "-X"):
                 method = rest[index + 1].upper()
                 index += 2
+            elif token in ("-i", "--include"):
+                index += 1
             elif token in ("-f", "--raw-field"):
                 key, value = rest[index + 1].split("=", 1)
                 fields[key] = value
@@ -710,7 +780,10 @@ class FakeGitHub:
         assert options.get("capture_output") is True, options
         argv = command[1:]
         if argv[0] == "api":
-            return self._api_command(command, argv, check)
+            result = self._api_command(command, argv, check)
+            if "--include" in argv or "-i" in argv:
+                return self._with_api_headers(command, result)
+            return result
         raise AssertionError(f"Unexpected command: {command}")
 
 
@@ -1010,6 +1083,78 @@ class SyncMainToDevelopTests(unittest.TestCase):
         self.assertEqual(pull["state"], "open")
         self.assertIn("automatic merging is disabled", self.stdout.getvalue())
 
+    def _prepare_delayed_approval_window(
+        self,
+        *,
+        seed_requests: int = 0,
+        seed_age_seconds: float = 0.0,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        main_sha = self.remote.refs["main"]
+        self.remote.clock = self.clock
+        self.remote.request_limit = (
+            sync_main_to_develop.GITHUB_TOKEN_HOURLY_REQUEST_LIMIT
+        )
+        self.remote.request_window_seconds = (
+            sync_main_to_develop.GITHUB_TOKEN_RATE_WINDOW_SECONDS
+        )
+        self.remote.seed_api_requests(
+            seed_requests, age_seconds=seed_age_seconds
+        )
+        self.remote.approve_allowed = False
+        self.remote.manual_approval_after_seconds = 40 * 60
+        self.remote.auto_pull_request_runs = False
+        pull = self.remote.create_pull(
+            sync_main_to_develop.SYNC_TITLE,
+            f"Existing sync\n{sync_main_to_develop.SYNC_MARKER}",
+        )
+        self.remote.add_check(
+            main_sha,
+            conclusion="success",
+            event="pull_request",
+            pull_number=pull["number"],
+        )
+        for _ in range(100):
+            metadata_run = self.remote.add_workflow_run(
+                main_sha,
+                event="pull_request",
+                status="completed",
+                pull_number=pull["number"],
+            )
+            metadata_run["conclusion"] = "skipped"
+            self.remote._append_check(
+                main_sha,
+                metadata_run["check_suite_id"],
+                name=sync_main_to_develop.METADATA_ONLY_CHECK,
+                conclusion="skipped",
+            )
+        pending_run = self.remote.add_workflow_run(
+            main_sha,
+            event="pull_request",
+            status="waiting",
+            pull_number=pull["number"],
+            requires_approval=True,
+        )
+        return pull, pending_run
+
+    def _assert_delayed_approval_handoff(
+        self,
+        pull: dict[str, Any],
+        pending_run: dict[str, Any],
+    ) -> None:
+        self.assertEqual(self.remote.approve_attempts, 1)
+        self.assertEqual(self.remote.approve_calls, 0)
+        self.assertEqual(self.remote.merge_calls, 0)
+        self.assertEqual(pull["state"], "open")
+        self.assertGreaterEqual(self.clock.now, 40 * 60)
+        output = self.stdout.getvalue()
+        approval = f"Approving ci.yml pull_request run {pending_run['id']}"
+        self.assertIn(approval, output)
+        self.assertIn("waiting for maintainer approval", self.stderr.getvalue())
+        self.assertLess(
+            output.index(approval),
+            output.index("automatic merging is disabled"),
+        )
+
     def test_paces_polling_within_hourly_budget_for_delayed_approval(
         self,
     ) -> None:
@@ -1080,6 +1225,88 @@ class SyncMainToDevelopTests(unittest.TestCase):
             output.index(approval),
             output.index("automatic merging is disabled"),
         )
+
+    def test_paces_partially_used_quota_before_delayed_approval(self) -> None:
+        pull, pending_run = self._prepare_delayed_approval_window(
+            seed_requests=400
+        )
+
+        self.sync(
+            max_attempts=1,
+            timeout_seconds=sync_main_to_develop.DEFAULT_WAIT_TIMEOUT_SECONDS,
+            poll_seconds=sync_main_to_develop.DEFAULT_POLL_SECONDS,
+        )
+
+        self.assertEqual(self.remote.rate_limit_errors, 0)
+        self.assertLessEqual(
+            len(self.remote.request_times),
+            sync_main_to_develop.GITHUB_TOKEN_HOURLY_REQUEST_LIMIT,
+        )
+        self._assert_delayed_approval_handoff(pull, pending_run)
+
+    def test_paces_partially_used_quota_that_resets_during_wait(self) -> None:
+        pull, pending_run = self._prepare_delayed_approval_window(
+            seed_requests=400,
+            seed_age_seconds=2400,
+        )
+
+        self.sync(
+            max_attempts=1,
+            timeout_seconds=sync_main_to_develop.DEFAULT_WAIT_TIMEOUT_SECONDS,
+            poll_seconds=sync_main_to_develop.DEFAULT_POLL_SECONDS,
+        )
+
+        self.assertEqual(self.remote.rate_limit_errors, 0)
+        self.assertLessEqual(
+            len(self.remote.request_times),
+            sync_main_to_develop.GITHUB_TOKEN_HOURLY_REQUEST_LIMIT,
+        )
+        self._assert_delayed_approval_handoff(pull, pending_run)
+
+    def test_recovers_from_rate_limited_response_after_quota_reset(self) -> None:
+        self.remote.report_rate_limit_headers = False
+        pull, pending_run = self._prepare_delayed_approval_window(
+            seed_requests=(
+                sync_main_to_develop.GITHUB_TOKEN_HOURLY_REQUEST_LIMIT
+            ),
+            seed_age_seconds=3000,
+        )
+
+        self.sync(
+            max_attempts=1,
+            timeout_seconds=sync_main_to_develop.DEFAULT_WAIT_TIMEOUT_SECONDS,
+            poll_seconds=sync_main_to_develop.DEFAULT_POLL_SECONDS,
+        )
+
+        self.assertEqual(self.remote.rate_limit_errors, 1)
+        self.assertIn(
+            "GitHub API rate limit reached", self.stdout.getvalue()
+        )
+        self._assert_delayed_approval_handoff(pull, pending_run)
+
+    def test_recovers_from_429_retry_after_during_wait(self) -> None:
+        self.remote.report_rate_limit_headers = False
+        self.remote.rate_limit_status = 429
+        self.remote.rate_limit_retry_after = 5.0
+        pull, pending_run = self._prepare_delayed_approval_window(
+            seed_requests=(
+                sync_main_to_develop.GITHUB_TOKEN_HOURLY_REQUEST_LIMIT
+            ),
+            seed_age_seconds=3595,
+        )
+
+        self.sync(
+            max_attempts=1,
+            timeout_seconds=sync_main_to_develop.DEFAULT_WAIT_TIMEOUT_SECONDS,
+            poll_seconds=sync_main_to_develop.DEFAULT_POLL_SECONDS,
+        )
+
+        self.assertEqual(self.remote.rate_limit_errors, 1)
+        self.assertIn(
+            "GitHub API rate limit reached; waiting 5s before retrying.",
+            self.stdout.getvalue(),
+        )
+        self._assert_delayed_approval_handoff(pull, pending_run)
 
     def test_delayed_metadata_only_marker_does_not_mask_failing_pull_request_check(
         self,
