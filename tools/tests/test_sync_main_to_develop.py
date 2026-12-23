@@ -77,6 +77,9 @@ class FakeGitHub:
         self.rate_limit_status = 403
         self.rate_limit_retry_after: float | None = None
         self.forced_api_errors: list[tuple[int, str]] = []
+        self.forced_endpoint_errors: list[
+            tuple[str, int, str, dict[str, str]]
+        ] = []
         self.request_epoch_base = 1_700_000_000.0
         self.manual_approval_after_seconds: float | None = None
 
@@ -605,6 +608,14 @@ class FakeGitHub:
         assert endpoint.startswith(prefix), endpoint
         path = endpoint[len(prefix) :]
         route, _, query = path.partition("?")
+
+        for index, error in enumerate(self.forced_endpoint_errors):
+            route_fragment, status, message, headers = error
+            if route_fragment in path:
+                self.forced_endpoint_errors.pop(index)
+                result = self._api_error(command, check, status, message)
+                result._extra_headers = dict(headers)
+                return result
 
         if self.forced_api_errors:
             status, message = self.forced_api_errors.pop(0)
@@ -1429,6 +1440,122 @@ class SyncMainToDevelopTests(unittest.TestCase):
             [60.0, 120.0, 240.0, 480.0, 960.0],
         )
         self.assertEqual(self.remote.forced_api_errors, [])
+
+    def test_cumulative_rate_limit_backoff_stops_at_poll_deadline(self) -> None:
+        main_sha = self.remote.refs["main"]
+        self.remote.auto_pull_request_runs = False
+        pull = self.remote.create_pull(
+            sync_main_to_develop.SYNC_TITLE,
+            f"Existing sync\n{sync_main_to_develop.SYNC_MARKER}",
+        )
+        self.remote.add_check(main_sha, conclusion="success", event="push")
+        self.remote.forced_endpoint_errors = [
+            (
+                "actions/workflows/ci.yml/runs?",
+                429,
+                "Too Many Requests",
+                {"retry-after": "1800"},
+            )
+        ] * sync_main_to_develop.RATE_LIMIT_MAX_RETRIES
+
+        with self.assertRaisesRegex(
+            RuntimeError,
+            "Timed out waiting for the required Windows x64 check",
+        ):
+            self.sync(
+                max_attempts=1,
+                timeout_seconds=(
+                    sync_main_to_develop.DEFAULT_WAIT_TIMEOUT_SECONDS
+                ),
+                poll_seconds=sync_main_to_develop.DEFAULT_POLL_SECONDS,
+            )
+
+        self.assertEqual(
+            self.clock.now,
+            sync_main_to_develop.DEFAULT_WAIT_TIMEOUT_SECONDS
+            + sync_main_to_develop.MAX_POLL_TIMEOUT_EXTENSION_SECONDS,
+        )
+        self.assertEqual(self.clock.sleeps, [1800.0] * 4)
+        self.assertEqual(len(self.remote.forced_endpoint_errors), 1)
+        self.assertEqual(pull["state"], "open")
+        self.assertNotIn(
+            "Required Windows x64 check passed", self.stdout.getvalue()
+        )
+        self.assertNotIn(
+            "automatic merging is disabled", self.stdout.getvalue()
+        )
+
+    def test_mergeability_rate_limit_backoff_stops_at_poll_deadline(
+        self,
+    ) -> None:
+        pull = self.remote.create_pull(
+            sync_main_to_develop.SYNC_TITLE,
+            f"Existing sync\n{sync_main_to_develop.SYNC_MARKER}",
+        )
+        self.remote.forced_endpoint_errors = [
+            (
+                "pulls/1",
+                429,
+                "Too Many Requests",
+                {"retry-after": "1800"},
+            )
+        ] * sync_main_to_develop.RATE_LIMIT_MAX_RETRIES
+
+        with self.assertRaisesRegex(
+            RuntimeError,
+            "Timed out waiting for pull request #1 mergeability",
+        ):
+            self.sync(
+                max_attempts=1,
+                timeout_seconds=(
+                    sync_main_to_develop.DEFAULT_WAIT_TIMEOUT_SECONDS
+                ),
+                poll_seconds=sync_main_to_develop.DEFAULT_POLL_SECONDS,
+            )
+
+        self.assertEqual(
+            self.clock.now,
+            sync_main_to_develop.DEFAULT_WAIT_TIMEOUT_SECONDS
+            + sync_main_to_develop.MAX_POLL_TIMEOUT_EXTENSION_SECONDS,
+        )
+        self.assertEqual(self.clock.sleeps, [1800.0] * 4)
+        self.assertEqual(len(self.remote.forced_endpoint_errors), 1)
+        self.assertEqual(pull["state"], "open")
+
+    def test_rate_limit_backoff_longer_than_deadline_is_not_shortened(
+        self,
+    ) -> None:
+        self.remote.auto_pull_request_runs = False
+        pull = self.remote.create_pull(
+            sync_main_to_develop.SYNC_TITLE,
+            f"Existing sync\n{sync_main_to_develop.SYNC_MARKER}",
+        )
+        self.remote.forced_endpoint_errors = [
+            (
+                "actions/workflows/ci.yml/runs?",
+                429,
+                "Too Many Requests",
+                {"retry-after": "7201"},
+            )
+        ]
+
+        with self.assertRaisesRegex(
+            RuntimeError,
+            "Timed out waiting for the required Windows x64 check",
+        ):
+            self.sync(
+                max_attempts=1,
+                timeout_seconds=(
+                    sync_main_to_develop.DEFAULT_WAIT_TIMEOUT_SECONDS
+                ),
+                poll_seconds=sync_main_to_develop.DEFAULT_POLL_SECONDS,
+            )
+
+        self.assertEqual(self.clock.now, 0.0)
+        self.assertEqual(self.clock.sleeps, [])
+        self.assertEqual(self.remote.forced_endpoint_errors, [])
+        self.assertEqual(pull["state"], "open")
+        self.assertNotIn("rate limit reached", self.stdout.getvalue())
 
     def test_api_preserves_unicode_line_separator_in_pull_title(self) -> None:
         title = "Sync\u2028main"

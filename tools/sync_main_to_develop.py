@@ -115,6 +115,7 @@ class _RequestPacer:
     def _wait(self, seconds: float, *, extend_timeout: bool = False) -> None:
         if seconds <= 0:
             return
+        _enforce_poll_wait(seconds, extend_timeout=extend_timeout)
         self._sleep(seconds)
         self.waited_seconds += seconds
         if extend_timeout:
@@ -230,6 +231,7 @@ def _observe_api_headers(headers: Mapping[str, str]) -> None:
 def _sleep_api_wait(seconds: float) -> None:
     if seconds <= 0:
         return
+    _enforce_poll_wait(seconds, extend_timeout=True)
     print(
         f"GitHub API rate limit reached; waiting {seconds:.0f}s before retrying."
     )
@@ -258,6 +260,7 @@ def _sleep_until_next_poll(
     pacing_wait = max(0.0, _pacer_waited_seconds() - pacer_waited_before)
     delay = max(0.0, poll_seconds - pacing_wait)
     if delay > 0:
+        _enforce_poll_wait(delay, extend_timeout=False)
         sleep(delay)
 
 
@@ -275,6 +278,84 @@ def _effective_polling_time(
         ),
     )
     return clock() - extension_wait
+
+
+class _PollDeadline:
+    """Bound both active polling and rate-limit timeout extensions."""
+
+    def __init__(
+        self,
+        *,
+        started_at: float,
+        extension_waited_at_start: float,
+        timeout_seconds: float,
+        clock: Callable[[], float],
+        timeout_message: Callable[[], str],
+    ) -> None:
+        self._started_at = started_at
+        self._extension_waited_at_start = extension_waited_at_start
+        self._deadline = started_at + timeout_seconds
+        self._clock = clock
+        self._timeout_message = timeout_message
+        self._token: Any = None
+
+    def __enter__(self) -> _PollDeadline:
+        self._token = _active_poll_deadline.set(self)
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        _active_poll_deadline.reset(self._token)
+
+    def check(self) -> None:
+        if (
+            _effective_polling_time(
+                self._started_at,
+                self._extension_waited_at_start,
+                self._clock,
+            )
+            >= self._deadline
+        ):
+            raise RuntimeError(self._timeout_message())
+
+    def before_wait(self, seconds: float, *, extend_timeout: bool) -> None:
+        if seconds <= 0:
+            return
+        extension_waited = max(
+            0.0,
+            _pacer_extension_waited_seconds()
+            - self._extension_waited_at_start,
+        )
+        future_extension_waited = extension_waited
+        if extend_timeout:
+            future_extension_waited += seconds
+        capped_extension_wait = min(
+            MAX_POLL_TIMEOUT_EXTENSION_SECONDS,
+            future_extension_waited,
+        )
+        future_effective_time = (
+            self._clock() + seconds - capped_extension_wait
+        )
+        if future_effective_time > self._deadline:
+            raise RuntimeError(self._timeout_message())
+
+
+_active_poll_deadline: ContextVar[_PollDeadline | None] = ContextVar(
+    "active_poll_deadline", default=None
+)
+
+
+def _check_poll_deadline() -> None:
+    poll_deadline = _active_poll_deadline.get()
+    if poll_deadline is not None:
+        poll_deadline.check()
+
+
+def _enforce_poll_wait(seconds: float, *, extend_timeout: bool) -> None:
+    poll_deadline = _active_poll_deadline.get()
+    if poll_deadline is not None:
+        poll_deadline.before_wait(
+            seconds, extend_timeout=extend_timeout
+        )
 
 
 def _gh(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
@@ -398,7 +479,9 @@ def _api_call(
         arguments.extend(["-f", field])
 
     for attempt in range(RATE_LIMIT_MAX_RETRIES + 1):
+        _check_poll_deadline()
         _pace_api_request()
+        _check_poll_deadline()
         result = _gh(*arguments, check=False)
         status, headers, body = _parse_api_output(result.stdout)
         if status is None and result.returncode == 0:
@@ -714,10 +797,48 @@ def _wait_for_mergeable_pr(
 ) -> dict[str, Any] | None:
     started_at = clock()
     extension_waited_at_start = _pacer_extension_waited_seconds()
-    deadline = started_at + timeout_seconds
+    last_pull_url: list[str | None] = [None]
+
+    def timeout_message() -> str:
+        suffix = (
+            f": {last_pull_url[0]}" if last_pull_url[0] is not None else ""
+        )
+        return (
+            f"Timed out waiting for pull request #{number} mergeability"
+            f"{suffix}"
+        )
+
+    poll_deadline = _PollDeadline(
+        started_at=started_at,
+        extension_waited_at_start=extension_waited_at_start,
+        timeout_seconds=timeout_seconds,
+        clock=clock,
+        timeout_message=timeout_message,
+    )
+    with poll_deadline:
+        return _wait_for_mergeable_pr_loop(
+            repository,
+            number,
+            sleep=sleep,
+            poll_seconds=poll_seconds,
+            last_pull_url=last_pull_url,
+        )
+
+
+def _wait_for_mergeable_pr_loop(
+    repository: str,
+    number: int,
+    *,
+    sleep: Callable[[float], None],
+    poll_seconds: float,
+    last_pull_url: list[str | None],
+) -> dict[str, Any] | None:
     while True:
+        _check_poll_deadline()
         pacer_waited_before = _pacer_waited_seconds()
         pull = _get_pr(repository, number)
+        last_pull_url[0] = pull.get("html_url")
+        _check_poll_deadline()
         state = pull.get("state")
         if state != "open":
             return None
@@ -730,16 +851,6 @@ def _wait_for_mergeable_pr(
                 f"{pull.get('html_url')}"
             )
         if mergeable_state in {None, "", "unknown"} or mergeable is None:
-            if (
-                _effective_polling_time(
-                    started_at, extension_waited_at_start, clock
-                )
-                >= deadline
-            ):
-                raise RuntimeError(
-                    f"Timed out waiting for pull request #{number} mergeability: "
-                    f"{pull.get('html_url')}"
-                )
             _sleep_until_next_poll(sleep, poll_seconds, pacer_waited_before)
             continue
         return pull
@@ -757,11 +868,43 @@ def _wait_for_windows_check(
 ) -> tuple[bool, str | None, tuple[Any, Any] | None]:
     started_at = clock()
     extension_waited_at_start = _pacer_extension_waited_seconds()
-    deadline = started_at + timeout_seconds
+
+    def timeout_message() -> str:
+        return (
+            f"Timed out waiting for the required {REQUIRED_CHECK} check on "
+            f"{main_sha} from a ruleset-eligible push or pull_request CI run."
+        )
+
+    poll_deadline = _PollDeadline(
+        started_at=started_at,
+        extension_waited_at_start=extension_waited_at_start,
+        timeout_seconds=timeout_seconds,
+        clock=clock,
+        timeout_message=timeout_message,
+    )
+    with poll_deadline:
+        return _wait_for_windows_check_loop(
+            repository,
+            number,
+            main_sha,
+            sleep=sleep,
+            poll_seconds=poll_seconds,
+        )
+
+
+def _wait_for_windows_check_loop(
+    repository: str,
+    number: int,
+    main_sha: str,
+    *,
+    sleep: Callable[[float], None],
+    poll_seconds: float,
+) -> tuple[bool, str | None, tuple[Any, Any] | None]:
     approval_attempted: set[Any] = set()
     announced_wait = False
 
     while True:
+        _check_poll_deadline()
         pacer_waited_before = _pacer_waited_seconds()
         if _get_ref(repository, "main") != main_sha:
             return False, "main advanced while waiting for CI", None
@@ -861,6 +1004,7 @@ def _wait_for_windows_check(
             pull_request_suite_ids,
             defer_head_fallback=defer_head_fallback,
         )
+        _check_poll_deadline()
         if state == "success":
             print(f"Required {REQUIRED_CHECK} check passed for {main_sha}.")
             return True, None, _ci_identity(pull)
@@ -882,6 +1026,7 @@ def _wait_for_windows_check(
             ):
                 approval_attempted.add(run_id)
                 _approve_workflow_run(repository, latest_pull_request_run)
+                _check_poll_deadline()
 
         eligible_active = any(
             run is not None and _run_active(run)
@@ -895,16 +1040,6 @@ def _wait_for_windows_check(
             )
             announced_wait = True
 
-        if (
-            _effective_polling_time(
-                started_at, extension_waited_at_start, clock
-            )
-            >= deadline
-        ):
-            raise RuntimeError(
-                f"Timed out waiting for the required {REQUIRED_CHECK} check on "
-                f"{main_sha} from a ruleset-eligible push or pull_request CI run."
-            )
         _sleep_until_next_poll(sleep, poll_seconds, pacer_waited_before)
 
 
