@@ -1,0 +1,41 @@
+name: Sync main into develop
+
+on:
+  # Keep develop up to date after changes land on the release branch.
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: sync-main-to-develop
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    name: Merge main into develop
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: develop
+          fetch-depth: 0
+
+      - name: Merge main into develop
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch origin main develop
+          git checkout -B develop origin/develop
+
+          if git merge-base --is-ancestor origin/main HEAD; then
+            echo "develop already contains main; nothing to sync."
+            exit 0
+          fi
+
+          git merge --no-ff --message "Merge main into develop" origin/main
+          git push origin HEAD:develop
