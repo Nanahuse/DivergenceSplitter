@@ -76,6 +76,7 @@ class FakeGitHub:
         self.report_rate_limit_headers = True
         self.rate_limit_status = 403
         self.rate_limit_retry_after: float | None = None
+        self.forced_api_errors: list[tuple[int, str]] = []
         self.request_epoch_base = 1_700_000_000.0
         self.manual_approval_after_seconds: float | None = None
 
@@ -605,6 +606,10 @@ class FakeGitHub:
         path = endpoint[len(prefix) :]
         route, _, query = path.partition("?")
 
+        if self.forced_api_errors:
+            status, message = self.forced_api_errors.pop(0)
+            return self._api_error(command, check, status, message)
+
         rate_limited = self._record_api_request(command, check)
         if rate_limited is not None:
             return rate_limited
@@ -1088,6 +1093,8 @@ class SyncMainToDevelopTests(unittest.TestCase):
         *,
         seed_requests: int = 0,
         seed_age_seconds: float = 0.0,
+        approve_allowed: bool = False,
+        manual_approval_after_seconds: float | None = 40 * 60,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         main_sha = self.remote.refs["main"]
         self.remote.clock = self.clock
@@ -1100,8 +1107,8 @@ class SyncMainToDevelopTests(unittest.TestCase):
         self.remote.seed_api_requests(
             seed_requests, age_seconds=seed_age_seconds
         )
-        self.remote.approve_allowed = False
-        self.remote.manual_approval_after_seconds = 40 * 60
+        self.remote.approve_allowed = approve_allowed
+        self.remote.manual_approval_after_seconds = manual_approval_after_seconds
         self.remote.auto_pull_request_runs = False
         pull = self.remote.create_pull(
             sync_main_to_develop.SYNC_TITLE,
@@ -1307,6 +1314,102 @@ class SyncMainToDevelopTests(unittest.TestCase):
             self.stdout.getvalue(),
         )
         self._assert_delayed_approval_handoff(pull, pending_run)
+
+    def test_quota_wait_before_approval_at_reset_does_not_timeout(self) -> None:
+        pull, pending_run = self._prepare_delayed_approval_window(
+            seed_requests=938,
+            approve_allowed=True,
+            manual_approval_after_seconds=None,
+        )
+
+        self.sync(
+            max_attempts=1,
+            timeout_seconds=sync_main_to_develop.DEFAULT_WAIT_TIMEOUT_SECONDS,
+            poll_seconds=sync_main_to_develop.DEFAULT_POLL_SECONDS,
+        )
+
+        self.assertEqual(self.remote.rate_limit_errors, 0)
+        self.assertEqual(self.remote.approve_attempts, 1)
+        self.assertEqual(self.remote.approve_calls, 1)
+        self.assertEqual(self.remote.merge_calls, 0)
+        self.assertEqual(pull["state"], "open")
+        self.assertGreater(
+            self.clock.now,
+            sync_main_to_develop.GITHUB_TOKEN_RATE_WINDOW_SECONDS,
+        )
+        output = self.stdout.getvalue()
+        approval = f"Approving ci.yml pull_request run {pending_run['id']}"
+        self.assertIn(approval, output)
+        self.assertIn("Required Windows x64 check passed", output)
+        self.assertIn("automatic merging is disabled", output)
+        self.assertLess(
+            output.index(approval),
+            output.index("Required Windows x64 check passed"),
+        )
+
+    def test_recovers_from_bare_429_with_positive_remaining_quota(self) -> None:
+        self.remote.clock = self.clock
+        self.remote.request_limit = (
+            sync_main_to_develop.GITHUB_TOKEN_HOURLY_REQUEST_LIMIT
+        )
+        self.remote.request_window_seconds = (
+            sync_main_to_develop.GITHUB_TOKEN_RATE_WINDOW_SECONDS
+        )
+        self.remote.forced_api_errors = [(429, "Too Many Requests")]
+
+        self.sync(max_attempts=1, timeout_seconds=30)
+
+        self.assertEqual(self.clock.sleeps[0], 60.0)
+        self.assertEqual(self.remote.forced_api_errors, [])
+        self.assertEqual(self.remote.approve_calls, 1)
+        self.assertIn(
+            "GitHub API rate limit reached; waiting 60s before retrying.",
+            self.stdout.getvalue(),
+        )
+        self.assertIn("automatic merging is disabled", self.stdout.getvalue())
+
+    def test_persistent_secondary_rate_limit_uses_increasing_backoff(self) -> None:
+        self.remote.clock = self.clock
+        self.remote.request_limit = (
+            sync_main_to_develop.GITHUB_TOKEN_HOURLY_REQUEST_LIMIT
+        )
+        self.remote.request_window_seconds = (
+            sync_main_to_develop.GITHUB_TOKEN_RATE_WINDOW_SECONDS
+        )
+        self.remote.forced_api_errors = [
+            (403, "You have exceeded a secondary rate limit.")
+        ] * (sync_main_to_develop.RATE_LIMIT_MAX_RETRIES + 1)
+
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.sync(max_attempts=1)
+
+        self.assertEqual(
+            self.clock.sleeps,
+            [60.0, 120.0, 240.0, 480.0, 960.0],
+        )
+        self.assertEqual(self.remote.forced_api_errors, [])
+
+    def test_api_preserves_unicode_line_separator_in_pull_title(self) -> None:
+        title = "Sync\u2028main"
+        raw_body = json.dumps(
+            [{"number": 1, "title": title}], ensure_ascii=False
+        )
+        raw_output = (
+            "HTTP/2.0 200\r\n"
+            "Content-Type: application/json; charset=utf-8\r\n"
+            "\r\n"
+            + raw_body
+        )
+        result = subprocess.CompletedProcess(
+            ["gh"], 0, stdout=raw_output, stderr=""
+        )
+
+        with patch.object(sync_main_to_develop, "_gh", return_value=result):
+            pulls = sync_main_to_develop._api(
+                REPOSITORY, "pulls?state=open"
+            )
+
+        self.assertEqual(pulls[0]["title"], title)
 
     def test_delayed_metadata_only_marker_does_not_mask_failing_pull_request_check(
         self,

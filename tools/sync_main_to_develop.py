@@ -246,6 +246,16 @@ def _sleep_until_next_poll(
         sleep(delay)
 
 
+def _effective_polling_time(
+    started_at: float,
+    pacer_waited_at_start: float,
+    clock: Callable[[], float],
+) -> float:
+    """Return time charged to polling, excluding GitHub quota waits."""
+    pacing_wait = max(0.0, _pacer_waited_seconds() - pacer_waited_at_start)
+    return clock() - pacing_wait
+
+
 def _gh(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         ["gh", *args],
@@ -256,31 +266,56 @@ def _gh(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
     )
 
 
+def _read_http_line(text: str, index: int) -> tuple[str, int]:
+    """Read one HTTP header line, treating only CR/LF as line endings."""
+    end = index
+    length = len(text)
+    while end < length and text[end] not in "\r\n":
+        end += 1
+    line = text[index:end]
+    if end < length and text[end] == "\r":
+        end += 1
+        if end < length and text[end] == "\n":
+            end += 1
+    elif end < length and text[end] == "\n":
+        end += 1
+    return line, end
+
+
 def _parse_api_output(
     output: str,
 ) -> tuple[int | None, dict[str, str], str]:
     """Split `gh api --include` output into status, headers, and body."""
     status: int | None = None
     headers: dict[str, str] = {}
-    lines = output.splitlines()
     index = 0
-    while index < len(lines):
-        line = lines[index]
+    length = len(output)
+    while index < length:
+        while index < length:
+            line, next_index = _read_http_line(output, index)
+            if line.strip():
+                break
+            index = next_index
+        if index >= length:
+            break
+        line, next_index = _read_http_line(output, index)
         if not line.startswith("HTTP/"):
             break
         parts = line.split()
         if len(parts) >= 2 and parts[1].isdigit():
             status = int(parts[1])
         headers = {}
-        index += 1
-        while index < len(lines) and lines[index].strip():
-            key, separator, value = lines[index].partition(":")
+        index = next_index
+        while index < length:
+            header_line, header_next = _read_http_line(output, index)
+            if not header_line.strip():
+                index = header_next
+                break
+            key, separator, value = header_line.partition(":")
             if separator:
                 headers[key.strip().lower()] = value.strip()
-            index += 1
-        while index < len(lines) and not lines[index].strip():
-            index += 1
-    body = "\n".join(lines[index:]).strip()
+            index = header_next
+    body = output[index:]
     return status, headers, body
 
 
@@ -291,6 +326,8 @@ def _is_rate_limit_error(
 ) -> bool:
     if status not in RATE_LIMIT_HTTP_STATUSES:
         return False
+    if status == 429:
+        return True
     if headers.get("retry-after"):
         return True
     remaining = headers.get("x-ratelimit-remaining")
@@ -303,7 +340,9 @@ def _is_rate_limit_error(
     return "rate limit" in detail.lower()
 
 
-def _rate_limit_retry_delay(headers: Mapping[str, str]) -> float:
+def _rate_limit_retry_delay(
+    headers: Mapping[str, str], attempt: int = 0
+) -> float:
     retry_after = headers.get("retry-after")
     if retry_after is not None:
         try:
@@ -319,7 +358,7 @@ def _rate_limit_retry_delay(headers: Mapping[str, str]) -> float:
                 return max(0.0, delay) + RATE_LIMIT_RESET_PADDING_SECONDS
         except ValueError:
             pass
-    return DEFAULT_RATE_LIMIT_BACKOFF_SECONDS
+    return DEFAULT_RATE_LIMIT_BACKOFF_SECONDS * (2 ** max(0, attempt))
 
 
 def _api_call(
@@ -365,7 +404,7 @@ def _api_call(
                 _is_rate_limit_error(status, headers, detail)
                 and attempt < RATE_LIMIT_MAX_RETRIES
             ):
-                _sleep_api_wait(_rate_limit_retry_delay(headers))
+                _sleep_api_wait(_rate_limit_retry_delay(headers, attempt))
                 continue
             if check:
                 raise subprocess.CalledProcessError(
@@ -652,7 +691,9 @@ def _wait_for_mergeable_pr(
     timeout_seconds: float,
     poll_seconds: float,
 ) -> dict[str, Any] | None:
-    deadline = clock() + timeout_seconds
+    started_at = clock()
+    pacer_waited_at_start = _pacer_waited_seconds()
+    deadline = started_at + timeout_seconds
     while True:
         pacer_waited_before = _pacer_waited_seconds()
         pull = _get_pr(repository, number)
@@ -668,7 +709,12 @@ def _wait_for_mergeable_pr(
                 f"{pull.get('html_url')}"
             )
         if mergeable_state in {None, "", "unknown"} or mergeable is None:
-            if clock() >= deadline:
+            if (
+                _effective_polling_time(
+                    started_at, pacer_waited_at_start, clock
+                )
+                >= deadline
+            ):
                 raise RuntimeError(
                     f"Timed out waiting for pull request #{number} mergeability: "
                     f"{pull.get('html_url')}"
@@ -688,7 +734,9 @@ def _wait_for_windows_check(
     timeout_seconds: float,
     poll_seconds: float,
 ) -> tuple[bool, str | None, tuple[Any, Any] | None]:
-    deadline = clock() + timeout_seconds
+    started_at = clock()
+    pacer_waited_at_start = _pacer_waited_seconds()
+    deadline = started_at + timeout_seconds
     approval_attempted: set[Any] = set()
     announced_wait = False
 
@@ -826,7 +874,12 @@ def _wait_for_windows_check(
             )
             announced_wait = True
 
-        if clock() >= deadline:
+        if (
+            _effective_polling_time(
+                started_at, pacer_waited_at_start, clock
+            )
+            >= deadline
+        ):
             raise RuntimeError(
                 f"Timed out waiting for the required {REQUIRED_CHECK} check on "
                 f"{main_sha} from a ruleset-eligible push or pull_request CI run."
