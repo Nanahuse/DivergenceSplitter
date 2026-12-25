@@ -18,6 +18,11 @@ permissions:
   # maintainer to approve them. GitHub's pull request merge API cannot bind a
   # destination base at write time, so the script leaves the verified PR ready
   # for a maintainer to merge using a merge commit.
+  #
+  # If main is a squashed release snapshot of commits already represented on
+  # develop, the sync PR can conflict even though develop already contains
+  # main's tree. Resolve those conflicts in favor of develop and keep the
+  # merge commit so main remains part of develop's history.
   actions: write
   checks: read
   contents: write
