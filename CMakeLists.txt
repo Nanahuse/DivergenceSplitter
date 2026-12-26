@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.25)
 
 project(
     DivergenceSplitter
-    VERSION 0.3.1
+    VERSION 0.3.2
     DESCRIPTION "Automatic splitter for LiveSplit.Bridge"
     HOMEPAGE_URL "https://github.com/Nanahuse/DivergenceSplitter"
     LANGUAGES CXX
