@@ -14,6 +14,8 @@ export interface SharedConditionDefinition {
   parameters: ParameterDefinition[];
   condition: JsonValue;
   condition_resolved: JsonValue;
+  read_only?: boolean;
+  external?: boolean;
 }
 
 export interface SharedDetectorDefinition {
@@ -21,6 +23,8 @@ export interface SharedDetectorDefinition {
   parameters: ParameterDefinition[];
   detector: JsonValue;
   detector_resolved: JsonValue;
+  read_only?: boolean;
+  external?: boolean;
 }
 
 export interface Definitions {
@@ -55,6 +59,7 @@ export interface ConditionUsageOverride {
 export interface ConditionUsageDetails {
   path: Path;
   name: string;
+  read_only?: boolean;
   resolved: JsonValue;
   default_resolved: JsonValue;
   overrides: ConditionUsageOverride[];
@@ -63,6 +68,7 @@ export interface ConditionUsageDetails {
 export interface ScenarioDocument {
   path: string;
   dirty: boolean;
+  shared_definitions: string | null;
   extra_root: Record<string, JsonValue>;
   condition_usages: ConditionUsageDetails[];
   definitions: Definitions;
@@ -73,6 +79,7 @@ export interface ScenarioDocument {
   incomplete_condition: JsonValue | null;
   incomplete_condition_resolved: JsonValue | null;
   splits: (SplitDefinition | null)[];
+  split_ids?: number[];
 }
 
 export interface FieldSchema {
@@ -430,6 +437,12 @@ export function detectorDefinitionByName(
   return document.definitions.detectors.find((definition) => definition.name === name);
 }
 
+export function isDefinitionReadOnly(
+  definition: { read_only?: boolean; external?: boolean } | null | undefined,
+): boolean {
+  return Boolean(definition && (definition.read_only || definition.external));
+}
+
 export function conditionType(value: JsonValue | undefined): string {
   return scalar(mappingField(value, "type")) ?? "";
 }
@@ -625,6 +638,7 @@ export function emptyDemoState(): EditorState {
     document: {
       path: "",
       dirty: false,
+      shared_definitions: null,
       extra_root: {},
       condition_usages: [],
       definitions: { conditions: [], detectors: [] },
@@ -635,6 +649,7 @@ export function emptyDemoState(): EditorState {
       incomplete_condition: null,
       incomplete_condition_resolved: null,
       splits: [{ rules: [] }],
+      split_ids: [1],
     },
   };
 }

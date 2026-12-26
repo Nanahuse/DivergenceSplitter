@@ -1,14 +1,10 @@
 import { useState } from "react";
 import {
   conditionType,
-  definitionExposureInfo,
   isMapping,
   isSharedUse,
-  pathKey,
   scalar,
   sharedUseName,
-  sharedUseWith,
-  valueAtPath,
   type JsonValue,
   type Path,
 } from "./model";
@@ -17,7 +13,11 @@ import {
   LeafSchemaFieldEditor,
   MissingOptionalFields,
 } from "./SchemaFieldParts";
-import type { PropertyActions } from "./conditionPropertyActions";
+import {
+  buildDetectorUsageActions,
+  parentDetectorActionsRequired,
+  type PropertyActions,
+} from "./conditionPropertyActions";
 
 export function DetectorFieldsEditor({
   actions,
@@ -45,9 +45,7 @@ export function DetectorFieldsEditor({
       return <p className="error-text">Detector の解決結果がありません。</p>;
     }
     const fields = actions.schema.detectorFields[conditionType(value)] ?? [];
-    const nestedExposure = definitionExposureInfo(actions.document, "detector", name);
-    const useParentActions = actions.usageMode || actions.definitionMode;
-    if (useParentActions) {
+    if (parentDetectorActionsRequired(actions)) {
       return (
         <div className="nested-group">
           <div className="nested-title">
@@ -93,39 +91,8 @@ export function DetectorFieldsEditor({
         </div>
       );
     }
-    const overrides = new Set<string>();
-    for (const [exposedPath, parameter] of nestedExposure.exposed) {
-      if (sharedUseWith(raw)[parameter] !== undefined) {
-        overrides.add(exposedPath);
-      }
-    }
-    const nested: PropertyActions = {
-      schema: actions.schema,
-      detectorDefinitions: actions.detectorDefinitions,
-      assets: actions.assets,
-      addAsset: actions.addAsset,
-      inputImage: actions.inputImage,
-      referenceImages: actions.referenceImages,
-      onPickInputImage: actions.onPickInputImage,
-      onRequestReferenceImage: actions.onRequestReferenceImage,
-      overrides,
-      exposure: nestedExposure,
-      usageMode: true,
-      definitionMode: false,
-      document: actions.document,
-      rawValue: (itemPath) => valueAtPath(value, itemPath),
-      set: (itemPath, next) => actions.setDetectorUsage?.(path, itemPath, next),
-      reset: actions.resetDetectorUsage
-        ? (itemPath) => actions.resetDetectorUsage?.(path, itemPath)
-        : undefined,
-      readOnly: (itemPath) => !nestedExposure.exposed.has(pathKey(itemPath)),
-      isExposed: (itemPath) => nestedExposure.exposed.has(pathKey(itemPath)),
-      canExpose: () => false,
-      structureEditable: () => false,
-      inlineDetector: actions.inlineDetector
-        ? () => actions.inlineDetector?.(path)
-        : undefined,
-    };
+    const routing = buildDetectorUsageActions(actions, path, raw, value, name);
+    const nested = routing.nested;
     if (!actions.setDetectorUsage) {
       return (
         <div className="usage-banner">
@@ -138,7 +105,7 @@ export function DetectorFieldsEditor({
       <div className="nested-group">
         <div className="nested-title">
           共通Detector: {name}
-          {actions.inlineDetector ? (
+          {actions.inlineDetector && actions.structureEditable(path) ? (
             <button
               className="icon"
               title="インライン化"
@@ -160,12 +127,13 @@ export function DetectorFieldsEditor({
           if (item === undefined) {
             return null;
           }
+          const target = routing.fieldActions([field.name]);
           return (
             <LeafSchemaFieldEditor
               key={field.name}
-              actions={nested}
+              actions={target.actions}
               field={field}
-              path={[field.name]}
+              path={target.path}
               value={item}
             />
           );

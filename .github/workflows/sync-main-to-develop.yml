@@ -1,0 +1,39 @@
+name: Sync main into develop
+
+on:
+  # Keep develop up to date after changes land on the release branch.
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: sync-main-to-develop
+  cancel-in-progress: false
+
+permissions:
+  # Repository rulesets ignore checks from workflow_dispatch runs, so the sync
+  # workflow never dispatches CI that way. Pull_request workflows for PRs
+  # created with the repository GITHUB_TOKEN can require approval; the sync
+  # script attempts to approve those eligible runs and otherwise waits for a
+  # maintainer to approve them. GitHub's pull request merge API cannot bind a
+  # destination base at write time, so the script leaves the verified PR ready
+  # for a maintainer to merge using a merge commit.
+  actions: write
+  checks: read
+  contents: write
+  pull-requests: write
+
+jobs:
+  sync:
+    name: Merge main into develop
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Sync main into develop through a pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_PROMPT_DISABLED: "1"
+        run: python3 tools/sync_main_to_develop.py

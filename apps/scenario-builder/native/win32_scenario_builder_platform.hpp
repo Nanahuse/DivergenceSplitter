@@ -28,6 +28,9 @@ public:
     [[nodiscard]] std::filesystem::path pick_image(
         const std::filesystem::path& initial_directory
     ) override;
+    [[nodiscard]] std::filesystem::path pick_shared_definitions(
+        const std::filesystem::path& initial_directory
+    ) override;
     [[nodiscard]] std::filesystem::path pick_workspace() override;
     [[nodiscard]] DiscardChangesDecision confirm_discard_changes() override;
     void show_warning(std::string_view message) override;

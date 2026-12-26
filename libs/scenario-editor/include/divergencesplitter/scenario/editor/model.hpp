@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <map>
 #include <optional>
 #include <stdexcept>
@@ -46,10 +47,13 @@ struct SplitDefinition {
 
 struct ScenarioDocument {
     scenario::v2::Definitions definitions;
+    std::optional<std::string> shared_definitions;
+    scenario::v2::Definitions external_definitions;
     std::optional<ConditionUsage> start_condition;
     std::optional<ConditionUsage> reset_condition;
     std::optional<ConditionUsage> incomplete_condition;
     std::vector<std::optional<SplitDefinition>> splits;
+    std::vector<std::uint64_t> split_ids;
     std::vector<std::pair<std::string, Value>> extra_root;
 };
 
@@ -95,6 +99,29 @@ void validate_detector_schema(const Value& value);
 );
 [[nodiscard]] scenario::v2::SharedDetector* find_detector_definition(
     ScenarioDocument& document,
+    std::string_view name
+);
+
+// Effective lookups consult local definitions first and then the referenced
+// shared definitions file. Mutation commands must keep using the local-only
+// find_*_definition overloads above.
+[[nodiscard]] scenario::v2::Definitions effective_definitions(
+    const ScenarioDocument& document
+);
+[[nodiscard]] const scenario::v2::SharedCondition* find_effective_condition(
+    const ScenarioDocument& document,
+    std::string_view name
+);
+[[nodiscard]] const scenario::v2::SharedDetector* find_effective_detector(
+    const ScenarioDocument& document,
+    std::string_view name
+);
+[[nodiscard]] bool is_external_condition_definition(
+    const ScenarioDocument& document,
+    std::string_view name
+);
+[[nodiscard]] bool is_external_detector_definition(
+    const ScenarioDocument& document,
     std::string_view name
 );
 

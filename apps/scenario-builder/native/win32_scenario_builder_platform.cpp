@@ -90,6 +90,16 @@ std::filesystem::path Win32ScenarioBuilderPlatform::pick_image(
     );
 }
 
+std::filesystem::path Win32ScenarioBuilderPlatform::pick_shared_definitions(
+    const std::filesystem::path& initial_directory
+) {
+    return run_open_dialog(
+        owner_,
+        L"Shared definitions YAML (*.yaml;*.yml)\0*.yaml;*.yml\0All files (*.*)\0*.*\0",
+        initial_directory
+    );
+}
+
 std::filesystem::path Win32ScenarioBuilderPlatform::pick_workspace() {
     ComPtr<IFileOpenDialog> dialog;
     if (FAILED(CoCreateInstance(

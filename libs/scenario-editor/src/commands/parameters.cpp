@@ -20,6 +20,14 @@ using detail::find_use_definition;
 using detail::is_usage_value;
 using detail::value_at_path;
 
+void require_mutable_definition(const DefinitionRef& definition) {
+    if (definition.readOnly) {
+        throw ScenarioEditorError(
+            "referenced shared definitions are read-only: " + definition.name
+        );
+    }
+}
+
 scenario::v2::ParameterDefinition* find_mutable_parameter(
     DefinitionRef definition,
     std::string_view name
@@ -159,9 +167,10 @@ Value effective_setting_value(
     const Value& fallback
 ) {
     Value usage = Value::make_mapping({{"use", Value::make_scalar(requested.name)}});
+    const auto definitions = effective_definitions(document);
     const Value resolved = requested.kind == DefinitionKind::condition
-        ? scenario::v2::resolve_condition(document.definitions, usage)
-        : scenario::v2::resolve_detector(document.definitions, usage);
+        ? scenario::v2::resolve_condition(definitions, usage)
+        : scenario::v2::resolve_detector(definitions, usage);
     const Value* value = value_at_path(resolved, setting_path);
     return value == nullptr ? fallback : *value;
 }
@@ -313,6 +322,7 @@ void expose_parameter(ScenarioDocument& document, const nlohmann::json& command)
     const std::string name = command.at("name").get<std::string>();
     const Path setting_path = setting_path_from_json(command);
     const DefinitionRef requested = require_definition(document, kind, name);
+    require_mutable_definition(requested);
 
     LocatedSetting located = locate_setting(document, requested, setting_path);
     if (located.field == nullptr) {
@@ -355,6 +365,20 @@ void expose_parameter(ScenarioDocument& document, const nlohmann::json& command)
     }
 
     for (auto step = located.chain.rbegin(); step != located.chain.rend(); ++step) {
+        if (step->parent.readOnly) {
+            const auto* existing_with = step->use->find("with");
+            const Value* forwarded = existing_with != nullptr && existing_with->is_mapping()
+                ? existing_with->find(child_parameter)
+                : nullptr;
+            if (forwarded == nullptr || !forwarded->is_parameter_reference()
+                || find_parameter(step->parent, forwarded->scalar) == nullptr) {
+                throw ScenarioEditorError(
+                    "referenced shared definitions are read-only: " + step->parent.name
+                );
+            }
+            child_parameter = forwarded->scalar;
+            continue;
+        }
         Value* with = ensure_usage_with(*step->use);
         Value* forwarded = with->find(child_parameter);
         if (forwarded != nullptr && forwarded->is_parameter_reference()) {
@@ -395,6 +419,7 @@ void unexpose_parameter(ScenarioDocument& document, const nlohmann::json& comman
     const std::string name = command.at("name").get<std::string>();
     const Path setting_path = setting_path_from_json(command);
     const DefinitionRef requested = require_definition(document, kind, name);
+    require_mutable_definition(requested);
 
     const auto exposed = exposed_parameter_at(document, requested, setting_path);
     if (!exposed) {
@@ -448,6 +473,7 @@ void set_definition_setting(ScenarioDocument& document, const nlohmann::json& co
     const Path setting_path = setting_path_from_json(command);
     const Value value = value_from_json(command.at("value"));
     const DefinitionRef requested = require_definition(document, kind, name);
+    require_mutable_definition(requested);
 
     const auto exposed = exposed_parameter_at(document, requested, setting_path);
     if (exposed) {
@@ -546,6 +572,7 @@ void handle_remove_definition_setting(
     const std::string name = command.at("name").get<std::string>();
     const Path setting_path = setting_path_from_json(command);
     const DefinitionRef requested = require_definition(document, kind, name);
+    require_mutable_definition(requested);
     LocatedSetting located = locate_setting(document, requested, setting_path);
     if (!located.chain.empty()) {
         throw ScenarioEditorError(

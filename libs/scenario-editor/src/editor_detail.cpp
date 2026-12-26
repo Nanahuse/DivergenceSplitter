@@ -40,32 +40,60 @@ std::optional<DefinitionRef> find_use_definition(
     if (use == nullptr || !use->is_scalar() || use->scalar.empty()) {
         return std::nullopt;
     }
-    auto* condition = find_condition_definition(document, use->scalar);
-    auto* detector = find_detector_definition(document, use->scalar);
     if (expected == DefinitionKind::condition) {
-        if (condition != nullptr) {
+        if (auto* condition = find_condition_definition(document, use->scalar)) {
             return DefinitionRef{
                 DefinitionKind::condition,
                 condition->name,
                 &condition->condition,
                 &condition->parameters,
+                false,
             };
         }
-        if (detector != nullptr) {
+        if (auto* condition = scenario::v2::find_condition(
+                document.external_definitions,
+                use->scalar
+            )) {
+            return DefinitionRef{
+                DefinitionKind::condition,
+                condition->name,
+                &condition->condition,
+                &condition->parameters,
+                true,
+            };
+        }
+        if (find_detector_definition(document, use->scalar) != nullptr
+            || scenario::v2::find_detector(document.external_definitions, use->scalar)
+                != nullptr) {
             throw ScenarioEditorError(
                 "condition use refers to a detector definition: " + use->scalar
             );
         }
     } else {
-        if (detector != nullptr) {
+        if (auto* detector = find_detector_definition(document, use->scalar)) {
             return DefinitionRef{
                 DefinitionKind::detector,
                 detector->name,
                 &detector->detector,
                 &detector->parameters,
+                false,
             };
         }
-        if (condition != nullptr) {
+        if (auto* detector = scenario::v2::find_detector(
+                document.external_definitions,
+                use->scalar
+            )) {
+            return DefinitionRef{
+                DefinitionKind::detector,
+                detector->name,
+                &detector->detector,
+                &detector->parameters,
+                true,
+            };
+        }
+        if (find_condition_definition(document, use->scalar) != nullptr
+            || scenario::v2::find_condition(document.external_definitions, use->scalar)
+                != nullptr) {
             throw ScenarioEditorError(
                 "detector use refers to a condition definition: " + use->scalar
             );

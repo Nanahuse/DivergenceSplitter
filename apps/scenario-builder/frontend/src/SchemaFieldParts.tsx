@@ -12,7 +12,7 @@ import {
   AssetSelect,
   RoiFieldsEditor,
 } from "./ConditionInputs";
-import { exposureControl } from "./conditionSettingsUtils";
+import { exposureControl, schemaFieldRemoveControl } from "./conditionSettingsUtils";
 import type { PropertyActions } from "./conditionPropertyActions";
 
 export function MissingOptionalFields({
@@ -42,14 +42,24 @@ export function MissingOptionalFields({
     return (
       <div className="nested-group">
         <div className="nested-title">公開パラメーター</div>
-        {exposedMissing.map((field) => (
-          <SettingRow
-            key={field.name}
-            label={field.name}
-            value={undefined}
-            onCommit={(next) => actions.set([...path, field.name], next)}
-          />
-        ))}
+        {exposedMissing.map((field) => {
+          const fieldPath = [...path, field.name];
+          const overridden = actions.overrides.has(pathKey(fieldPath));
+          const reset = actions.reset && overridden && !actions.readOnly(fieldPath)
+            ? () => actions.reset?.(fieldPath)
+            : undefined;
+          return (
+            <SettingRow
+              key={field.name}
+              label={field.name}
+              value={undefined}
+              overridden={overridden}
+              expose={exposureControl(actions, fieldPath)}
+              onCommit={(next) => actions.set(fieldPath, next)}
+              onReset={reset}
+            />
+          );
+        })}
       </div>
     );
   }
@@ -76,13 +86,19 @@ export function MissingOptionalFields({
       </div>
     );
   }
-  const current = missing.some((field) => field.name === selected)
+  const editableMissing = missing.filter((field) =>
+    !actions.readOnly([...path, field.name]),
+  );
+  if (editableMissing.length === 0) {
+    return null;
+  }
+  const current = editableMissing.some((field) => field.name === selected)
     ? selected
-    : missing[0].name;
+    : editableMissing[0].name;
   return (
     <div className="inline-form">
       <select value={current} onChange={(event) => setSelected(event.target.value)}>
-        {missing.map((field) => (
+        {editableMissing.map((field) => (
           <option key={field.name} value={field.name}>
             {field.name}
           </option>
@@ -90,7 +106,7 @@ export function MissingOptionalFields({
       </select>
       <button
         onClick={() => {
-          const field = missing.find((item) => item.name === current);
+          const field = editableMissing.find((item) => item.name === current);
           if (field) {
             actions.set([...path, field.name], structuredClone(field.default));
           }
@@ -115,11 +131,7 @@ export function LeafSchemaFieldEditor({
 }) {
   const overridden = actions.overrides.has(pathKey(path));
   const readOnly = actions.readOnly(path);
-  const nested = isNestedExposurePath(actions.exposure, path);
-  const exposed = actions.isExposed(path);
-  const remove = field.required || readOnly || nested || exposed
-    ? undefined
-    : () => actions.remove?.(path);
+  const remove = schemaFieldRemoveControl(actions, field, path);
   const reset = actions.reset && overridden && !readOnly
     ? () => actions.reset?.(path)
     : undefined;

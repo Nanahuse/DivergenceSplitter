@@ -21,6 +21,27 @@ RuleDefinition default_rule() {
     return rule;
 }
 
+void ensure_split_ids(ScenarioDocument& document) {
+    if (document.split_ids.size() == document.splits.size()) {
+        return;
+    }
+    document.split_ids.clear();
+    document.split_ids.reserve(document.splits.size());
+    for (std::size_t index = 0; index < document.splits.size(); ++index) {
+        document.split_ids.push_back(static_cast<std::uint64_t>(index + 1));
+    }
+}
+
+std::uint64_t next_split_id(const ScenarioDocument& document) {
+    std::uint64_t next = 1;
+    for (const auto id : document.split_ids) {
+        if (id >= next) {
+            next = id + 1;
+        }
+    }
+    return next;
+}
+
 Value* require_condition_mapping(ScenarioDocument& document, const nlohmann::json& command) {
     Value* target = resolve_inline_container(document, parse_path(command));
     if (!target->is_mapping()) {
@@ -137,13 +158,19 @@ void handle_set_optional_condition(
     }
 }
 
-void handle_add_split(ScenarioDocument& document, const nlohmann::json& command) {
+void handle_add_split(
+    ScenarioDocument& document,
+    const nlohmann::json& command,
+    std::optional<std::uint64_t> allocated_split_id
+) {
+    ensure_split_ids(document);
     const std::size_t index = command.contains("index")
         ? command.at("index").get<std::size_t>()
         : document.splits.size();
     if (index > document.splits.size()) {
         throw ScenarioEditorError("split index is out of range");
     }
+    const std::uint64_t split_id = allocated_split_id.value_or(next_split_id(document));
     if (command.value("manual", false)) {
         document.splits.insert(
             document.splits.begin() + static_cast<std::ptrdiff_t>(index),
@@ -155,17 +182,26 @@ void handle_add_split(ScenarioDocument& document, const nlohmann::json& command)
             SplitDefinition{}
         );
     }
+    document.split_ids.insert(
+        document.split_ids.begin() + static_cast<std::ptrdiff_t>(index),
+        split_id
+    );
 }
 
 void handle_remove_split(ScenarioDocument& document, const nlohmann::json& command) {
+    ensure_split_ids(document);
     const std::size_t index = command.at("index").get<std::size_t>();
     if (index >= document.splits.size()) {
         throw ScenarioEditorError("split index is out of range");
     }
     document.splits.erase(document.splits.begin() + static_cast<std::ptrdiff_t>(index));
+    document.split_ids.erase(
+        document.split_ids.begin() + static_cast<std::ptrdiff_t>(index)
+    );
 }
 
 void handle_move_split(ScenarioDocument& document, const nlohmann::json& command) {
+    ensure_split_ids(document);
     const std::size_t from = command.at("from").get<std::size_t>();
     const std::size_t to = command.at("to").get<std::size_t>();
     if (from >= document.splits.size() || to >= document.splits.size()) {
@@ -175,14 +211,23 @@ void handle_move_split(ScenarioDocument& document, const nlohmann::json& command
         return;
     }
     auto moved = std::move(document.splits[from]);
+    const std::uint64_t moved_id = document.split_ids[from];
     document.splits.erase(document.splits.begin() + static_cast<std::ptrdiff_t>(from));
+    document.split_ids.erase(
+        document.split_ids.begin() + static_cast<std::ptrdiff_t>(from)
+    );
     document.splits.insert(
         document.splits.begin() + static_cast<std::ptrdiff_t>(to),
         std::move(moved)
     );
+    document.split_ids.insert(
+        document.split_ids.begin() + static_cast<std::ptrdiff_t>(to),
+        moved_id
+    );
 }
 
 void handle_set_split_manual(ScenarioDocument& document, const nlohmann::json& command) {
+    ensure_split_ids(document);
     const std::size_t index = command.at("index").get<std::size_t>();
     if (index >= document.splits.size()) {
         throw ScenarioEditorError("split index is out of range");

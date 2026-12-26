@@ -65,7 +65,7 @@ Profileで入力を修正してApplyしたら、Monitorで映像が表示され�
 2. Detailsでタイマーの状態と現在の区間を確認します。`null` の区間は手動です。Scenario / split count mismatchが表示されたら、[シナリオの区間数](scenarios/yaml-reference.md#シナリオの構造)をLiveSplitのRunと照合してください。
 3. Ruleのエラー回数とConditionの状態を確認します。Applyで読み込めた場合でも、ROIが映像からはみ出したり、参照画像の寸法やチャンネル数が合わなかったりすると判定に失敗します。[参照画像の制約](scenarios/detectors.md#参照画像とチャンネル)を確認してください。
 4. 検出したい場面と誤検出しやすい場面でスコアを見比べ、`minimum_score` を調整します。時間や回数が想定と異なる場合は、[Conditionの動作](scenarios/conditions.md)を確認してください。
-5. YAMLや参照画像を修正して保存したら、Profileで再びApplyします。
+5. シナリオYAML、共有定義ファイル、参照画像を修正して保存したら、Profileで再びApplyします。共有定義の読み込みエラーが表示される場合は、`shared_definitions` のパスがシナリオファイルのフォルダーを基準に解決されることと、参照先ファイルに `schema_version: 2` と `definitions` があることを確認します。
 
 PauseやResumeが意図せず繰り返される場合は、[区間内のRuleの評価順序](scenarios/yaml-reference.md#区間内のruleの評価順序)を参照してください。
 

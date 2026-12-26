@@ -691,6 +691,34 @@ pre {
   overflow-wrap: anywhere;
 }
 
+.shared-definitions-file {
+  margin: 0 0 6px;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: #10151d;
+  color: var(--reference);
+  font-family: Consolas, monospace;
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+
+.shared-definitions-hint,
+.shared-definitions-empty {
+  margin: 0;
+}
+
+.shared-definitions-hint {
+  margin-top: 4px;
+}
+
+.shared-definitions-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+
 .tooltip-anchor {
   position: relative;
   display: inline-flex;

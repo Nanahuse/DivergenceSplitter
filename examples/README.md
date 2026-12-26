@@ -22,3 +22,9 @@
 [scenario-v2-shared.yaml](scenario-v2-shared.yaml) を保存し、Scenario Builder で開きます。2つの区間で同じ画像判定の条件を使い、参照画像だけを切り替える例です。
 
 サンプルには参照画像が付属していません。動作を試す場合は、左側の「共通Condition」の `course_finish` で既定の画像を選び、「Split 1」と「Split 2」の Rule では各区間の画像を選び直してください。シナリオを保存して、LiveSplit の2区間のテスト用 Run で実行できます。参照画像の選び方は [画像が映ったら Split する](../docs/scenario-builder.md#画像が映ったら-split-する) を参照してください。
+
+## 別ファイルの共通定義を使う
+
+[scenario-v2-external-shared.yaml](scenario-v2-external-shared.yaml) は、[shared-definitions.yaml](shared-definitions.yaml) に記述した共通Conditionを参照する例です。2つのYAMLを同じ作業フォルダーに保存し、[Asset/reference.ppm](Asset/reference.ppm) をそのフォルダーの `Asset` に配置して、シナリオ側を Scenario Builder で開きます。参照先ファイルの `course_finish` は「参照のみ」と表示され、編集はできませんが、各 Split の Rule から `use` と `with` で参照画像だけを切り替えて使用できます。既定画像と使用箇所の参照画像は `Asset/reference.ppm` なので、そのまま保存できます。
+
+各 Split の参照画像を変更するには、Rule の公開パラメーター `course_image` で `Asset/` 内の画像を選びます。共通定義の既定画像を別の画像にしたい場合は、Scenario Builder ではなくテキストエディターで `shared-definitions.yaml` の `course_image` を `Asset/` 内の既存画像に変更してから開いてください。参照先ファイルを変更すると、同じ共通定義を使うすべてのシナリオに反映されます。保存時には既定画像を含む参照画像が検証されるため、使用箇所の画像だけを変更しても `Asset/reference.ppm` は残してください。

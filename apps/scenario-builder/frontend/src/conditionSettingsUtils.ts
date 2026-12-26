@@ -1,5 +1,5 @@
-import type { Path } from "./model";
-import type { PropertyActions } from "./conditionPropertyActions";
+import { isNestedExposurePath, type FieldSchema, type Path } from "./model.ts";
+import type { PropertyActions } from "./conditionPropertyActions.ts";
 
 export interface ExposureControl {
   exposed: boolean;
@@ -20,4 +20,22 @@ export function exposureControl(
     disabled: !exposed && !actions.canExpose(path),
     onChange: (next: boolean) => actions.toggleExposure?.(path, next),
   };
+}
+
+export function schemaFieldRemoveControl(
+  actions: PropertyActions,
+  field: FieldSchema,
+  path: Path,
+): (() => void) | undefined {
+  const remove = actions.remove;
+  if (
+    !remove
+    || field.required
+    || actions.readOnly(path)
+    || isNestedExposurePath(actions.exposure, path)
+    || actions.isExposed(path)
+  ) {
+    return undefined;
+  }
+  return () => remove(path);
 }

@@ -34,6 +34,8 @@ struct Definitions {
 
 struct Document {
     Definitions definitions;
+    std::optional<std::string> shared_definitions;
+    Definitions external_definitions;
     Value start_condition;
     std::optional<Value> reset_condition;
     std::optional<Value> incomplete_condition;
@@ -54,6 +56,16 @@ struct Document {
 
 // Parses the v2 root value. `schema_version` must be 2.
 [[nodiscard]] Document parse_document(const Value& root);
+
+// Parses a referenced shared definitions file. The root may only contain
+// `schema_version: 2` and `definitions`; nested `shared_definitions` is rejected.
+[[nodiscard]] Definitions parse_shared_definitions(const Value& root);
+
+// Combines local and referenced definitions, rejecting duplicate names.
+[[nodiscard]] Definitions merge_definitions(
+    const Definitions& local,
+    const Definitions& external
+);
 
 // Resolves shared definitions and parameter references. The returned condition
 // or detector contains no `use`, `with`, or parameter references.

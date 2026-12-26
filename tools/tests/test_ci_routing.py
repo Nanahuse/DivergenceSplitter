@@ -41,8 +41,10 @@ def _child_block(text, *path):
 
 
 def _scalar(block, key):
-    for line in block.splitlines():
-        if line.strip().startswith(f"{key}:"):
+    lines = [line for line in block.splitlines() if line.strip() and not line.lstrip().startswith("#")]
+    child_indent = min(map(_indent, lines), default=0)
+    for line in lines:
+        if _indent(line) == child_indent and line.strip().startswith(f"{key}:"):
             return line.split(":", 1)[1].strip()
     return None
 
@@ -423,42 +425,32 @@ class WorkflowEventTests(unittest.TestCase):
             REPOSITORY_ROOT / ".github/actions/classify-scenario-only/action.yml"
         ).read_text(encoding="utf-8")
 
-    def test_base_edits_run_as_pull_request_checks_without_a_dispatch_refresh(self):
+    def test_ci_triggers_for_pull_request_updates_main_pushes_and_manual_runs(self):
         self.assertEqual(
             _event_types(self.ci, "pull_request"),
-            ["opened", "synchronize", "reopened", "edited"],
+            ["opened", "synchronize", "reopened"],
         )
-        self.assertFalse((REPOSITORY_ROOT / ".github/workflows/refresh-pr-base.yml").exists())
-        self.assertIsNone(_scalar(_child_block(self.ci, "on", "workflow_dispatch"), "inputs"))
-        self.assertNotIn("gh workflow run", self.ci)
+        self.assertEqual(_scalar(_child_block(self.ci, "on", "push"), "branches"), "[main]")
+        self.assertIsNotNone(_child_block(self.ci, "on", "workflow_dispatch"))
 
+    def test_required_check_runs_even_when_a_build_route_is_skipped_or_fails(self):
         changes_job = _child_block(self.ci, "jobs", "changes")
-        self.assertEqual(
-            _scalar(changes_job, "if"),
-            "github.event.action != 'edited' || github.event.changes.base != null",
-        )
+        self.assertIsNone(_scalar(changes_job, "if"))
 
         windows_check_job = _child_block(self.ci, "jobs", "windows-check")
-        self.assertIsNotNone(windows_check_job)
-        self.assertIn("github.event.changes.base == null", _scalar(windows_check_job, "name"))
-        self.assertIn("'Metadata-only PR edit'", _scalar(windows_check_job, "name"))
-        self.assertIn("'Windows x64'", _scalar(windows_check_job, "name"))
-        self.assertEqual(
-            _scalar(windows_check_job, "if"),
-            "always() && (github.event.action != 'edited' || github.event.changes.base != null)",
-        )
+        self.assertEqual(_scalar(windows_check_job, "name"), "Windows x64")
+        self.assertEqual(_scalar(windows_check_job, "if"), "always()")
 
-    def test_title_and_body_edits_are_isolated_from_pr_concurrency(self):
+    def test_only_pull_request_runs_cancel_previous_runs_for_the_same_pr(self):
         concurrency = _child_block(self.ci, "concurrency")
-        group = _scalar(concurrency, "group")
-        self.assertIn(
-            "(github.event_name == 'pull_request' && (github.event.action != 'edited' || github.event.changes.base != null))",
-            group,
+        self.assertEqual(
+            _scalar(concurrency, "group"),
+            "${{ github.workflow }}-${{ github.event_name == 'pull_request' "
+            "&& github.event.pull_request.number || github.run_id }}",
         )
-        self.assertIn("github.event.pull_request.number || github.run_id", group)
         self.assertEqual(
             _scalar(concurrency, "cancel-in-progress"),
-            "${{ github.event_name == 'pull_request' && (github.event.action != 'edited' || github.event.changes.base != null) }}",
+            "${{ github.event_name == 'pull_request' }}",
         )
 
     def test_windows_jobs_pin_and_verify_the_pr_merge_revision(self):

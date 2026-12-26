@@ -28,6 +28,7 @@ struct DefinitionRef {
     std::string name;
     Value* root{};
     std::vector<scenario::v2::ParameterDefinition>* parameters{};
+    bool readOnly{false};
 };
 
 Value* traverse(Value* value, const Path& path, std::size_t from);
@@ -40,6 +41,10 @@ std::optional<DefinitionRef> find_use_definition(
     const Value& usage,
     DefinitionKind expected
 );
-void mutate_document(ScenarioDocument& document, const nlohmann::json& command);
+void mutate_document(
+    ScenarioDocument& document,
+    const nlohmann::json& command,
+    std::optional<std::uint64_t> allocated_split_id = std::nullopt
+);
 
 }  // namespace divergencesplitter::scenario_editor::detail

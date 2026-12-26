@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import {
+  isDefinitionReadOnly,
   sharedUseName,
   type JsonValue,
   type Path,
@@ -53,7 +54,7 @@ export function ConditionUsageToolbar({
           <select value={active} onChange={(event) => setSelected(event.target.value)}>
             {available.map((definition) => (
               <option key={definition.name} value={definition.name}>
-                {definition.name}
+                {definition.name}{isDefinitionReadOnly(definition) ? "（外部）" : ""}
               </option>
             ))}
           </select>

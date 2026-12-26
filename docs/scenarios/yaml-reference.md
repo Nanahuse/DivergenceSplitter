@@ -14,6 +14,7 @@
 - [時間表現](#時間表現)
 - [パス](#パス)
 - [Conditionの継承](#conditionの継承)
+- [別ファイルの共通定義を参照する](#別ファイルの共通定義を参照する)
 - [YAMLのアンカー・エイリアス・マージ](#yamlのアンカーエイリアスマージ)
   - [アンカーとエイリアス](#アンカーとエイリアス)
   - [マージ](#マージ)
@@ -179,6 +180,54 @@ splits: []
 - 継承先には `extends` を指定します。`overrides` と `id` は任意です。
 
 `*anchor` をConditionとして直接使うと定義全体を参照します。`<<` はマッピングのキーを取り込みます。`extends` はさらに、配列内を含む子条件をIDで指定して設定を変更できます。[上書きできる項目](conditions.md#条件idと上書きできる設定)と[区間ごとに参照画像を切り替える例](examples.md#条件の継承で区間ごとの画像を指定)を参照してください。
+
+## 別ファイルの共通定義を参照する
+
+`shared_definitions` を使うと、別のYAMLファイルに定義した共通Conditionと共通Detectorを参照できます。`schema_version: 2` の構文のまま追加したルート項目で、参照先のファイルには `schema_version: 2` と `definitions` を記述します。
+
+シナリオ側の記述例:
+
+```yaml
+schema_version: 2
+shared_definitions: shared_definitions.yaml
+
+start_condition:
+  type: elapsed
+  duration: 2s
+splits:
+  - rules:
+      - condition:
+          use: course_finish
+          with:
+            course_image: assets/YI1.png
+        action: split
+```
+
+参照先ファイル `shared_definitions.yaml` の記述例:
+
+```yaml
+schema_version: 2
+
+definitions:
+  conditions:
+    course_finish:
+      parameters:
+        course_image: assets/default.png
+      condition:
+        type: detected
+        minimum_score: 0.9
+        detector:
+          type: root_mean_square_similarity
+          reference: {param: course_image}
+```
+
+- `shared_definitions` には `.yaml` または `.yml` ファイルへのパスを指定します。相対パスはシナリオファイルと同じフォルダーから解決します。
+- DivergentSplitterでは、ProfileのApply時に参照先ファイルを読み込みます。参照先ファイルを変更したら、Profileを再びApplyしてください。
+- 参照先ファイルに書けるのは `schema_version: 2` と `definitions` だけです。未定義の項目や、さらに別のファイルを参照する `shared_definitions` がある場合は読み込みに失敗します。
+- 参照先の共通Conditionと共通Detectorは、シナリオやローカルの `definitions` から `use` と `with` で使用できます。参照先ファイル内の共通定義が `use` できるのは、同じ参照先ファイルの共通定義だけです。
+- 参照先の共通定義は読み取り専用で、Scenario Builder からは編集・削除・名前変更できません。編集したい場合は、ローカルの `definitions` に同じ内容を記述してください。
+- ローカルの `definitions` と参照先ファイルに同じ名前の共通Conditionまたは共通Detectorがある場合は、読み込みに失敗します。
+- シナリオを保存すると、`shared_definitions` はそのまま保持され、`definitions` にはローカルの共通定義だけが書き出されます。
 
 ## YAMLのアンカー・エイリアス・マージ
 

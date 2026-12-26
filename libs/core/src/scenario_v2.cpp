@@ -407,6 +407,64 @@ void validate_definition_keys(
     }
 }
 
+Definitions parse_definitions(const Value* definitions) {
+    Definitions result;
+    if (definitions == nullptr) {
+        return result;
+    }
+    if (!definitions->is_mapping()) {
+        v2_error("definitions must be a mapping");
+    }
+    std::set<std::string> condition_names;
+    std::set<std::string> detector_names;
+    for (const auto& [section, item] : definitions->mapping) {
+        if (section != "conditions" && section != "detectors") {
+            v2_error("unknown definitions section: " + section);
+        }
+        if (!item.is_mapping()) {
+            v2_error("definitions." + section + " must be a mapping");
+        }
+        if (section == "conditions") {
+            for (const auto& [name, entry] : item.mapping) {
+                if (name.empty()) {
+                    v2_error("condition definition names must not be empty");
+                }
+                if (!condition_names.insert(name).second) {
+                    v2_error("condition definition is duplicated: " + name);
+                }
+                if (!entry.is_mapping()) {
+                    v2_error("condition definition must be a mapping: " + name);
+                }
+                validate_definition_keys(entry, "condition", "condition definition " + name);
+                result.conditions.push_back(SharedCondition{
+                    name,
+                    parse_parameters(entry.find("parameters"), "condition definition " + name),
+                    require_node(entry, "condition", "condition definition " + name),
+                });
+            }
+        } else {
+            for (const auto& [name, entry] : item.mapping) {
+                if (name.empty()) {
+                    v2_error("detector definition names must not be empty");
+                }
+                if (!detector_names.insert(name).second) {
+                    v2_error("detector definition is duplicated: " + name);
+                }
+                if (!entry.is_mapping()) {
+                    v2_error("detector definition must be a mapping: " + name);
+                }
+                validate_definition_keys(entry, "detector", "detector definition " + name);
+                result.detectors.push_back(SharedDetector{
+                    name,
+                    parse_parameters(entry.find("parameters"), "detector definition " + name),
+                    require_node(entry, "detector", "detector definition " + name),
+                });
+            }
+        }
+    }
+    return result;
+}
+
 }  // namespace
 
 const SharedCondition* find_condition(const Definitions& definitions, std::string_view name) {
@@ -455,57 +513,12 @@ Document parse_document(const Value& root) {
     }
 
     Document document;
-    std::set<std::string> condition_names;
-    std::set<std::string> detector_names;
-    if (const auto* definitions = root.find("definitions"); definitions != nullptr) {
-        if (!definitions->is_mapping()) {
-            v2_error("definitions must be a mapping");
+    document.definitions = parse_definitions(root.find("definitions"));
+    if (const auto* shared = root.find("shared_definitions"); shared != nullptr) {
+        if (!shared->is_scalar() || shared->scalar.empty()) {
+            v2_error("shared_definitions must be a non-empty string");
         }
-        for (const auto& [section, item] : definitions->mapping) {
-            if (section != "conditions" && section != "detectors") {
-                v2_error("unknown definitions section: " + section);
-            }
-            if (!item.is_mapping()) {
-                v2_error("definitions." + section + " must be a mapping");
-            }
-            if (section == "conditions") {
-                for (const auto& [name, entry] : item.mapping) {
-                    if (name.empty()) {
-                        v2_error("condition definition names must not be empty");
-                    }
-                    if (!condition_names.insert(name).second) {
-                        v2_error("condition definition is duplicated: " + name);
-                    }
-                    if (!entry.is_mapping()) {
-                        v2_error("condition definition must be a mapping: " + name);
-                    }
-                    validate_definition_keys(entry, "condition", "condition definition " + name);
-                    document.definitions.conditions.push_back(SharedCondition{
-                        name,
-                        parse_parameters(entry.find("parameters"), "condition definition " + name),
-                        require_node(entry, "condition", "condition definition " + name),
-                    });
-                }
-            } else {
-                for (const auto& [name, entry] : item.mapping) {
-                    if (name.empty()) {
-                        v2_error("detector definition names must not be empty");
-                    }
-                    if (!detector_names.insert(name).second) {
-                        v2_error("detector definition is duplicated: " + name);
-                    }
-                    if (!entry.is_mapping()) {
-                        v2_error("detector definition must be a mapping: " + name);
-                    }
-                    validate_definition_keys(entry, "detector", "detector definition " + name);
-                    document.definitions.detectors.push_back(SharedDetector{
-                        name,
-                        parse_parameters(entry.find("parameters"), "detector definition " + name),
-                        require_node(entry, "detector", "detector definition " + name),
-                    });
-                }
-            }
-        }
+        document.shared_definitions = shared->scalar;
     }
 
     document.start_condition = require_node(root, "start_condition", "scenario");
@@ -522,12 +535,74 @@ Document parse_document(const Value& root) {
     }
     for (const auto& [key, value] : root.mapping) {
         if (key == "schema_version" || key == "definitions" || key == "start_condition"
-            || key == "reset_condition" || key == "incomplete_condition" || key == "splits") {
+            || key == "reset_condition" || key == "incomplete_condition" || key == "splits"
+            || key == "shared_definitions") {
             continue;
         }
         document.extra_root.emplace_back(key, value);
     }
     return document;
+}
+
+Definitions parse_shared_definitions(const Value& root) {
+    if (!root.is_mapping()) {
+        v2_error("shared definitions document must be a mapping");
+    }
+    bool has_schema_version = false;
+    const Value* definitions = nullptr;
+    for (const auto& [key, item] : root.mapping) {
+        if (key == "schema_version") {
+            has_schema_version = true;
+            if (!item.is_scalar() || item.scalar != "2") {
+                v2_error("shared definitions schema_version must be 2");
+            }
+        } else if (key == "definitions") {
+            definitions = &item;
+        } else if (key == "shared_definitions") {
+            v2_error("shared definitions cannot reference another shared definitions file");
+        } else {
+            v2_error("shared definitions file contains an unknown field: " + key);
+        }
+    }
+    if (!has_schema_version) {
+        v2_error("shared definitions schema_version is required");
+    }
+    if (definitions == nullptr) {
+        v2_error("shared definitions file must contain definitions");
+    }
+    return parse_definitions(definitions);
+}
+
+Definitions merge_definitions(
+    const Definitions& local,
+    const Definitions& external
+) {
+    Definitions result = local;
+    std::set<std::string> condition_names;
+    for (const auto& definition : result.conditions) {
+        if (!condition_names.insert(definition.name).second) {
+            v2_error("condition definition is duplicated: " + definition.name);
+        }
+    }
+    for (const auto& definition : external.conditions) {
+        if (!condition_names.insert(definition.name).second) {
+            v2_error("condition definition is duplicated: " + definition.name);
+        }
+        result.conditions.push_back(definition);
+    }
+    std::set<std::string> detector_names;
+    for (const auto& definition : result.detectors) {
+        if (!detector_names.insert(definition.name).second) {
+            v2_error("detector definition is duplicated: " + definition.name);
+        }
+    }
+    for (const auto& definition : external.detectors) {
+        if (!detector_names.insert(definition.name).second) {
+            v2_error("detector definition is duplicated: " + definition.name);
+        }
+        result.detectors.push_back(definition);
+    }
+    return result;
 }
 
 Value resolve_condition(const Definitions& definitions, const Value& usage) {
@@ -545,32 +620,51 @@ Value resolve_detector(const Definitions& definitions, const Value& usage) {
 }
 
 Value normalize_scenario(const Document& document) {
+    const Definitions definitions = merge_definitions(
+        document.definitions,
+        document.external_definitions
+    );
     Value result = Value::make_mapping();
-    result.set("start_condition", resolve_condition(document.definitions, document.start_condition));
+    result.set("start_condition", resolve_condition(definitions, document.start_condition));
     if (document.reset_condition) {
         result.set(
             "reset_condition",
-            resolve_condition(document.definitions, *document.reset_condition)
+            resolve_condition(definitions, *document.reset_condition)
         );
     }
     if (document.incomplete_condition) {
         result.set(
             "incomplete_condition",
-            resolve_condition(document.definitions, *document.incomplete_condition)
+            resolve_condition(definitions, *document.incomplete_condition)
         );
     }
-    result.set("splits", normalize_splits(document.definitions, document.splits));
+    result.set("splits", normalize_splits(definitions, document.splits));
     return result;
 }
 
 void validate_document(const Document& document) {
+    // Referenced definitions may only use definitions from the same file; a
+    // referenced file cannot see definitions from the referencing scenario.
+    for (const auto& definition : document.external_definitions.conditions) {
+        Value usage = Value::make_mapping({{"use", Value::make_scalar(definition.name)}});
+        (void)resolve_condition(document.external_definitions, usage);
+    }
+    for (const auto& definition : document.external_definitions.detectors) {
+        Value usage = Value::make_mapping({{"use", Value::make_scalar(definition.name)}});
+        (void)resolve_detector(document.external_definitions, usage);
+    }
+
+    const Definitions definitions = merge_definitions(
+        document.definitions,
+        document.external_definitions
+    );
     for (const auto& definition : document.definitions.conditions) {
         Value usage = Value::make_mapping({{"use", Value::make_scalar(definition.name)}});
-        (void)resolve_condition(document.definitions, usage);
+        (void)resolve_condition(definitions, usage);
     }
     for (const auto& definition : document.definitions.detectors) {
         Value usage = Value::make_mapping({{"use", Value::make_scalar(definition.name)}});
-        (void)resolve_detector(document.definitions, usage);
+        (void)resolve_detector(definitions, usage);
     }
     (void)normalize_scenario(document);
 }

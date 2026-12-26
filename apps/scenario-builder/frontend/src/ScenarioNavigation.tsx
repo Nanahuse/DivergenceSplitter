@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { sendToHost } from "./bridge";
 import {
+  isDefinitionReadOnly,
   isSharedUse,
   sharedUseName,
   type DefinitionKind,
@@ -36,7 +37,12 @@ function DefinitionList({
   runCommand,
 }: {
   kind: DefinitionKind;
-  definitions: { name: string; parameters: ParameterDefinition[] }[];
+  definitions: {
+    name: string;
+    parameters: ParameterDefinition[];
+    read_only?: boolean;
+    external?: boolean;
+  }[];
   selection: Selection;
   chooseSelection: ChooseSelection;
   runCommand: RunCommand;
@@ -75,32 +81,40 @@ function DefinitionList({
         <button onClick={create}>作成</button>
       </div>
       <ul className="tree-list">
-        {definitions.map(({ name, parameters }) => (
-          <li
-            key={name}
-            className={selection?.kind === selectionKind && selection.name === name ? "active" : ""}
-          >
-            <button
-              className="link-row"
-              onClick={() => chooseSelection({ kind: selectionKind, name })}
+        {definitions.map((definition) => {
+          const { name, parameters } = definition;
+          const readOnly = isDefinitionReadOnly(definition);
+          const anchorMark = readOnly ? "◆" : isCondition ? "◇" : "#";
+          return (
+            <li
+              key={name}
+              className={selection?.kind === selectionKind && selection.name === name ? "active" : ""}
             >
-              <span className="anchor-mark">{isCondition ? "◇" : "#"}</span>
-              {name}
-              <span className="mode-hint">{parameters.length} params</span>
-            </button>
-            <button
-              className="icon"
-              title={`${label}を削除`}
-              onClick={() => {
-                if (window.confirm(`${name} を削除しますか？`)) {
-                  runCommand({ type: `delete_${kind}_definition`, name });
-                }
-              }}
-            >
-              ×
-            </button>
-          </li>
-        ))}
+              <button
+                className="link-row"
+                title={readOnly ? "外部ファイルの共通定義" : undefined}
+                onClick={() => chooseSelection({ kind: selectionKind, name })}
+              >
+                <span className="anchor-mark">{anchorMark}</span>
+                {name}
+                <span className="mode-hint">{parameters.length} params</span>
+              </button>
+              {readOnly ? null : (
+                <button
+                  className="icon"
+                  title={`${label}を削除`}
+                  onClick={() => {
+                    if (window.confirm(`${name} を削除しますか？`)) {
+                      runCommand({ type: `delete_${kind}_definition`, name });
+                    }
+                  }}
+                >
+                  ×
+                </button>
+              )}
+            </li>
+          );
+        })}
       </ul>
     </section>
   );
@@ -242,18 +256,70 @@ function SplitList({
   );
 }
 
+function SharedDefinitionsSection({
+  document,
+  pickSharedDefinitions,
+  clearSharedDefinitions,
+}: {
+  document: ScenarioDocument;
+  pickSharedDefinitions: () => void;
+  clearSharedDefinitions: () => void;
+}) {
+  const reference = document.shared_definitions;
+  return (
+    <section className="shared-definitions-section">
+      <div className="section-title">
+        <h2>共有定義</h2>
+        {reference ? <span className="override-badge">参照のみ</span> : null}
+      </div>
+      {reference ? (
+        <>
+          <p
+            className="shared-definitions-file"
+            title={reference}
+            aria-label="選択中の共有定義ファイル"
+          >
+            {reference}
+          </p>
+          <p className="muted shared-definitions-hint">
+            このファイルの共通Condition・共通Detectorを参照しています。
+          </p>
+        </>
+      ) : (
+        <p className="muted shared-definitions-empty">
+          共有定義ファイルは選択されていません。
+        </p>
+      )}
+      <div className="shared-definitions-actions">
+        <button onClick={pickSharedDefinitions}>
+          {reference ? "ファイルを変更" : "ファイルを選択"}
+        </button>
+        {reference ? (
+          <button onClick={clearSharedDefinitions}>
+            解除
+          </button>
+        ) : null}
+      </div>
+    </section>
+  );
+}
+
 export function ScenarioNavigation({
   document,
   workspace,
   selection,
   chooseSelection,
   runCommand,
+  pickSharedDefinitions,
+  clearSharedDefinitions,
 }: {
   document: ScenarioDocument;
   workspace: WorkspaceInfo | null;
   selection: Selection;
   chooseSelection: ChooseSelection;
   runCommand: RunCommand;
+  pickSharedDefinitions: () => void;
+  clearSharedDefinitions: () => void;
 }) {
   return (
     <aside className="pane left-pane">
@@ -300,6 +366,11 @@ export function ScenarioNavigation({
           </p>
         )}
       </section>
+      <SharedDefinitionsSection
+        document={document}
+        pickSharedDefinitions={pickSharedDefinitions}
+        clearSharedDefinitions={clearSharedDefinitions}
+      />
       <DefinitionList
         kind="condition"
         definitions={document.definitions.conditions}
